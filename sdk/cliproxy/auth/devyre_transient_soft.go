@@ -284,7 +284,8 @@ func (s *SessionAffinitySelector) devyreBindingKeys(res Result) (string, string)
 		fallbackID = cliproxysession.BoundSessionIdentity(fallbackID)
 	}
 	cacheKey := ns + "::" + primaryID + "::" + nsModel
-	if fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) {
+	isFork, _ := res.Options.Metadata[cliproxyexecutor.IsForkMetadataKey].(bool)
+	if fallbackID != "" && fallbackID != primaryID && !isSubagentSession(primaryID, fallbackID) && !isFork {
 		return cacheKey, ns + "::" + fallbackID + "::" + nsModel
 	}
 	return cacheKey, ""
