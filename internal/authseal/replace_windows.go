@@ -53,3 +53,8 @@ func renameBlocked(err error) bool {
 		errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
 		errors.Is(err, windows.ERROR_LOCK_VIOLATION)
 }
+
+// syncDir does nothing here: Windows gives no folder a program can flush, and NTFS writes a
+// rename to its journal, so it is applied whole or not at all after a crash; the content was
+// synced before it.
+func syncDir(string) error { return nil }

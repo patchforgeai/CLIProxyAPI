@@ -17,10 +17,13 @@ var renameWaits = []time.Duration{
 }
 
 // replaceFile writes content to a temporary file next to path (mode 0600, synced), gives it
-// path's creation time where the system allows it, and renames it over path. The temporary name
-// does not end in .json, so neither the watcher nor a listing takes it for an auth file, and it
-// is removed when anything fails. A path that is a symbolic link is written where the link
-// points, as writing through it in place did, so the link stays.
+// path's creation time where the system allows it, renames it over path, and syncs the folder,
+// so the rename itself survives a crash or a power cut: without that, the folder may still name
+// the old file after a restart, and a refresh token the provider already replaced is sent again
+// (refused for good). The temporary name does not end in .json, so neither the watcher nor a
+// listing takes it for an auth file, and it is removed when anything fails. A path that is a
+// symbolic link is written where the link points, as writing through it in place did, so the
+// link stays.
 func replaceFile(path string, content []byte) (err error) {
 	if resolved, errResolve := filepath.EvalSymlinks(path); errResolve == nil {
 		path = resolved
@@ -62,6 +65,9 @@ func replaceFile(path string, content []byte) (err error) {
 	}
 	if err = renameOver(tempPath, path); err != nil {
 		return fmt.Errorf("authseal: replace %s: %w", path, err)
+	}
+	if err = syncDir(dir); err != nil {
+		return fmt.Errorf("authseal: sync %s: %w", dir, err)
 	}
 	return nil
 }
