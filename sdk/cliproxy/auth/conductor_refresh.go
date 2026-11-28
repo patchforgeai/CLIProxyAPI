@@ -722,6 +722,7 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	}
 	logSignInChange(saved, "refresh", signInBefore, SignInStatusOf(saved))
 	logSignInEnd(auth, saved)
+	logRefreshed(saved, updated.devyreAnsweredEnd, now)
 	saved = m.followRefresh(ctx, exec, saved)
 	targetAuth := saved
 	supportedModels, regEpoch := registry.GetGlobalRegistry().GetModelsAndEpochForClient(id)

@@ -293,16 +293,28 @@ func TestDevyreEveryChangeOfASignInIsLogged(t *testing.T) {
 	manager.refreshAuth(context.Background(), auth.ID)
 
 	var changes []string
+	refreshed := 0
 	for _, entry := range hook.AllEntries() {
 		if entry.Level == log.InfoLevel && strings.HasPrefix(entry.Message, "sign-in of "+auth.ID) {
 			if entry.Data["credential"] != auth.ID || entry.Data["step"] != "refresh" {
 				t.Fatalf("a change logged without its credential or step: %+v", entry.Data)
+			}
+			// Each refresh that gave new tokens says so, the routine ones too (logRefreshed).
+			if strings.HasPrefix(entry.Message, "sign-in of "+auth.ID+" refreshed") && entry.Data["from"] == nil {
+				refreshed++
+				if entry.Data["access_expires_at"] == nil {
+					t.Fatalf("a refresh logged without its access token's end: %+v", entry.Data)
+				}
+				continue
 			}
 			changes = append(changes, entry.Data["from"].(string)+">"+entry.Data["to"].(string))
 		}
 	}
 	if strings.Join(changes, " ") != "fine>retrying retrying>fine fine>ended" {
 		t.Fatalf("logged changes %v", changes)
+	}
+	if refreshed != 1 {
+		t.Fatalf("refreshes that gave new tokens logged %d times, want once", refreshed)
 	}
 }
 
@@ -436,5 +448,39 @@ func TestDevyreAWakeLooksOnlyAtTheWaysRefreshesLeave(t *testing.T) {
 	want := []RefreshRoute{{Provider: "claude"}, {Provider: "codex", ProxyURL: "socks5://proxy.example"}}
 	if !reflect.DeepEqual(routes, want) {
 		t.Fatalf("routes = %+v, want %+v", routes, want)
+	}
+}
+
+// A routine refresh says, at info, when the next one is due and the end its answer gave.
+func TestDevyreARoutineRefreshSaysWhenTheNextIsDue(t *testing.T) {
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+	previous := log.GetLevel()
+	log.SetLevel(log.InfoLevel)
+	defer log.SetLevel(previous)
+
+	now := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	auth := &Auth{
+		ID:               "claude-1a2b3c4d.json",
+		Provider:         "claude",
+		NextRefreshAfter: now.Add(3*time.Hour + 12*time.Minute),
+		Metadata: map[string]any{
+			"access_token":       "devyre-test-access",
+			"refresh_token":      "devyre-test-refresh",
+			"expired":            now.Add(8 * time.Hour).Format(time.RFC3339),
+			MetadataSignInEndsAt: "2026-12-08T23:54:00Z",
+		},
+	}
+	logRefreshed(auth, "2026-12-08T23:54:01Z", now)
+	entry := hook.LastEntry()
+	if entry == nil || entry.Level != log.InfoLevel {
+		t.Fatalf("no info line for a routine refresh: %+v", entry)
+	}
+	if entry.Message != "sign-in of claude-1a2b3c4d.json refreshed, next due 2026-11-28T12:12:00Z" {
+		t.Fatalf("message = %q", entry.Message)
+	}
+	if entry.Data["answered_end"] != "2026-12-08T23:54:01Z" || entry.Data["ends_at"] != "2026-12-08T23:54:00Z" ||
+		entry.Data["access_expires_at"] != "2026-11-28T17:00:00Z" || entry.Data["credential"] != auth.ID {
+		t.Fatalf("fields = %+v", entry.Data)
 	}
 }

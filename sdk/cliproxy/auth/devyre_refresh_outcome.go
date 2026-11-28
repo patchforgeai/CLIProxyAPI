@@ -196,7 +196,7 @@ func logSignInChange(auth *Auth, step string, from, to SignInStatus) {
 	}
 }
 
-// logSignInEnd says, at info, when a refresh's answer moved (or first gave) the end of the
+// logSignInEnd says, at info, when a refresh's answers moved (or first gave) the end of the
 // sign-in.
 func logSignInEnd(before, after *Auth) {
 	was, hadEnd := SignInEndsAt(before)
@@ -205,7 +205,34 @@ func logSignInEnd(before, after *Auth) {
 		return
 	}
 	log.WithFields(log.Fields{"credential": after.ID, "provider": after.Provider, "ends_at": now.UTC().Format(time.RFC3339)}).
-		Infof("sign-in of %s ends at %s, as its token answer says", after.ID, now.UTC().Format(time.RFC3339))
+		Infof("sign-in of %s ends at %s, as its token answers say", after.ID, now.UTC().Format(time.RFC3339))
+}
+
+// logRefreshed says, at info, each refresh that gave new tokens (devyre/README.md, "What the log
+// says"): when the next one is due, when the new access token runs out, and the end of the
+// sign-in the answer gave (answered, RFC 3339; empty when it gave none), which is how an end is
+// learned for a sign-in that kept none (tokenrefresh.EndAfterAnswers). Before, a routine refresh
+// left only the watcher's "auth file changed" at info, and no answer's end was written anywhere.
+func logRefreshed(auth *Auth, answered string, now time.Time) {
+	if auth == nil {
+		return
+	}
+	fields := log.Fields{"credential": auth.ID, "provider": auth.Provider, "step": "refresh"}
+	message := "sign-in of " + auth.ID + " refreshed"
+	if due, ok := nextRefreshCheckAt(now, auth, 0); ok {
+		fields["next_due"] = due.UTC().Format(time.RFC3339)
+		message += ", next due " + due.UTC().Format(time.RFC3339)
+	}
+	if expires, ok := auth.AccessTokenExpirationTime(); ok && !expires.IsZero() {
+		fields["access_expires_at"] = expires.UTC().Format(time.RFC3339)
+	}
+	if answered != "" {
+		fields["answered_end"] = answered
+	}
+	if ends, ok := SignInEndsAt(auth); ok {
+		fields["ends_at"] = tokenrefresh.FormatEnd(ends)
+	}
+	log.WithFields(fields).Info(message)
 }
 
 func signInStateWord(state SignInState) string {
