@@ -13,9 +13,9 @@ func IsAuthTokenPayloadKey(key string) bool {
 	case "access_token", "refresh_token", "id_token", "session_id",
 		"expired", "last_refresh", "expires_in", "timestamp",
 		"token_type", "user_code", "verification_uri", "verification_uri_complete",
-		// devyre: the end of a sign-in, and that it ended, are the sign-in's own; a new one never
-		// takes the old one's, and a refresh's always applies.
-		MetadataSignInEndsAt, MetadataSignInEnded:
+		// devyre: the end of a sign-in, the answer its end is learned from, and that it ended, are
+		// the sign-in's own; a new one never takes the old one's, and a refresh's always applies.
+		MetadataSignInEndsAt, MetadataSignInEnded, MetadataSignInEndAnswered:
 		return true
 	default:
 		return false

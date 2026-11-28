@@ -107,6 +107,9 @@ type Auth struct {
 	indexAssigned  bool              `json:"-"`
 	// devyre: a passing refresh failure (devyre_sign_in.go), in memory.
 	devyreSignIn signInRetry
+	// devyre: the end of the sign-in the last refresh's answer gave (RFC 3339, empty when it gave
+	// none), for its log line (devyre_refresh_outcome.go logRefreshed), in memory.
+	devyreAnsweredEnd string
 }
 
 const (

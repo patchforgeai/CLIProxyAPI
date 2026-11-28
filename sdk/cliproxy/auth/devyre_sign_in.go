@@ -6,10 +6,13 @@ package auth
 // (refresh_token_expires_in), and refreshing never moves that time later. The credential keeps
 // that end in its token file, the earlier of the kept and the new one at each refresh, and a new
 // sign-in replaces it: the key is a token payload key (IsAuthTokenPayloadKey), which a new
-// sign-in never takes from the file it replaces. A sign-in made before ends were kept has none
-// until it is signed in again: a refresh's answer may give a fresh lifetime rather than what is
-// left, so it only ever moves a kept end earlier (Claude Code's rule), and nothing infers one
-// (a file's times survive a new sign-in on Windows and macOS).
+// sign-in never takes from the file it replaces. One refresh's answer tells nothing of a sign-in
+// made before ends were kept: it may give a fresh lifetime rather than what is left, so it only
+// ever moves a kept end earlier (Claude Code's rule), and nothing infers one from a file's times
+// (they survive a new sign-in on Windows and macOS). Two answers do: the file holds the end the
+// last answer gave and when (MetadataSignInEndAnswered), and an answer at least an hour later
+// that gives the same end within a minute says what is left of the sign-in, which is kept from
+// then on (tokenrefresh.EndAfterAnswers).
 //
 // A refresh the provider refused for good (tokenrefresh.Kind.Terminal: Claude's "Refresh token
 // expired", OpenAI's refresh_token_expired, _reused and _invalidated, any other invalid_grant or
@@ -32,6 +35,10 @@ const (
 	// MetadataSignInEnded is the token file's key for a sign-in its provider ended: an object
 	// with why (`reason`, a tokenrefresh.Kind), the provider's answer (`answer`) and when (`at`).
 	MetadataSignInEnded = "sign_in_ended"
+	// MetadataSignInEndAnswered is the token file's key for the end a refresh's answer gave while
+	// none was kept, and when that answer came: an object with `end` and `at` (RFC 3339), which
+	// the next answer is held against (tokenrefresh.EndAfterAnswers).
+	MetadataSignInEndAnswered = "sign_in_end_answered"
 )
 
 // SignInEndsAt is when the credential's sign-in ends, and whether an answer said.
@@ -40,20 +47,44 @@ func SignInEndsAt(auth *Auth) (time.Time, bool) {
 }
 
 // NoteSignInEnd keeps the end a refresh answered with (RFC 3339, empty when the answer gave
-// none) by tokenrefresh.EndAfterRefresh: the earlier of the kept one and it, none without a
-// kept one.
+// none) by tokenrefresh.EndAfterAnswers: the earlier of the kept one and it; without a kept one,
+// the end two answers an hour or more apart agree on, the last answer held meanwhile. The answer's
+// end is noted for the refresh's log line either way.
 func NoteSignInEnd(auth *Auth, answered string) {
+	noteSignInEndAt(auth, answered, time.Now())
+}
+
+func noteSignInEndAt(auth *Auth, answered string, at time.Time) {
 	if auth == nil {
 		return
 	}
-	end := tokenrefresh.EndAfterRefresh(authMetadataString(auth, MetadataSignInEndsAt), answered)
-	if end == "" {
-		return
-	}
+	auth.devyreAnsweredEnd = answered
+	end, held := tokenrefresh.EndAfterAnswers(authMetadataString(auth, MetadataSignInEndsAt), signInEndAnswered(auth), answered, at)
 	if auth.Metadata == nil {
 		auth.Metadata = make(map[string]any)
 	}
-	auth.Metadata[MetadataSignInEndsAt] = end
+	if end != "" {
+		auth.Metadata[MetadataSignInEndsAt] = end
+	}
+	if held == (tokenrefresh.EndAnswered{}) {
+		delete(auth.Metadata, MetadataSignInEndAnswered)
+	} else {
+		auth.Metadata[MetadataSignInEndAnswered] = map[string]any{"end": held.End, "at": held.At}
+	}
+}
+
+// signInEndAnswered reads the answer the token file holds the next one against.
+func signInEndAnswered(auth *Auth) tokenrefresh.EndAnswered {
+	if auth == nil || auth.Metadata == nil {
+		return tokenrefresh.EndAnswered{}
+	}
+	raw, ok := auth.Metadata[MetadataSignInEndAnswered].(map[string]any)
+	if !ok {
+		return tokenrefresh.EndAnswered{}
+	}
+	end, _ := raw["end"].(string)
+	at, _ := raw["at"].(string)
+	return tokenrefresh.EndAnswered{End: end, At: at}
 }
 
 // SignInState is how a credential's sign-in stands, by its refreshes.

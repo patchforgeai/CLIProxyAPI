@@ -235,9 +235,9 @@ func SignInEnd(receivedAt time.Time, expiresIn *int64) (time.Time, bool) {
 // EndAfterRefresh is when a sign-in ends once a refresh answered (RFC 3339, empty when unknown):
 // the earlier of the end it kept and the end the answer gave, as Claude Code keeps it, since a
 // refresh never makes a sign-in last longer; the kept one when the answer gave none. A sign-in
-// with no kept end learns none from a refresh, as in Claude Code: a refresh's answer may give a
-// fresh lifetime rather than what is left of the sign-in's, and an end later than the real one
-// would say it lasts when it does not. Only a sign-in's own answer gives its end.
+// with no kept end learns none from one answer: it may give a fresh lifetime rather than what is
+// left of the sign-in's, and an end later than the real one would say it lasts when it does not.
+// EndAfterAnswers learns one from two answers that agree.
 func EndAfterRefresh(kept, answered string) string {
 	keptAt, keptOK := ParseEnd(kept)
 	if !keptOK {
@@ -247,6 +247,56 @@ func EndAfterRefresh(kept, answered string) string {
 		return FormatEnd(answeredAt)
 	}
 	return FormatEnd(keptAt)
+}
+
+// EndAnswered is the end a refresh's answer gave while the sign-in kept none, and when that
+// answer came (RFC 3339 both): what a later answer is held against (EndAfterAnswers). Zero: none.
+type EndAnswered struct {
+	End string
+	At  string
+}
+
+const (
+	// EndsAgreeWithin is how close two answers' ends lie when both give what is left of one
+	// sign-in: the same time, but for rounding to the second at each end.
+	EndsAgreeWithin = time.Minute
+	// AnswersApart is how far apart two answers must come to tell what is left of a sign-in from a
+	// fresh lifetime: a fresh lifetime moves the end as far as the answers lie apart, far past
+	// EndsAgreeWithin. Claude's refreshes come about four hours apart.
+	AnswersApart = time.Hour
+)
+
+// EndAfterAnswers is EndAfterRefresh for a sign-in that kept no end, made before ends were kept
+// (devyre/README.md, "A sign-in's life"): it returns the end to keep (empty: none yet) and the
+// answer to hold the next one against. An answer that came at least AnswersApart after the one
+// held, giving the same end within EndsAgreeWithin, says what is left of the sign-in rather than
+// a fresh lifetime (which would have moved the end as far as the answers lie apart): the earlier
+// of the two ends is kept from then on. One that gives another end replaces the one held; one
+// that came sooner after it leaves it held, for a later answer to be held against. A kept end
+// only ever moves earlier, as EndAfterRefresh keeps it, and nothing is held beside it.
+func EndAfterAnswers(kept string, held EndAnswered, answered string, at time.Time) (string, EndAnswered) {
+	if _, keptOK := ParseEnd(kept); keptOK {
+		return EndAfterRefresh(kept, answered), EndAnswered{}
+	}
+	answeredEnd, answeredOK := ParseEnd(answered)
+	if !answeredOK {
+		return "", held
+	}
+	heldEnd, heldEndOK := ParseEnd(held.End)
+	heldAt, heldAtOK := ParseEnd(held.At)
+	if !heldEndOK || !heldAtOK {
+		return "", EndAnswered{End: FormatEnd(answeredEnd), At: FormatEnd(at)}
+	}
+	if at.Sub(heldAt) < AnswersApart {
+		return "", held
+	}
+	if gap := answeredEnd.Sub(heldEnd); gap <= EndsAgreeWithin && gap >= -EndsAgreeWithin {
+		if answeredEnd.Before(heldEnd) {
+			return FormatEnd(answeredEnd), EndAnswered{}
+		}
+		return FormatEnd(heldEnd), EndAnswered{}
+	}
+	return "", EndAnswered{End: FormatEnd(answeredEnd), At: FormatEnd(at)}
 }
 
 // ParseEnd reads an end as the token files keep it (RFC 3339).

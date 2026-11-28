@@ -362,6 +362,75 @@ func TestARefreshNeverMakesASignInLastLonger(t *testing.T) {
 	}
 }
 
+// Claude's refresh answers give refresh_token_expires_in. Whether that is what is left of the
+// sign-in or a fresh lifetime, two answers four hours apart tell: what is left gives one end
+// twice, which is kept; a fresh lifetime moves the end with each answer, and none is kept.
+func TestTwoAnswersThatAgreeGiveTheEndOfASignInThatKeptNone(t *testing.T) {
+	first := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
+	fourHours := first.Add(4 * time.Hour)
+	end := time.Date(2026, 12, 8, 23, 54, 0, 0, time.UTC)
+	answer := func(received time.Time, expiresIn time.Duration) string {
+		seconds := int64(expiresIn / time.Second)
+		at, _ := SignInEnd(received, &seconds)
+		return FormatEnd(at)
+	}
+
+	t.Run("remaining time", func(t *testing.T) {
+		kept, held := EndAfterAnswers("", EndAnswered{}, answer(first, end.Sub(first)), first)
+		if kept != "" || held.End != FormatEnd(end) || held.At != FormatEnd(first) {
+			t.Fatalf("one answer: kept %q, held %+v; want none kept and the answer held", kept, held)
+		}
+		// Four hours on, the same end, to the second but for the rounding of each answer.
+		kept, held = EndAfterAnswers("", held, answer(fourHours, end.Sub(fourHours)+2*time.Second), fourHours)
+		if kept != FormatEnd(end) || held != (EndAnswered{}) {
+			t.Fatalf("two answers that agree: kept %q, held %+v; want %s kept, nothing held", kept, held, FormatEnd(end))
+		}
+		// Kept, it only ever moves earlier.
+		if got := EndAfterRefresh(kept, FormatEnd(end.Add(48*time.Hour))); got != FormatEnd(end) {
+			t.Fatalf("a later answer moved the learned end to %s", got)
+		}
+	})
+
+	t.Run("fresh lifetime", func(t *testing.T) {
+		const lifetime = 30 * 24 * time.Hour
+		kept, held := EndAfterAnswers("", EndAnswered{}, answer(first, lifetime), first)
+		kept, held = EndAfterAnswers(kept, held, answer(fourHours, lifetime), fourHours)
+		if kept != "" {
+			t.Fatalf("a fresh lifetime at each answer gave an end: %s", kept)
+		}
+		if held.End != FormatEnd(fourHours.Add(lifetime)) || held.At != FormatEnd(fourHours) {
+			t.Fatalf("the later answer is not the one held: %+v", held)
+		}
+		later := fourHours.Add(4 * time.Hour)
+		if kept, _ = EndAfterAnswers(kept, held, answer(later, lifetime), later); kept != "" {
+			t.Fatalf("a third fresh lifetime gave an end: %s", kept)
+		}
+	})
+
+	t.Run("answers too close to tell", func(t *testing.T) {
+		_, held := EndAfterAnswers("", EndAnswered{}, answer(first, end.Sub(first)), first)
+		soon := first.Add(10 * time.Minute)
+		kept, after := EndAfterAnswers("", held, answer(soon, end.Sub(soon)), soon)
+		if kept != "" || after != held {
+			t.Fatalf("an answer ten minutes on: kept %q, held %+v; want the first still held", kept, after)
+		}
+	})
+
+	t.Run("an answer without an end", func(t *testing.T) {
+		_, held := EndAfterAnswers("", EndAnswered{}, answer(first, end.Sub(first)), first)
+		if kept, after := EndAfterAnswers("", held, "", fourHours); kept != "" || after != held {
+			t.Fatalf("an answer without an end: kept %q, held %+v", kept, after)
+		}
+	})
+
+	t.Run("a kept end", func(t *testing.T) {
+		kept, held := EndAfterAnswers(FormatEnd(end), EndAnswered{End: FormatEnd(end), At: FormatEnd(first)}, FormatEnd(end.Add(-time.Hour)), fourHours)
+		if kept != FormatEnd(end.Add(-time.Hour)) || held != (EndAnswered{}) {
+			t.Fatalf("with an end kept: kept %q, held %+v", kept, held)
+		}
+	})
+}
+
 // A caller whose deadline ends while it waits for a slot gives up alone: the caller sharing its
 // refresh (the refresh loop beside a request) leads it once a slot frees, and gets its answer.
 func TestACallerGivingUpBeforeSendingFailsNoOtherCaller(t *testing.T) {
