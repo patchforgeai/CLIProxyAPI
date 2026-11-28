@@ -483,4 +483,8 @@ func TestDevyreARoutineRefreshSaysWhenTheNextIsDue(t *testing.T) {
 		entry.Data["access_expires_at"] != "2026-11-28T17:00:00Z" || entry.Data["credential"] != auth.ID {
 		t.Fatalf("fields = %+v", entry.Data)
 	}
+	// By the index Anvil's server logs too, which holds no address.
+	if index, _ := entry.Data["auth_index"].(string); index == "" || index != auth.EnsureIndex() {
+		t.Fatalf("auth_index = %v, the credential's index %q", entry.Data["auth_index"], auth.EnsureIndex())
+	}
 }

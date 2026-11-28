@@ -9,6 +9,7 @@ package auth
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
@@ -176,7 +177,10 @@ func logSignInChange(auth *Auth, step string, from, to SignInStatus) {
 	if auth == nil || (from.State == to.State && from.Reason == to.Reason) {
 		return
 	}
-	fields := log.Fields{"credential": auth.ID, "provider": auth.Provider, "step": step, "from": signInStateWord(from.State), "to": signInStateWord(to.State)}
+	fields := signInLogFields(auth)
+	fields["step"] = step
+	fields["from"] = signInStateWord(from.State)
+	fields["to"] = signInStateWord(to.State)
 	switch to.State {
 	case SignInEnded:
 		fields["reason"] = string(to.Reason)
@@ -204,7 +208,9 @@ func logSignInEnd(before, after *Auth) {
 	if !hasEnd || (hadEnd && was.Equal(now)) {
 		return
 	}
-	log.WithFields(log.Fields{"credential": after.ID, "provider": after.Provider, "ends_at": now.UTC().Format(time.RFC3339)}).
+	fields := signInLogFields(after)
+	fields["ends_at"] = now.UTC().Format(time.RFC3339)
+	log.WithFields(fields).
 		Infof("sign-in of %s ends at %s, as its token answers say", after.ID, now.UTC().Format(time.RFC3339))
 }
 
@@ -217,7 +223,8 @@ func logRefreshed(auth *Auth, answered string, now time.Time) {
 	if auth == nil {
 		return
 	}
-	fields := log.Fields{"credential": auth.ID, "provider": auth.Provider, "step": "refresh"}
+	fields := signInLogFields(auth)
+	fields["step"] = "refresh"
 	message := "sign-in of " + auth.ID + " refreshed"
 	if due, ok := nextRefreshCheckAt(now, auth, 0); ok {
 		fields["next_due"] = due.UTC().Format(time.RFC3339)
@@ -235,6 +242,19 @@ func logRefreshed(auth *Auth, answered string, now time.Time) {
 	log.WithFields(fields).Info(message)
 }
 
+// signInLogFields names a credential in the sign-in lines (devyre/README.md, "What the log
+// says"): by its ID, as every line of the router's does, and by its index (auth_index, a hash
+// that holds no address), which Anvil's server logs beside the account's own id, so the two
+// logs join without the server's carrying the token file's name and the address in it.
+// The index is read, never assigned here: the line may be of a copy another goroutine reads.
+func signInLogFields(auth *Auth) log.Fields {
+	index := strings.TrimSpace(auth.Index)
+	if index == "" {
+		index = stableAuthIndex(auth.indexSeed())
+	}
+	return log.Fields{"credential": auth.ID, "auth_index": index, "provider": auth.Provider}
+}
+
 func signInStateWord(state SignInState) string {
 	if state == SignInFine {
 		return "fine"
@@ -249,6 +269,6 @@ func (m *Manager) persistEndedSignIn(ctx context.Context, auth *Auth) {
 		return
 	}
 	if errPersist := m.persist(ctx, auth); errPersist != nil {
-		log.WithFields(log.Fields{"credential": auth.ID, "provider": auth.Provider}).Warnf("could not write that the sign-in of %s ended: %v", auth.ID, errPersist)
+		log.WithFields(signInLogFields(auth)).Warnf("could not write that the sign-in of %s ended: %v", auth.ID, errPersist)
 	}
 }

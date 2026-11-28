@@ -499,8 +499,10 @@ the end of a sign-in. Every refresh that gave new tokens says so at info too (20
 `logRefreshed`): "sign-in of <file> refreshed, next due <time>", with its access token's end
 (`access_expires_at`), the end its answer gave (`answered_end`, how an end is learned above) and the
 end kept (`ends_at`); before, a routine refresh left only the watcher's "auth file changed" at
-info. Anvil's server names an account by the same file name (its `authFile`) beside its own id, so
-the two logs read together. A save that failed and then landed, one still unsaved at shutdown, a
+info. Each of these sign-in lines carries the credential's index (`auth_index`, a hash of its
+file's path that holds no address: `signInLogFields`), which Anvil's server logs beside its own id
+for the account (`authIndex`), so the two logs read together without Anvil's carrying the file's
+name and the address in it. A save that failed and then landed, one still unsaved at shutdown, a
 refresh abandoned by a shutdown, tokens dropped or carried over are each a line of their own.
 
 The routine per-request lines moved to debug: an access line of a request answered below 400, and
