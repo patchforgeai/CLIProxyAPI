@@ -124,12 +124,12 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/thinking/devyre_requested_level.go` | `DevyreRequestedLevel`: the thinking level a request names, its suffix's or its body's in the source format; `DevyreSetRequestedLevel`: a copy of the body naming another level, or none |
 | `internal/thinking/devyre_requested_level_test.go` | Gemini, the Antigravity envelope, OpenAI, Responses and Claude bodies, suffixes, budgets, `auto` and `none`; the rewrite keeps capitals, removes, leaves a body naming no level and never changes the request's own |
 | `internal/authseal/authseal.go` | The auth files' key (`SetKey`), the sealed format (`Seal`, `Open`, the name as associated data), and the reads and writes every auth file goes through (`ReadFile`, `WriteFile`, `WriteJSON`) |
-| `internal/authseal/replace.go`, `replace_windows.go`, `replace_darwin.go`, `replace_other.go` | The atomic replace: a temporary file beside the auth file, its creation time kept (Windows, macOS), the rename tried again while another process's handle holds the file (Windows); the router's own reads open the file sharing its deletion (`openShared`), so they never hold the rename up |
-| `internal/auth/tokenrefresh/tokenrefresh.go` | The one refresh policy of Claude's and ChatGPT's accounts (`Refresh`): one request at a time a token, at most two a provider, a 429 holding the provider's next refreshes until its Retry-After, a replay only after a 5xx, and a `Failure` whose `Kind` says what it means for the sign-in (see [A sign-in's life](#a-sign-ins-life)) |
+| `internal/authseal/replace.go`, `replace_windows.go`, `replace_darwin.go`, `replace_other.go`, `replace_unix.go` | The atomic replace: a temporary file beside the auth file, its creation time kept (Windows, macOS), the rename tried again while another process's handle holds the file (Windows), the folder synced after it (`syncDir`, but on Windows); the router's own reads open the file sharing its deletion (`openShared`), so they never hold the rename up |
+| `internal/auth/tokenrefresh/tokenrefresh.go` | The one refresh policy of Claude's and ChatGPT's accounts (`Refresh`): one request at a time a token, at most two a provider, a 429 holding the provider's next refreshes until its Retry-After, a replay only after a 5xx, and a `Failure` whose `Kind` says what it means for the sign-in (see [A sign-in's life](#a-sign-ins-life)); a sign-in's end after a refresh (`EndAfterRefresh`, and `EndAfterAnswers` for one that kept none) |
 | `internal/auth/claude/devyre_sign_in_end_test.go` | A sign-in keeps the end Claude's answer gives, a refresh the earlier one, an answer without one leaves it unknown |
 | `internal/auth/tokenrefresh/tokenrefresh_test.go` | Each answer Claude Code 2.1.332 and Codex 0.162.1 name, and what it means; a caller giving up before sending fails no other caller of its token; a request that never left told from one whose answer was lost, through a real listener; an unreadable 200 never replayed; a 429's hold on its provider alone; Retry-After's forms and bounds; the end of a sign-in an answer gives; one request a token and two a provider; a refresh that outlives its caller |
 | `internal/authseal/migrate.go` | `SealDir`: the plaintext auth files sealed at start, the rest left as they are |
-| `internal/authseal/authseal_test.go`, `migrate_test.go`, `replace_windows_test.go`, `replace_darwin_test.go`, `replace_other_test.go` | Round trips and every refusal (another key, another name, a changed byte, malformed, no key); plaintext read with and without a key; the mode, no temporary file left, the creation time kept, the rename while another reader holds the file, and while the router's own does (never waiting), writes through a link, the encoder's bytes; the migration: what it seals and what it leaves, run twice, creation times, without a key |
+| `internal/authseal/authseal_test.go`, `migrate_test.go`, `replace_windows_test.go`, `replace_darwin_test.go`, `replace_other_test.go`, `replace_unix_test.go` | Round trips and every refusal (another key, another name, a changed byte, malformed, no key); plaintext read with and without a key; the mode, no temporary file left, the creation time kept, the rename while another reader holds the file, and while the router's own does (never waiting), writes through a link, the encoder's bytes; the migration: what it seals and what it leaves, run twice, creation times, without a key |
 | `internal/cmd/devyre_auth_seal.go` | `ReadStdinAuthFilesKey`: the key line on the shared stdin reader |
 | `internal/cmd/devyre_auth_seal_test.go` | The key line (CRLF, last line, empty, short, padded, standard base64, not base64, over-long; no error shows the line), and the password, the key and a shutdown line written at once |
 | `internal/cmd/devyre_lifeline.go` | The stdin lifeline: `SetStdinLifeline`, the shutdown line, the run context that ends with stdin, the password line (`ReadStdinPassword`, its reader shared with the key line) on the same buffered reader, and the listening line |
@@ -201,7 +201,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/api/handlers/openai/devyre_responses_interrupt_test.go` | In both modes: what Codex does on a steer (the interrupt unchanged on the upstream socket, its zero-output end passed through, the next create on the same socket, no error); interrupts before any response, after one ended and for an unknown id, answered without reaching upstream; the disabled-credential refusal |
 | `sdk/auth/devyre_filestore_seal_test.go` | The store with a key: a sign-in's file and a refresh's written sealed and listed back, an unchanged save not written, another key's file replaced by a save, nothing sealed listed without the key |
 | `sdk/cliproxy/auth/devyre_codex_recovery_test.go` | ChatGPT recovery lifts the credential-wide usage-limit block for every model, several models rejected together in either order, and a model-scoped usage limit; it needs new evidence and a response with room, keeps a per-minute rate limit, a model at capacity and a rejection that raced the usage call, and each provider's response lifts its own holds alone |
-| `sdk/cliproxy/auth/devyre_sign_in.go` | A sign-in's life: its end in the token file (`MetadataSignInEndsAt`, `SignInEndsAt`, `NoteSignInEnd`), how it stands (`SignInStatusOf`: fine, retrying or ended), the ended mark the token file keeps (`MetadataSignInEnded`), and what the same tokens read again keep of it (`devyreKeepSignInState`) |
+| `sdk/cliproxy/auth/devyre_sign_in.go` | A sign-in's life: its end in the token file (`MetadataSignInEndsAt`, `SignInEndsAt`, `NoteSignInEnd`, learned from two answers that agree through `MetadataSignInEndAnswered`), how it stands (`SignInStatusOf`: fine, retrying or ended), the ended mark the token file keeps (`MetadataSignInEnded`), and what the same tokens read again keep of it (`devyreKeepSignInState`) |
 | `sdk/cliproxy/auth/devyre_sign_in_test.go` | A refresh keeps the earlier end and learns none it had not kept; a new sign-in takes nothing of the old one's end |
 | `sdk/cliproxy/auth/devyre_refresh_outcome.go` | What a failed refresh does (`applyRefreshFailure`): a sign-in the provider ended, never refreshed again and written to the token file, or one retrying by why it failed (`passingRefreshBackoff`); each change logged at info (`logSignInChange`) |
 | `sdk/cliproxy/auth/devyre_refresh_outcome_test.go` | Claude's time limit ends the sign-in at once and for a restart too; an ended sign-in serves while its access token runs, and a request's 401 sends nothing; passing failures retried in 10, 20, 40 s, 5 min or a 429's wait (the count kept across the file read again), retrying since the first, a refresh not sent changing nothing, fine again after a refresh that works; the same tokens read again keep it, a new sign-in is a new chance; every change logged; a wake holds due refreshes |
@@ -222,8 +222,8 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/devyre_network.go`, `devyre_network_test.go` | The probe: a TCP connection to the token endpoint of each provider with a credential the loop renews, or to the proxy its refreshes go through (its own, else the configured one), worked out at each look; nothing with no such credential; tested for each way out and against a refused and an answering address |
 | `sdk/cliproxy/auth/devyre_focus.go` | `devyreFocusTakesOver`: whether session affinity gives a bound session up to a usable focus |
 | `sdk/cliproxy/auth/devyre_focus_test.go` | The focus in the selector (urgency, 5h, 7d and model-scoped gates, tiers, other providers, ends, rotation, the `focus` log reason) and under session affinity (explicit sessions, the fallback key, LCP, the log line, through the manager) |
-| `sdk/cliproxy/auth/devyre_limit_refusal.go` | `devyreLimitSummary`: a request no credential can take, while each one that takes it again in time is held for a limit, is refused as that limit (the model cooldown, ending as the first hold does) whatever keeps the others out until someone acts, a refused sign-in among it (`devyreSignedOut`); `devyreLimitOverSignIn`: a request whose last try met a refused sign-in while the rest are so held ends as the limit too |
-| `sdk/cliproxy/auth/devyre_limit_refusal_test.go` | A credential signed out (with no retry, or tried again in 30 minutes after a 401 or an invalid grant) and a turned-off one beside one held for the model's limit give the model cooldown with that hold's end, through the conductor's selection, the scheduler and the mixed scheduler; one failing for a moment beside it keeps the 503; every credential signed out keeps the terminal refusal; a request whose last try met a refused sign-in ends as the limit, and as the limit's own refusal when that came last |
+| `sdk/cliproxy/auth/devyre_limit_refusal.go` | `devyreLimitSummary`: a request no credential can take, while each one that takes it again in time is held for a limit, is refused as that limit (the model cooldown, ending as the first hold does) whatever keeps the others out until someone acts, a refused sign-in among it (`devyreSignedOut`); beside credentials reconnecting it is refused as passing (`accountsReconnectingError`, 503 `accounts_reconnecting`, Retry-After at the first try: `devyreReconnecting`, `devyreRefusal`); `devyreLimitOverSignIn`: a request whose last try met a refused sign-in while the rest are so held ends as that refusal too |
+| `sdk/cliproxy/auth/devyre_limit_refusal_test.go` | A credential signed out (with no retry, or tried again in 30 minutes after a 401 or an invalid grant) and a turned-off one beside one held for the model's limit give the model cooldown with that hold's end, through the conductor's selection, the scheduler and the mixed scheduler; one failing for a moment beside it keeps the 503; every credential signed out keeps the terminal refusal; a request whose last try met a refused sign-in ends as the limit, and as the limit's own refusal when that came last; every account out of a token, beside signed-out, turned-off and held ones, refused as reconnecting at the first try or hold's end through every way of picking, never beside a transient failure nor for an ended sign-in, and in place of a refused sign-in that met the last try |
 | `sdk/cliproxy/auth/devyre_model_allowance_recovery_test.go` | A credential-wide hold a Fable-only rejection set, as 2026-11-16's were, lifted by a usage reading with room in both shared windows: every other model served, Fable held while its own window is spent; kept with a shared window spent and for a rejection no window explains; `back in use` said only once the credential is |
 | `sdk/cliproxy/auth/devyre_placement.go` | What `SessionAffinitySelector` tells its fallback about a pick (new placement or failover, the credential left, the active bindings), the bindings a credential failure suspended, whether a subagent joins its parent's credential, and `CarrySessionBindings` for a rebuilt selector |
 | `sdk/cliproxy/auth/devyre_placement_test.go` | Stay power and its pools, a herd of failovers spreading over the credentials, the 429 retry through the conductor as a failover, released and removed bindings, forks and non-fork subagents, a failover that goes to a usable focus, the bounded suspended bindings, the active binding count |
@@ -392,12 +392,20 @@ The fork keeps it the same way in the sealed token file, as `refresh_token_expir
 (`sdk/cliproxy/auth/devyre_sign_in.go`), and lists it in the v8 credential listing as
 `sign_in.ends_at` (never in `/v0`). A new sign-in replaces it: the key is a token payload key, which
 a sign-in never takes from the file it replaces. ChatGPT's end is kept only if its answer gives
-`refresh_token_expires_in`; its ID token says nothing of it. A sign-in made before ends were kept
-has none until it is signed in again: as in Claude Code, a refresh only ever moves a kept end
-earlier, since its answer may give a fresh lifetime rather than what is left, and an end later
-than the real one would say a sign-in lasts when it does not. Nothing is guessed (Claude Code
-defaults a sign-in whose answer gave none to 30 days; this does not), and none is ever inferred
-from a file's times: Windows and macOS keep a file's creation time across a sign-in again.
+`refresh_token_expires_in`; its ID token says nothing of it. As in Claude Code, one refresh only
+ever moves a kept end earlier, since its answer may give a fresh lifetime rather than what is
+left, and an end later than the real one would say a sign-in lasts when it does not. A sign-in made
+before ends were kept learns its end from two answers instead (2026-11-28,
+`tokenrefresh.EndAfterAnswers`): the token file holds the end the last answer gave and when
+(`sign_in_end_answered`, `{end, at}`, a token payload key too), and an answer at least an hour
+later (`AnswersApart`) that gives the same end within a minute (`EndsAgreeWithin`) says what is
+left of the sign-in, so the earlier of the two is kept from then on. A fresh lifetime moves the end
+as far as the answers lie apart, so it never agrees, and no end is kept; an answer that came sooner
+leaves the held one for a later answer to be held against. Before, every sign-in made before ends
+were kept had none until it was signed in again (this Mac's seven Claude sign-ins, so no warning a
+week ahead would come). Nothing is guessed (Claude Code defaults a sign-in whose answer gave none
+to 30 days; this does not), and none is ever inferred from a file's times: Windows and macOS keep a
+file's creation time across a sign-in again.
 
 ### A sign-in the provider ended
 
@@ -487,8 +495,13 @@ Every failed refresh names its credential (its file name, never a token): `token
 <file>, attempt N, failed: <answer>` at warn, per request sent. Every change of how a sign-in stands
 is logged at info, with the credential, the step (`refresh`, `save`, `shutdown`), why, the
 provider's answer and the next try: into and out of `retrying` and `ended`, and when an answer moves
-the end of a sign-in. A save that failed and then landed, one still unsaved at shutdown, a refresh
-abandoned by a shutdown, tokens dropped or carried over are each a line of their own.
+the end of a sign-in. Every refresh that gave new tokens says so at info too (2026-11-28,
+`logRefreshed`): "sign-in of <file> refreshed, next due <time>", with its access token's end
+(`access_expires_at`), the end its answer gave (`answered_end`, how an end is learned above) and the
+end kept (`ends_at`); before, a routine refresh left only the watcher's "auth file changed" at
+info. Anvil's server names an account by the same file name (its `authFile`) beside its own id, so
+the two logs read together. A save that failed and then landed, one still unsaved at shutdown, a
+refresh abandoned by a shutdown, tokens dropped or carried over are each a line of their own.
 
 The routine per-request lines moved to debug: an access line of a request answered below 400, and
 a session-affinity cache hit or fallback cache hit. At info they were nine lines in ten, so the
@@ -532,6 +545,11 @@ the only ones left. So:
   spent token over its successor's. Anvil's supervisor restarts a router on a moved port while the
   old one may still be exiting; both refreshing a credential that came due would spend its token
   twice, and one of them would get `invalid_grant`.
+- The folder is synced after each rename (2026-11-28, `syncDir`, `internal/authseal`): without it,
+  a crash or a power cut right after a save could leave the folder naming the old file, and the
+  refresh token the provider already replaced would be sent again and refused for good. A file
+  system that cannot sync a folder (`EINVAL`, `ENOTSUP`) is left as it is; Windows gives no folder
+  to flush and journals the rename (NTFS), so it does nothing more there.
 - On Windows a rename over a file that a handle holds open without sharing its deletion fails, as
   Go's `os.Open` opens it; the replace tried again for about 1.7 s, then the save failed. Every
   read of an auth file goes through `authseal.ReadFile`, which now opens it sharing its deletion
@@ -657,6 +675,20 @@ scheduler and the mixed-provider scheduler decide it alike. Before the router he
 credential's 30-minute retry as a reason to answer 503, and ended such a request with the 401,
 which Claude Code reports as a sign-in to fix (checked against Anvil's live test of the router
 build, `apps/server/src/router/limitBesideSignedOut.test.ts`).
+
+### Every account reconnecting is a passing refusal
+
+A request every candidate of which is reconnecting (its access token ran out and the router renews
+it by itself: a passing refresh failure's next try, or a refresh that is due), each other one held
+for a limit or out until someone acts, is refused with its own code (2026-11-28,
+`accountsReconnectingError`): 503 `accounts_reconnecting`, `retry_seconds` in its body and
+Retry-After at the first try, or the first hold's end where that comes sooner, through the
+conductor's selection and both schedulers alike, and in place of a refused sign-in that met the
+last try (`devyreLimitOverSignIn`). Upstream answered 503 "no auth available", which Claude Code
+read as a server error: the turn ended "Claude's API returned a server error" and Anvil had nothing
+to take the session up by. Anvil reads the code as passing ("This computer’s Claude accounts are
+reconnecting") and takes the session up as an account serves again. Beside one that comes back by
+itself for another reason, the refusal stays upstream's 503.
 
 ### A cooldown reset forgets the readings before it
 
@@ -973,7 +1005,7 @@ The flags are off by default and change nothing else. The Docker deployment does
 
 - **The key** is the line after the password line under `-password-stdin`, or the first line without it: 32 bytes in base64url without padding. It is never on the command line or in the environment, and lives in memory only. A missing, empty or malformed line stops the server with exit code 1, and the error never shows the line.
 - **The format.** A sealed file is one line, `cpa-sealed-auth.v1.<nonce>.<ciphertext>`, both base64url: AES-256-GCM with a fresh 96-bit nonce at every write, over the file's JSON. The associated data is `cpa-sealed-auth.v1`, a newline and the file's base name in Unicode NFC and lower case (the forms Windows and macOS give one file), so a sealed file opens only under its own name: moved or copied to another one, it is refused like a changed file. It is never valid JSON, so code that reads it as JSON fails instead of taking it for a credential. The names stay `*.json`: they are the credentials' IDs.
-- **Writes.** Every write of an auth file goes through `internal/authseal`: each provider's token storage, the store's metadata saves (refreshes, status changes), uploads, field changes, and plugin saves. The content goes to a temporary file beside the auth file (`.<name>.<random>.tmp`, owner-only, synced), which is renamed over it, so a kill mid-write leaves the old file or the new one, never part of a credential. That holds with or without a key; without one the file is the plaintext JSON as before. The replaced file keeps its creation time on Windows (`SetFileTime`) and macOS (`setattrlist`); Linux lets no program set it, so there a rewritten file's creation is its last write. On Windows a rename over a file that another handle holds open without sharing its deletion (Go's `os.Open`, which the watcher reads with) is refused, so the write tries again for about 1.7 s.
+- **Writes.** Every write of an auth file goes through `internal/authseal`: each provider's token storage, the store's metadata saves (refreshes, status changes), uploads, field changes, and plugin saves. The content goes to a temporary file beside the auth file (`.<name>.<random>.tmp`, owner-only, synced), which is renamed over it, and the folder is synced after the rename (but on Windows), so a kill or a power cut mid-write leaves the old file or the new one, never part of a credential. That holds with or without a key; without one the file is the plaintext JSON as before. The replaced file keeps its creation time on Windows (`SetFileTime`) and macOS (`setattrlist`); Linux lets no program set it, so there a rewritten file's creation is its last write. On Windows a rename over a file that another handle holds open without sharing its deletion (Go's `os.Open`, which the watcher reads with) is refused, so the write tries again for about 1.7 s.
 - **Reads.** Every read of an auth file opens a sealed one with the key and takes a plaintext one as it is: the store, the watcher and its synthesizer, the management routes, the plugin host and the CLI logins. The watcher hashes the plaintext, so a sealed rewrite of the same JSON, with another nonce, is no change. A sealed file that does not open (no key, another key, changed, renamed) is logged by name and not loaded, and the server never rewrites or removes it on its own; a sign-in or an upload of that account replaces it.
 - **At start**, before anything loads them, every plaintext `*.json` file in `auth-dir` and its subfolders is sealed in place, atomically and keeping its creation time, so adding the key loses no sign-in. A file that is not JSON, a link, and a sealed file this key cannot open are left as they are, each logged by name. A plaintext file placed there while the server runs is read as it is, and sealed at its next write or the next start.
 - **The management API** answers as before: an upload takes JSON and stores it sealed, a download answers the JSON, and the listing reports `account_uuid` too (a Claude account's), which a supervisor used to read from the file itself.
