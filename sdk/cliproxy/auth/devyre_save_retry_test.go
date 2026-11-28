@@ -69,9 +69,14 @@ func TestDevyreAFailedSaveOfRotatedTokensIsTriedUntilItLands(t *testing.T) {
 	if got := savedRefreshToken(&store.memoryAuthTestStore, "claude-a.json"); got != "rotated-refresh" {
 		t.Fatalf("saved %q, want the rotated token once a save landed", got)
 	}
+	saved, _ := manager.GetByID("claude-a.json")
 	landed := false
 	for _, entry := range hook.AllEntries() {
-		if entry.Level == log.InfoLevel && strings.HasPrefix(entry.Message, "saved claude-a.json after 3 failed tries") {
+		if entry.Level == log.InfoLevel && strings.HasPrefix(entry.Message, "saved "+signInName(saved)+" after 3 failed tries") {
+			// By its index, never the token file's name, which holds the account's address.
+			if entry.Data["auth_index"] != saved.SignInIndex() || strings.Contains(entry.Message, saved.ID) {
+				t.Fatalf("the save named its credential otherwise: %q %+v", entry.Message, entry.Data)
+			}
 			landed = true
 		}
 	}

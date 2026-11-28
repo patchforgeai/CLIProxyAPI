@@ -405,7 +405,7 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 // (internal/auth/tokenrefresh), and returns the new tokens with the end of the sign-in when the
 // answer gives it. It does not look the account's profile up: the caller saves the rotated
 // tokens first (FetchOAuthProfile after), so a lookup that fails or hangs never holds them off
-// disk. account names the credential in logs.
+// disk. account names the credential in logs: its index, which holds no address.
 func (o *ClaudeAuth) RefreshTokens(ctx context.Context, account, refreshToken string) (*ClaudeTokenData, error) {
 	if refreshToken == "" {
 		return nil, fmt.Errorf("refresh token is required")

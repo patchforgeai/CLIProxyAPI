@@ -66,8 +66,10 @@ func rebaseRefreshedAuth(base, existing, updated *Auth) (*Auth, error) {
 	rebased.RefreshFailures = updated.RefreshFailures
 	rebased.Status = updated.Status
 	rebased.devyreSignIn = updated.devyreSignIn
-	log.WithFields(log.Fields{"credential": existing.ID, "provider": existing.Provider, "step": "save"}).
-		Infof("the tokens refreshed for %s go to it as registered again while it refreshed", existing.ID)
+	fields := signInLogFields(existing)
+	fields["step"] = "save"
+	log.WithFields(fields).
+		Infof("the tokens refreshed for %s go to it as registered again while it refreshed", signInName(existing))
 	return rebased, nil
 }
 
@@ -81,7 +83,9 @@ func (m *Manager) followRefresh(ctx context.Context, exec ProviderExecutor, save
 	followed, err := follower.AfterRefresh(ctx, saved.Clone())
 	if err != nil {
 		if ctx.Err() == nil {
-			log.WithFields(log.Fields{"credential": saved.ID, "provider": saved.Provider, "step": "after refresh"}).Warnf("after refreshing %s: %v", saved.ID, err)
+			fields := signInLogFields(saved)
+			fields["step"] = "after refresh"
+			log.WithFields(fields).Warnf("after refreshing %s: %v", signInName(saved), err)
 		}
 		return saved
 	}

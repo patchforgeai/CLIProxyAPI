@@ -295,12 +295,12 @@ func TestDevyreEveryChangeOfASignInIsLogged(t *testing.T) {
 	var changes []string
 	refreshed := 0
 	for _, entry := range hook.AllEntries() {
-		if entry.Level == log.InfoLevel && strings.HasPrefix(entry.Message, "sign-in of "+auth.ID) {
-			if entry.Data["credential"] != auth.ID || entry.Data["step"] != "refresh" {
+		if entry.Level == log.InfoLevel && strings.HasPrefix(entry.Message, "sign-in of "+signInName(auth)) {
+			if entry.Data["auth_index"] != auth.SignInIndex() || entry.Data["step"] != "refresh" {
 				t.Fatalf("a change logged without its credential or step: %+v", entry.Data)
 			}
 			// Each refresh that gave new tokens says so, the routine ones too (logRefreshed).
-			if strings.HasPrefix(entry.Message, "sign-in of "+auth.ID+" refreshed") && entry.Data["from"] == nil {
+			if strings.HasPrefix(entry.Message, "sign-in of "+signInName(auth)+" refreshed") && entry.Data["from"] == nil {
 				refreshed++
 				if entry.Data["access_expires_at"] == nil {
 					t.Fatalf("a refresh logged without its access token's end: %+v", entry.Data)
@@ -476,15 +476,19 @@ func TestDevyreARoutineRefreshSaysWhenTheNextIsDue(t *testing.T) {
 	if entry == nil || entry.Level != log.InfoLevel {
 		t.Fatalf("no info line for a routine refresh: %+v", entry)
 	}
-	if entry.Message != "sign-in of claude-1a2b3c4d.json refreshed, next due 2026-11-28T12:12:00Z" {
+	if entry.Message != "sign-in of claude "+auth.EnsureIndex()+" refreshed, next due 2026-11-28T12:12:00Z" {
 		t.Fatalf("message = %q", entry.Message)
 	}
 	if entry.Data["answered_end"] != "2026-12-08T23:54:01Z" || entry.Data["ends_at"] != "2026-12-08T23:54:00Z" ||
-		entry.Data["access_expires_at"] != "2026-11-28T17:00:00Z" || entry.Data["credential"] != auth.ID {
+		entry.Data["access_expires_at"] != "2026-11-28T17:00:00Z" {
 		t.Fatalf("fields = %+v", entry.Data)
 	}
-	// By the index Anvil's server logs too, which holds no address.
+	// By the index Anvil's server logs too, which holds no address; never by the token file's
+	// name, which holds it (the attack on round 4 of Anvil's convenience audit).
 	if index, _ := entry.Data["auth_index"].(string); index == "" || index != auth.EnsureIndex() {
 		t.Fatalf("auth_index = %v, the credential's index %q", entry.Data["auth_index"], auth.EnsureIndex())
+	}
+	if _, named := entry.Data["credential"]; named || strings.Contains(entry.Message, auth.ID) {
+		t.Fatalf("the token file's name is in the line: %q %+v", entry.Message, entry.Data)
 	}
 }

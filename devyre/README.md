@@ -491,19 +491,23 @@ apart), so nothing argued for another. At most two refreshes of a provider go ou
 
 ### The log says why a sign-in changed
 
-Every failed refresh names its credential (its file name, never a token): `token refresh of
-<file>, attempt N, failed: <answer>` at warn, per request sent. Every change of how a sign-in stands
-is logged at info, with the credential, the step (`refresh`, `save`, `shutdown`), why, the
-provider's answer and the next try: into and out of `retrying` and `ended`, and when an answer moves
-the end of a sign-in. Every refresh that gave new tokens says so at info too (2026-11-28,
-`logRefreshed`): "sign-in of <file> refreshed, next due <time>", with its access token's end
+Every failed refresh names its credential (never a token): `token refresh of <provider> <index>,
+attempt N, failed: <answer>` at warn, per request sent. Every change of how a sign-in stands is
+logged at info, with the credential, the step (`refresh`, `save`, `shutdown`), why, the provider's
+answer and the next try: into and out of `retrying` and `ended`, and when an answer moves the end
+of a sign-in. Every refresh that gave new tokens says so at info too (2026-11-28, `logRefreshed`):
+"sign-in of <provider> <index> refreshed, next due <time>", with its access token's end
 (`access_expires_at`), the end its answer gave (`answered_end`, how an end is learned above) and the
 end kept (`ends_at`); before, a routine refresh left only the watcher's "auth file changed" at
-info. Each of these sign-in lines carries the credential's index (`auth_index`, a hash of its
-file's path that holds no address: `signInLogFields`), which Anvil's server logs beside its own id
-for the account (`authIndex`), so the two logs read together without Anvil's carrying the file's
-name and the address in it. A save that failed and then landed, one still unsaved at shutdown, a
-refresh abandoned by a shutdown, tokens dropped or carried over are each a line of their own.
+info. A save that failed and then landed, one still unsaved at shutdown, a refresh abandoned by a
+shutdown, tokens dropped or carried over are each a line of their own. Each of these sign-in lines
+names the credential by its provider and index alone (`auth_index`, a hash of its file's path:
+`signInLogFields`, `signInName`, `Auth.SignInIndex`), never by its ID, the token file's name, which
+holds the account's address (2026-11-28, the attack on round 4 of Anvil's convenience audit:
+`credential` and the words of every sign-in line carried it). Anvil's server logs the same index
+beside its own id for the account (`authIndex`), so the two logs read together and neither names an
+address. The upstream's own lines (the watcher's "auth file changed", a persist that failed, the
+selector's and the conductor's) still name the file.
 
 The routine per-request lines moved to debug: an access line of a request answered below 400, and
 a session-affinity cache hit or fallback cache hit. At info they were nine lines in ten, so the

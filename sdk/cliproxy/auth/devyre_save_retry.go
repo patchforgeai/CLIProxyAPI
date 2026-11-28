@@ -112,8 +112,11 @@ func (m *Manager) devyreNoteSave(auth *Auth, err error) {
 	if err == nil {
 		if pending := r.pending[auth.ID]; pending != nil {
 			delete(r.pending, auth.ID)
-			log.WithFields(log.Fields{"credential": auth.ID, "provider": auth.Provider, "step": "save", "tries": pending.failures + 1}).
-				Infof("saved %s after %d failed tries over %s", auth.ID, pending.failures, time.Since(pending.since).Round(time.Second))
+			fields := signInLogFields(auth)
+			fields["step"] = "save"
+			fields["tries"] = pending.failures + 1
+			log.WithFields(fields).
+				Infof("saved %s after %d failed tries over %s", signInName(auth), pending.failures, time.Since(pending.since).Round(time.Second))
 		}
 		return
 	}
@@ -131,8 +134,11 @@ func (m *Manager) devyreNoteSave(auth *Auth, err error) {
 	wait := saveRetryBase << min(pending.failures-1, 6)
 	pending.next = now.Add(min(wait, saveRetryMax))
 	if pending.failures <= 3 || pending.failures%10 == 0 {
-		log.WithFields(log.Fields{"credential": auth.ID, "provider": auth.Provider, "step": "save", "tries": pending.failures}).
-			Warnf("could not save %s (try %d): %v; trying again at %s", auth.ID, pending.failures, err, pending.next.Format(time.RFC3339))
+		fields := signInLogFields(auth)
+		fields["step"] = "save"
+		fields["tries"] = pending.failures
+		log.WithFields(fields).
+			Warnf("could not save %s (try %d): %v; trying again at %s", signInName(auth), pending.failures, err, pending.next.Format(time.RFC3339))
 	}
 	if !r.stopped { // stopping: the next flush tries it
 		m.armSaveRetryLocked(r)
@@ -207,8 +213,10 @@ func (m *Manager) FlushPendingSaves() []string {
 	unsaved := make([]string, 0, len(r.pending))
 	for id, pending := range r.pending {
 		unsaved = append(unsaved, id)
-		log.WithFields(log.Fields{"credential": id, "step": "save", "tries": pending.failures}).
-			Warnf("%s is not saved at shutdown: %s", id, pending.lastErr)
+		fields, name := m.signInFieldsOf(id)
+		fields["step"] = "save"
+		fields["tries"] = pending.failures
+		log.WithFields(fields).Warnf("%s is not saved at shutdown: %s", name, pending.lastErr)
 	}
 	return unsaved
 }
@@ -276,8 +284,10 @@ func (m *Manager) keepUnspentTokens(existing, replacement *Auth) bool {
 			replacement.Metadata[key] = value
 		}
 	}
-	log.WithFields(log.Fields{"credential": existing.ID, "provider": existing.Provider, "step": "save"}).
-		Warnf("the token file of %s holds a refresh token already spent: its newer tokens are kept and written again", existing.ID)
+	fields := signInLogFields(existing)
+	fields["step"] = "save"
+	log.WithFields(fields).
+		Warnf("the token file of %s holds a refresh token already spent: its newer tokens are kept and written again", signInName(existing))
 	return true
 }
 

@@ -91,7 +91,8 @@ func (k Kind) Terminal() bool {
 // Failure is a refresh that did not give new tokens.
 type Failure struct {
 	Provider string
-	// Account names the credential in logs (its file name; never a token).
+	// Account names the credential in logs: its index (auth_index, a hash of its file's path),
+	// which holds no address; never a token, nor the file's name, which holds the address.
 	Account string
 	Kind    Kind
 	// Status is the token endpoint's HTTP status; 0 when no answer came.
@@ -321,7 +322,8 @@ func FormatEnd(at time.Time) string {
 type Exchange struct {
 	// Provider names the provider ("claude", "codex"): its refreshes share the hold and slots.
 	Provider string
-	// Account names the credential in logs (its file name).
+	// Account names the credential in logs: its index (cliproxyauth `Auth.SignInIndex`), which
+	// holds no address; never the file's name, which holds it.
 	Account      string
 	RefreshToken string
 	// Send sends the provider's own refresh request with ctx.
@@ -509,8 +511,8 @@ func run(ctx context.Context, x Exchange) (*Answer, error) {
 		}
 		failure.Attempts = attempt
 		last = failure
-		log.WithFields(log.Fields{"provider": x.Provider, "credential": x.Account, "kind": failure.Kind}).
-			Warnf("token refresh of %s, attempt %d, failed: %v", x.Account, attempt, failure)
+		log.WithFields(log.Fields{"provider": x.Provider, "auth_index": x.Account, "kind": failure.Kind}).
+			Warnf("token refresh of %s %s, attempt %d, failed: %v", x.Provider, x.Account, attempt, failure)
 		if failure.Kind == KindRateLimited {
 			hold(x.Provider, failure.Wait)
 		}

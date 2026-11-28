@@ -185,18 +185,18 @@ func logSignInChange(auth *Auth, step string, from, to SignInStatus) {
 	case SignInEnded:
 		fields["reason"] = string(to.Reason)
 		fields["answer"] = to.Answer
-		log.WithFields(fields).Infof("sign-in of %s ended: the provider refused its refresh token (%s), never refreshed again until it is signed in again", auth.ID, to.Answer)
+		log.WithFields(fields).Infof("sign-in of %s ended: the provider refused its refresh token (%s), never refreshed again until it is signed in again", signInName(auth), to.Answer)
 	case SignInRetrying:
 		fields["reason"] = string(to.Reason)
 		fields["answer"] = to.Answer
 		fields["next_try"] = to.NextTryAt.UTC().Format(time.RFC3339)
-		log.WithFields(fields).Infof("sign-in of %s retrying: its refresh failed (%s: %s), next try at %s", auth.ID, to.Reason, to.Answer, to.NextTryAt.UTC().Format(time.RFC3339))
+		log.WithFields(fields).Infof("sign-in of %s retrying: its refresh failed (%s: %s), next try at %s", signInName(auth), to.Reason, to.Answer, to.NextTryAt.UTC().Format(time.RFC3339))
 	default:
 		if !from.Since.IsZero() {
 			fields["for"] = time.Since(from.Since).Round(time.Second).String()
 		}
 		fields["reason"] = string(from.Reason)
-		log.WithFields(fields).Infof("sign-in of %s refreshed again, after %s", auth.ID, signInStateWord(from.State))
+		log.WithFields(fields).Infof("sign-in of %s refreshed again, after %s", signInName(auth), signInStateWord(from.State))
 	}
 }
 
@@ -211,7 +211,7 @@ func logSignInEnd(before, after *Auth) {
 	fields := signInLogFields(after)
 	fields["ends_at"] = now.UTC().Format(time.RFC3339)
 	log.WithFields(fields).
-		Infof("sign-in of %s ends at %s, as its token answers say", after.ID, now.UTC().Format(time.RFC3339))
+		Infof("sign-in of %s ends at %s, as its token answers say", signInName(after), now.UTC().Format(time.RFC3339))
 }
 
 // logRefreshed says, at info, each refresh that gave new tokens (devyre/README.md, "What the log
@@ -225,7 +225,7 @@ func logRefreshed(auth *Auth, answered string, now time.Time) {
 	}
 	fields := signInLogFields(auth)
 	fields["step"] = "refresh"
-	message := "sign-in of " + auth.ID + " refreshed"
+	message := "sign-in of " + signInName(auth) + " refreshed"
 	if due, ok := nextRefreshCheckAt(now, auth, 0); ok {
 		fields["next_due"] = due.UTC().Format(time.RFC3339)
 		message += ", next due " + due.UTC().Format(time.RFC3339)
@@ -243,16 +243,39 @@ func logRefreshed(auth *Auth, answered string, now time.Time) {
 }
 
 // signInLogFields names a credential in the sign-in lines (devyre/README.md, "What the log
-// says"): by its ID, as every line of the router's does, and by its index (auth_index, a hash
-// that holds no address), which Anvil's server logs beside the account's own id, so the two
-// logs join without the server's carrying the token file's name and the address in it.
-// The index is read, never assigned here: the line may be of a copy another goroutine reads.
+// says"): by its provider and its index (auth_index, a hash of its file's path), never by its ID,
+// the token file's name, which holds the account's address. Anvil's server logs the same index
+// beside its own id of the account (authIndex), so the two logs join, and neither names an
+// address. The index is read, never assigned here: the line may be of a copy another goroutine
+// reads.
 func signInLogFields(auth *Auth) log.Fields {
-	index := strings.TrimSpace(auth.Index)
-	if index == "" {
-		index = stableAuthIndex(auth.indexSeed())
+	return log.Fields{"auth_index": auth.SignInIndex(), "provider": auth.Provider}
+}
+
+// signInName names a credential in a sign-in line's words as its fields do: "claude
+// 3f9a61c0e4b2d817", its provider and its index.
+func signInName(auth *Auth) string {
+	return auth.Provider + " " + auth.SignInIndex()
+}
+
+// SignInIndex is the credential's index as the sign-in lines name it (auth_index, a hash of its
+// file's path, which holds no address): its own where one is assigned, else the one it would be
+// given, read and never assigned, since the line may be of a copy another goroutine reads.
+func (a *Auth) SignInIndex() string {
+	if index := strings.TrimSpace(a.Index); index != "" {
+		return index
 	}
-	return log.Fields{"credential": auth.ID, "auth_index": index, "provider": auth.Provider}
+	return stableAuthIndex(a.indexSeed())
+}
+
+// signInFieldsOf names the credential `id` in a sign-in line, as signInLogFields and signInName
+// do, where only its ID is at hand (a shutdown's): as one no longer registered, by no name, when
+// it is gone.
+func (m *Manager) signInFieldsOf(id string) (log.Fields, string) {
+	if auth, ok := m.GetByID(id); ok && auth != nil {
+		return signInLogFields(auth), signInName(auth)
+	}
+	return log.Fields{}, "a credential no longer registered"
 }
 
 func signInStateWord(state SignInState) string {
@@ -269,6 +292,6 @@ func (m *Manager) persistEndedSignIn(ctx context.Context, auth *Auth) {
 		return
 	}
 	if errPersist := m.persist(ctx, auth); errPersist != nil {
-		log.WithFields(signInLogFields(auth)).Warnf("could not write that the sign-in of %s ended: %v", auth.ID, errPersist)
+		log.WithFields(signInLogFields(auth)).Warnf("could not write that the sign-in of %s ended: %v", signInName(auth), errPersist)
 	}
 }

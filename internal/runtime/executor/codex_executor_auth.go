@@ -32,7 +32,7 @@ func (e *CodexExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*
 		return auth, nil
 	}
 	svc := codexauth.NewCodexAuthWithProxyURL(e.cfg, auth.ProxyURL)
-	td, err := svc.RefreshTokens(ctx, auth.ID, refreshToken)
+	td, err := svc.RefreshTokens(ctx, auth.SignInIndex(), refreshToken)
 	if err != nil {
 		return nil, err
 	}

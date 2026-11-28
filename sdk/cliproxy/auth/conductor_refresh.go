@@ -707,8 +707,10 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	saved, errUpdate := m.UpdateRefreshedAuth(saveCtx, base, updated)
 	if errUpdate != nil {
 		if errors.Is(errUpdate, errRefreshSuperseded) {
-			log.WithFields(log.Fields{"credential": auth.ID, "provider": auth.Provider, "step": "save"}).
-				Infof("the tokens refreshed for %s are dropped: its tokens were replaced while it refreshed (a new sign-in)", auth.ID)
+			fields := signInLogFields(auth)
+			fields["step"] = "save"
+			log.WithFields(fields).
+				Infof("the tokens refreshed for %s are dropped: its tokens were replaced while it refreshed (a new sign-in)", signInName(auth))
 			if current, ok := m.GetByID(id); ok {
 				return current, nil
 			}
