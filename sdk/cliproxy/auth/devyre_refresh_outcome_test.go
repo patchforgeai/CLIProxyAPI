@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -410,5 +412,29 @@ func TestDevyreTheWakeWaitEndsWhenTheNetworkAnswers(t *testing.T) {
 	}
 	if got := looks.Load(); got != 3 {
 		t.Fatalf("the network was looked at %d times, want until it answered (3)", got)
+	}
+}
+
+// A wake's look at the network dials the ways out of the credentials the loop renews alone: not a
+// disabled one, an API key or a sign-in its provider ended, none of which is ever refreshed.
+func TestDevyreAWakeLooksOnlyAtTheWaysRefreshesLeave(t *testing.T) {
+	manager := NewManager(nil, nil, nil)
+	ended := map[string]any{MetadataSignInEnded: map[string]any{"reason": "expired", "at": "2026-11-27T00:00:00Z"}}
+	for _, auth := range []*Auth{
+		{ID: "claude.json", Provider: "claude", Metadata: map[string]any{}},
+		{ID: "codex.json", Provider: "codex", ProxyURL: "socks5://proxy.example", Metadata: map[string]any{}},
+		{ID: "off.json", Provider: "gemini", Disabled: true, Metadata: map[string]any{}},
+		{ID: "key.json", Provider: "gemini", Attributes: map[string]string{"api_key": "k"}},
+		{ID: "ended.json", Provider: "kimi", Metadata: ended},
+	} {
+		if _, err := manager.Register(WithSkipPersist(context.Background()), auth); err != nil {
+			t.Fatal(err)
+		}
+	}
+	routes := manager.RefreshRoutes()
+	sort.Slice(routes, func(i, j int) bool { return routes[i].Provider < routes[j].Provider })
+	want := []RefreshRoute{{Provider: "claude"}, {Provider: "codex", ProxyURL: "socks5://proxy.example"}}
+	if !reflect.DeepEqual(routes, want) {
+		t.Fatalf("routes = %+v, want %+v", routes, want)
 	}
 }

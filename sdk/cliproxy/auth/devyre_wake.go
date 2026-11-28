@@ -7,7 +7,8 @@ package auth
 // network may still be coming back: a refresh then fails before it leaves (harmless, tried again
 // in seconds) or, worse, leaves on a half-up link whose answer is lost, which may spend the
 // single-use refresh token. So after a wake the due refreshes wait for the network: until a token
-// endpoint answers a connection (SetNetworkProbe), wakeSettle at most.
+// endpoint answers a connection (SetNetworkProbe), wakeSettle at most. The look dials only the ways
+// the refreshes of the credentials the loop renews leave (RefreshRoutes).
 
 import (
 	"context"
@@ -46,6 +47,33 @@ func (m *Manager) SetNetworkProbe(probe func(ctx context.Context) bool) {
 	m.mu.Lock()
 	m.devyre.networkUp = probe
 	m.mu.Unlock()
+}
+
+// RefreshRoute is the way one credential's refreshes leave: its provider, whose token endpoint they
+// ask, and its own proxy setting (ProxyURL: empty takes the configured proxy, "direct" none).
+type RefreshRoute struct {
+	Provider string
+	ProxyURL string
+}
+
+// RefreshRoutes lists the ways the refreshes of the credentials the loop renews leave, one for each
+// such credential: not disabled, not an API key, and not a sign-in its provider ended (none of
+// those is ever refreshed). What a wake's look at the network dials, so it dials nothing a refresh
+// would not.
+func (m *Manager) RefreshRoutes() []RefreshRoute {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	routes := make([]RefreshRoute, 0, len(m.auths))
+	for _, auth := range m.auths {
+		if auth == nil || auth.Disabled || auth.AuthKind() == AuthKindAPIKey || hasEndedSignIn(auth) {
+			continue
+		}
+		routes = append(routes, RefreshRoute{Provider: auth.Provider, ProxyURL: auth.ProxyURL})
+	}
+	return routes
 }
 
 // notePass records a pass of the loop at now, and after a gap its timer cannot explain, holds

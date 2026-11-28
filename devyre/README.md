@@ -218,8 +218,8 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/auth/devyre_drain_test.go` | A shutdown waits for a loop refresh on the wire and saves its answer; the wait is bounded and names what it leaves |
 | `sdk/cliproxy/auth/devyre_refresh_spread.go` | Each credential's stable offset into its provider's lead (`refreshSpread`, `spreadLead`) |
 | `sdk/cliproxy/auth/devyre_refresh_spread_test.go` | Seven accounts refreshed in one second come due apart, each within the first half of its lead, stably; the offset stays under half the lead |
-| `sdk/cliproxy/auth/devyre_wake.go` | After a wake (a pass of the refresh loop far later than its timer allows, by either clock), due refreshes wait for the network: until the network probe answers (`SetNetworkProbe`), 20 s at most |
-| `sdk/cliproxy/devyre_network.go`, `devyre_network_test.go` | The probe: a TCP connection to the token endpoints, or to the configured proxy; tested against a refused and an answering address |
+| `sdk/cliproxy/auth/devyre_wake.go` | After a wake (a pass of the refresh loop far later than its timer allows, by either clock), due refreshes wait for the network: until the network probe answers (`SetNetworkProbe`), 20 s at most; the ways out of the credentials the loop renews (`RefreshRoutes`: not disabled, not an API key, not an ended sign-in) |
+| `sdk/cliproxy/devyre_network.go`, `devyre_network_test.go` | The probe: a TCP connection to the token endpoint of each provider with a credential the loop renews, or to the proxy its refreshes go through (its own, else the configured one), worked out at each look; nothing with no such credential; tested for each way out and against a refused and an answering address |
 | `sdk/cliproxy/auth/devyre_focus.go` | `devyreFocusTakesOver`: whether session affinity gives a bound session up to a usable focus |
 | `sdk/cliproxy/auth/devyre_focus_test.go` | The focus in the selector (urgency, 5h, 7d and model-scoped gates, tiers, other providers, ends, rotation, the `focus` log reason) and under session affinity (explicit sessions, the fallback key, LCP, the log line, through the manager) |
 | `sdk/cliproxy/auth/devyre_limit_refusal.go` | `devyreLimitSummary`: a request no credential can take, while each one that takes it again in time is held for a limit, is refused as that limit (the model cooldown, ending as the first hold does) whatever keeps the others out until someone acts, a refused sign-in among it (`devyreSignedOut`); `devyreLimitOverSignIn`: a request whose last try met a refused sign-in while the rest are so held ends as the limit too |
@@ -451,10 +451,14 @@ After a wake the refreshes due wait for the network (`devyre_wake.go`): a pass o
 loop more than two minutes later than its 30-second timer allows, by the monotonic or the wall
 clock, means the computer slept. A refresh at once would fail before it left at best (tried again
 in 10 s), and at worst leave on a half-up link whose answer is lost, which may spend the token.
-The wait ends as soon as a token endpoint (`platform.claude.com`, `auth.openai.com`), or the
-configured proxy, takes a TCP connection, looked at every second (`devyre_network.go`), and after
-20 s whatever the look says. Before the look, it was a fixed 20 s after every overnight sleep,
-with every Claude token run out.
+The wait ends as soon as the way out of a refresh takes a TCP connection, looked at every second
+(`devyre_network.go`), and after 20 s whatever the look says. The look dials only what a refresh
+would: the token endpoint (`platform.claude.com`, `auth.openai.com`) of each provider with a
+credential the loop renews, or the proxy that credential's refreshes go through (its own
+`proxy_url`, else the configured one), worked out at each look so a sign-in or a reload counts at
+once; with no such credential it dials nothing. Before the look, it was a fixed 20 s after every
+overnight sleep, with every Claude token run out; until 2026-11-27 the look dialed both providers'
+endpoints wherever only one had accounts.
 
 The v8 listing's `sign_in`, on every credential (`{}` with nothing to say, so a reader knows the
 router says it), says all of it: `state` (`retrying` or `ended`, absent while fine),
