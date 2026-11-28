@@ -651,7 +651,7 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 		localTotal, _, localUnauthorizedCount, localEarliest := shard.availabilitySummaryLocked(predicate)
 		total += localTotal
 		unauthorizedCount += localUnauthorizedCount
-		limit.merge(shard.devyreLimitLocked(predicate))
+		limit.merge(shard.devyreLimitLocked(predicate, now))
 		if !localEarliest.IsZero() && (earliest.IsZero() || localEarliest.Before(earliest)) {
 			earliest = localEarliest
 		}
@@ -683,13 +683,10 @@ func (s *authScheduler) mixedUnavailableErrorLocked(providers []string, model st
 		return WithCause(&Error{Code: "auth_not_found", Message: "no auth available"}, lastCandidateErr)
 	}
 	// devyre: credentials out until someone acts beside those at a limit leave it the limit,
-	// which ends as the first hold does (devyre_limit_refusal.go).
-	if limit.refusedAsLimit() {
-		resetIn := limit.firstHoldEnds.Sub(now)
-		if resetIn < 0 {
-			resetIn = 0
-		}
-		return newModelCooldownErrorWithCause(model, "", resetIn, lastCandidateErr)
+	// which ends as the first hold does; beside those reconnecting, it is reconnecting
+	// (devyre_limit_refusal.go).
+	if refusal := limit.devyreRefusal(model, "", now, lastCandidateErr); refusal != nil {
+		return refusal
 	}
 	if unauthorizedCount == total {
 		terminalCause := latestAuthErr
@@ -1420,17 +1417,10 @@ func (m *modelScheduler) unavailableErrorLocked(provider, model string, predicat
 		return WithCause(&Error{Code: "auth_not_found", Message: "no auth available"}, lastCandidateErr)
 	}
 	// devyre: credentials out until someone acts beside those at a limit leave it the limit,
-	// which ends as the first hold does (devyre_limit_refusal.go).
-	if limit := m.devyreLimitLocked(predicate); limit.refusedAsLimit() {
-		providerForError := provider
-		if providerForError == "mixed" {
-			providerForError = ""
-		}
-		resetIn := limit.firstHoldEnds.Sub(now)
-		if resetIn < 0 {
-			resetIn = 0
-		}
-		return newModelCooldownErrorWithCause(model, providerForError, resetIn, lastCandidateErr)
+	// which ends as the first hold does; beside those reconnecting, it is reconnecting
+	// (devyre_limit_refusal.go).
+	if refusal := m.devyreLimitLocked(predicate, now).devyreRefusal(model, provider, now, lastCandidateErr); refusal != nil {
+		return refusal
 	}
 	if unauthorizedCount == total {
 		terminalCause := authErr

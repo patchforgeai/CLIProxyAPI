@@ -17,9 +17,21 @@ package auth
 // refusal, and signing in again changes its tokens, which clears it (Manager.Update). A credential
 // that comes back by itself (another failure's retry time) is no limit and not out: beside one,
 // the refusal stays the 503 it was.
+//
+// A request every candidate of which is reconnecting (its access token ran out, and the router
+// renews it by itself: a passing refresh failure's next try, or the refresh that is due), each
+// other one held for a limit or out until someone acts, is refused as that: 503
+// accounts_reconnecting, with Retry-After at the first try or the first hold's end, whichever
+// comes first (accountsReconnectingError). Upstream refused it as 503 "no auth available", which
+// Claude Code read as a server error: the turn ended "Claude's API returned a server error" and
+// nothing took the session up once an account was back (Anvil reads this refusal as passing and
+// takes the session up as an account serves again).
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -27,25 +39,31 @@ import (
 
 // devyreLimitSummary is what a refusal is decided by, over the candidates a request had.
 type devyreLimitSummary struct {
-	total      int
-	cooling    int
-	outForGood int
+	total        int
+	cooling      int
+	outForGood   int
+	reconnecting int
 	// When the first hold of a cooling candidate ends.
 	firstHoldEnds time.Time
+	// When the router next tries to renew a reconnecting candidate's access token.
+	firstTry time.Time
 }
 
-// add counts one candidate, blocked for `model` as isAuthBlockedForModel says.
-func (s *devyreLimitSummary) add(auth *Auth, model string, blocked bool, reason blockReason, next time.Time) {
+// add counts one candidate, blocked for `model` as isAuthBlockedForModel says, at now.
+func (s *devyreLimitSummary) add(auth *Auth, model string, blocked bool, reason blockReason, next, now time.Time) {
 	s.total++
 	switch {
 	case !blocked:
 	case reason == blockReasonCooldown:
 		s.cooling++
-		if !next.IsZero() && (s.firstHoldEnds.IsZero() || next.Before(s.firstHoldEnds)) {
-			s.firstHoldEnds = next
+		s.firstHoldEnds = earlierTime(s.firstHoldEnds, next)
+	default:
+		if try, ok := devyreReconnecting(auth, now); ok {
+			s.reconnecting++
+			s.firstTry = earlierTime(s.firstTry, try)
+		} else if next.IsZero() || devyreSignedOut(auth, model) {
+			s.outForGood++
 		}
-	case next.IsZero() || devyreSignedOut(auth, model):
-		s.outForGood++
 	}
 }
 
@@ -54,9 +72,17 @@ func (s *devyreLimitSummary) merge(other devyreLimitSummary) {
 	s.total += other.total
 	s.cooling += other.cooling
 	s.outForGood += other.outForGood
-	if !other.firstHoldEnds.IsZero() && (s.firstHoldEnds.IsZero() || other.firstHoldEnds.Before(s.firstHoldEnds)) {
-		s.firstHoldEnds = other.firstHoldEnds
+	s.reconnecting += other.reconnecting
+	s.firstHoldEnds = earlierTime(s.firstHoldEnds, other.firstHoldEnds)
+	s.firstTry = earlierTime(s.firstTry, other.firstTry)
+}
+
+// earlierTime is the earlier of two times, a zero one being none.
+func earlierTime(a, b time.Time) time.Time {
+	if a.IsZero() || (!b.IsZero() && b.Before(a)) {
+		return b
 	}
+	return a
 }
 
 // refusedAsLimit reports whether the request is refused as the limit that holds its candidates
@@ -65,20 +91,113 @@ func (s devyreLimitSummary) refusedAsLimit() bool {
 	return s.cooling > 0 && s.cooling+s.outForGood == s.total && !s.firstHoldEnds.IsZero()
 }
 
+// refusedAsReconnecting reports whether the request is refused as reconnecting: at least one
+// candidate waits only for the router to renew its access token, and every other one is held for
+// a limit or out for good.
+func (s devyreLimitSummary) refusedAsReconnecting() bool {
+	return s.reconnecting > 0 && s.reconnecting+s.cooling+s.outForGood == s.total
+}
+
+// backIn is how long a request refused as reconnecting waits before it is worth sending again:
+// until the first try to renew a token, or the first hold's end, whichever comes first.
+func (s devyreLimitSummary) backIn(now time.Time) time.Duration {
+	return max(earlierTime(s.firstTry, s.firstHoldEnds).Sub(now), 0)
+}
+
+// devyreRefusal is the refusal a request that no candidate takes ends with, as the summary
+// decides it (the limit, else reconnecting); nil leaves upstream's.
+func (s devyreLimitSummary) devyreRefusal(model, provider string, now time.Time, cause error) error {
+	if provider == "mixed" {
+		provider = ""
+	}
+	if s.refusedAsLimit() {
+		return newModelCooldownErrorWithCause(model, provider, max(s.firstHoldEnds.Sub(now), 0), cause)
+	}
+	if s.refusedAsReconnecting() {
+		return &accountsReconnectingError{model: model, provider: provider, retryIn: s.backIn(now), cause: cause}
+	}
+	return nil
+}
+
+// reconnectingTryFloor is when a reconnecting candidate whose refresh is due now is said to be
+// tried: the refresh loop takes it within seconds.
+const reconnectingTryFloor = 5 * time.Second
+
+// devyreReconnecting reports whether auth is out only until the router renews its access token
+// by itself, and when it next tries: its token ran out, its sign-in has not ended, and its
+// refresh is to come (a passing failure's next try, or now for one due).
+func devyreReconnecting(auth *Auth, now time.Time) (time.Time, bool) {
+	if auth == nil || auth.Disabled || auth.Status == StatusDisabled || !RenewsAccessToken(auth) || hasUnauthorizedAuthFailure(auth) {
+		return time.Time{}, false
+	}
+	expires, ok := auth.AccessTokenExpirationTime()
+	if !ok || expires.IsZero() || expires.After(now) {
+		return time.Time{}, false
+	}
+	if auth.NextRefreshAfter.After(now) {
+		return auth.NextRefreshAfter, true
+	}
+	return now.Add(reconnectingTryFloor), true
+}
+
+// accountsReconnectingError refuses a request every candidate of which is reconnecting
+// (devyreLimitSummary.refusedAsReconnecting): 503 accounts_reconnecting, Retry-After at the first
+// try. A passing refusal, never a server error: a client may send it again then.
+type accountsReconnectingError struct {
+	model    string
+	provider string
+	retryIn  time.Duration
+	cause    error
+}
+
+func (e *accountsReconnectingError) retrySeconds() int {
+	return max(int(math.Ceil(e.retryIn.Seconds())), 1)
+}
+
+func (e *accountsReconnectingError) Error() string {
+	message := fmt.Sprintf("accounts_reconnecting: every account for this request is reconnecting (its access token ran out and the router renews it); the next try is in %ds", e.retrySeconds())
+	body := map[string]any{
+		"code":          "accounts_reconnecting",
+		"message":       message,
+		"retry_seconds": e.retrySeconds(),
+	}
+	if e.model != "" {
+		body["model"] = e.model
+	}
+	if e.provider != "" {
+		body["provider"] = e.provider
+	}
+	data, err := json.Marshal(map[string]any{"error": body})
+	if err != nil {
+		return fmt.Sprintf(`{"error":{"code":"accounts_reconnecting","message":%q}}`, message)
+	}
+	return string(data)
+}
+
+func (e *accountsReconnectingError) Unwrap() error { return e.cause }
+
+func (e *accountsReconnectingError) StatusCode() int { return http.StatusServiceUnavailable }
+
+func (e *accountsReconnectingError) Headers() http.Header {
+	headers := safeRetryAfterHeader(time.Duration(e.retrySeconds()) * time.Second)
+	headers.Set("Content-Type", "application/json")
+	return headers
+}
+
 // devyreLimitOf summarizes the conductor's candidates for a request of routeModel.
 func (m *Manager) devyreLimitOf(auths []*Auth, routeModel string, now time.Time) devyreLimitSummary {
 	var summary devyreLimitSummary
 	for _, candidate := range auths {
 		model := m.selectionModelForAuth(candidate, routeModel)
 		blocked, reason, next := isAuthBlockedForModel(candidate, model, now)
-		summary.add(candidate, model, blocked, reason, next)
+		summary.add(candidate, model, blocked, reason, next, now)
 	}
 	return summary
 }
 
 // devyreLimitLocked summarizes the shard's candidates (those predicate keeps) as the scheduler
-// holds them.
-func (m *modelScheduler) devyreLimitLocked(predicate func(*scheduledAuth) bool) devyreLimitSummary {
+// holds them, at now.
+func (m *modelScheduler) devyreLimitLocked(predicate func(*scheduledAuth) bool, now time.Time) devyreLimitSummary {
 	var summary devyreLimitSummary
 	if m == nil {
 		return summary
@@ -93,13 +212,13 @@ func (m *modelScheduler) devyreLimitLocked(predicate func(*scheduledAuth) bool) 
 		}
 		switch entry.state {
 		case scheduledStateReady:
-			summary.add(entry.auth, m.modelKey, false, blockReasonNone, time.Time{})
+			summary.add(entry.auth, m.modelKey, false, blockReasonNone, time.Time{}, now)
 		case scheduledStateCooldown:
-			summary.add(entry.auth, m.modelKey, true, blockReasonCooldown, entry.nextRetryAt)
+			summary.add(entry.auth, m.modelKey, true, blockReasonCooldown, entry.nextRetryAt, now)
 		case scheduledStateDisabled:
-			summary.add(entry.auth, m.modelKey, true, blockReasonDisabled, time.Time{})
+			summary.add(entry.auth, m.modelKey, true, blockReasonDisabled, time.Time{}, now)
 		default:
-			summary.add(entry.auth, m.modelKey, true, blockReasonOther, entry.nextRetryAt)
+			summary.add(entry.auth, m.modelKey, true, blockReasonOther, entry.nextRetryAt, now)
 		}
 	}
 	return summary
@@ -107,8 +226,9 @@ func (m *modelScheduler) devyreLimitLocked(predicate func(*scheduledAuth) bool) 
 
 // devyreLimitOverSignIn is what a request whose every try failed ends with, in place of its last
 // error, when that error refused a sign-in (a 401, an invalid grant) while every account is held
-// for a limit or signed out: the limit, as the router refuses such a request it tries nobody for
-// (`errPick` is then its model cooldown), else from the accounts it tried, now held. Upstream ends
+// for a limit, reconnecting or signed out: the refusal the router gives such a request it tries
+// nobody for (`errPick` is then its model cooldown or reconnecting refusal), else the one the
+// accounts it tried, as they stand now, give (devyreRefusal). Upstream ends
 // it with the last error, so a request that met a signed-out account last, as every request does
 // once that account's 30-minute retry comes up while the rest are held, ended as a refused
 // sign-in: Claude Code said it could not authenticate, and a session waiting for usage stopped
@@ -120,6 +240,10 @@ func (m *Manager) devyreLimitOverSignIn(homeMode bool, last, errPick error, trie
 	}
 	var cooldown *modelCooldownError
 	if errors.As(errPick, &cooldown) && cooldown != nil {
+		return errPick
+	}
+	var reconnecting *accountsReconnectingError
+	if errors.As(errPick, &reconnecting) && reconnecting != nil {
 		return errPick
 	}
 	if len(tried) == 0 {
@@ -134,11 +258,7 @@ func (m *Manager) devyreLimitOverSignIn(homeMode bool, last, errPick error, trie
 	}
 	m.mu.RUnlock()
 	now := time.Now()
-	limit := m.devyreLimitOf(auths, routeModel, now)
-	if !limit.refusedAsLimit() {
-		return nil
-	}
-	return newModelCooldownErrorWithCause(routeModel, "", limit.firstHoldEnds.Sub(now), last)
+	return m.devyreLimitOf(auths, routeModel, now).devyreRefusal(routeModel, "", now, last)
 }
 
 // devyreSignedOut reports whether the provider refused the sign-in of the credential, for it or

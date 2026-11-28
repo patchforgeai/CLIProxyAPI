@@ -581,17 +581,10 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
 		})
 
 		// devyre: credentials out until someone acts beside those at a limit leave it the limit,
-		// which ends as the first hold does (devyre_limit_refusal.go).
-		if limit := m.devyreLimitOf(auths, routeModel, now); limit.refusedAsLimit() {
-			providerForError := provider
-			if providerForError == "mixed" {
-				providerForError = ""
-			}
-			resetIn := limit.firstHoldEnds.Sub(now)
-			if resetIn < 0 {
-				resetIn = 0
-			}
-			return nil, newModelCooldownErrorWithCause(routeModel, providerForError, resetIn, lastCandidateErr)
+		// which ends as the first hold does; beside those reconnecting, it is reconnecting, back
+		// at the first try (devyre_limit_refusal.go).
+		if refusal := m.devyreLimitOf(auths, routeModel, now).devyreRefusal(routeModel, provider, now, lastCandidateErr); refusal != nil {
+			return nil, refusal
 		}
 		if unauthorizedCount == len(auths) && len(auths) > 0 {
 			terminalCause := latestUnauthorizedCandidateError(auths)
@@ -2242,6 +2235,10 @@ func isAuthUnavailableError(err error) bool {
 	}
 	var cooldownErr *modelCooldownError
 	if errors.As(err, &cooldownErr) && cooldownErr != nil {
+		return true
+	}
+	var reconnectingErr *accountsReconnectingError
+	if errors.As(err, &reconnectingErr) && reconnectingErr != nil {
 		return true
 	}
 	var authErr *Error
