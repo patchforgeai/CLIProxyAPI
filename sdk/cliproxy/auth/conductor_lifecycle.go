@@ -122,6 +122,7 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 		schedulerSnapshot = authClone.Clone()
 	}
 	m.mu.Unlock()
+	nameInLog(auth)
 	if !shouldDeferAPIKeyModelAliasRebuild(ctx) {
 		m.rebuildAPIKeyModelAliasFromRuntimeConfig()
 	}
@@ -294,6 +295,7 @@ func (m *Manager) updateInternal(ctx context.Context, base, auth *Auth, mode upd
 		schedulerSnapshot = authClone.Clone()
 	}
 	m.mu.Unlock()
+	nameInLog(auth)
 	if !shouldDeferAPIKeyModelAliasRebuild(ctx) {
 		m.rebuildAPIKeyModelAliasFromRuntimeConfig()
 	}
@@ -357,6 +359,7 @@ func (m *Manager) Remove(ctx context.Context, id string) {
 	m.authEpochs[id]++
 	tombstoneEpoch := m.authEpochs[id]
 	m.mu.Unlock()
+	unnameInLog(id)
 
 	if !shouldDeferAPIKeyModelAliasRebuild(ctx) {
 		m.rebuildAPIKeyModelAliasFromRuntimeConfig()
@@ -418,6 +421,7 @@ func (m *Manager) Load(ctx context.Context) error {
 		auth.RegistrationEpoch = m.authEpochs[auth.ID]
 		auth.Generation = 1
 		m.auths[auth.ID] = auth.Clone()
+		nameInLog(auth)
 	}
 
 	type removalTombstone struct {
@@ -427,6 +431,7 @@ func (m *Manager) Load(ctx context.Context) error {
 	var removedTombstones []removalTombstone
 	for prevID := range previousAuths {
 		if _, exists := m.auths[prevID]; !exists {
+			unnameInLog(prevID)
 			m.authEpochs[prevID]++
 			removedTombstones = append(removedTombstones, removalTombstone{
 				id:    prevID,

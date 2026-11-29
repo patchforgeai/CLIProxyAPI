@@ -634,7 +634,8 @@ func TestTailnetAuthMiddleware_DebugLogsShowTheDecision(t *testing.T) {
 	router.Group("/v8/management", h.Middleware()).GET("/files/*name", func(c *gin.Context) { c.Status(http.StatusOK) })
 	expect("tailnet", router, tailnetTrusted("/v8/management/config").with("Authorization", "Bearer stale-or-wrong-key"), http.StatusOK,
 		"[debug]", `tailnet-auth: management GET "/v8/management/config" trusted without a key`,
-		`via=tailnet login="`+tailnetTestLogin+`" device=`+tailnetTestDevice, `reason="allowed tailnet device"`)
+		// The login is an address, which no line names (internal/logging/devyre_redact.go).
+		`via=tailnet login="`+logging.AddressMark+`" device=`+tailnetTestDevice, `reason="allowed tailnet device"`)
 	if localTrustSupported() {
 		expect("local", router, tailnetLocal("/v0/management/auth-files"), http.StatusOK,
 			`management GET "/v0/management/auth-files" trusted without a key, via=local`, `reason="direct request from this server's user"`)
@@ -648,5 +649,5 @@ func TestTailnetAuthMiddleware_DebugLogsShowTheDecision(t *testing.T) {
 
 	remoteOff := newTailnetTestRouter(t, newTailnetTestHandler(t, func(cfg *config.Config) { cfg.RemoteManagement.AllowRemote = false }))
 	expect("allow-remote off", remoteOff, tailnetTrusted("/v8/management/auth/session"), http.StatusForbidden,
-		`management GET "/v8/management/auth/session" needs the key, via=tailnet login="`+tailnetTestLogin+`"`, `reason="management.allow-remote is off"`)
+		`management GET "/v8/management/auth/session" needs the key, via=tailnet login="`+logging.AddressMark+`"`, `reason="management.allow-remote is off"`)
 }

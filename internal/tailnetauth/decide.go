@@ -170,7 +170,8 @@ func (d Decision) Principal() string {
 // Summary describes how a trusted request was trusted, for debug logs:
 // `via=tailnet login="owner@example.com" device=100.64.0.10` or `via=local`.
 // The project's log formatter prints only a fixed set of fields, so callers put
-// this text in the message itself. It never contains a key.
+// this text in the message itself. It never contains a key. devyre: the log
+// writes a login that is an address as `<address>` (internal/logging/devyre_redact.go).
 func (d Decision) Summary() string {
 	switch {
 	case !d.Trusted:

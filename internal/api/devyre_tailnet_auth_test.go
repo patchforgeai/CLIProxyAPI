@@ -874,7 +874,8 @@ func TestTailnetAuthServer_ProxyDebugLogsShowTheDecision(t *testing.T) {
 		}
 	}
 	expect("tailnet", http.StatusOK, "[debug]",
-		`tailnet-auth: proxy GET "/v1/models" trusted without an API key, via=tailnet login="`+tailnetSrvLogin+`" device=`+tailnetSrvDevice,
+		// The login is an address, which no line names (internal/logging/devyre_redact.go).
+		`tailnet-auth: proxy GET "/v1/models" trusted without an API key, via=tailnet login="`+logging.AddressMark+`" device=`+tailnetSrvDevice,
 		`reason="allowed tailnet device"`)
 	if localTrustSupported() {
 		expect("local", http.StatusOK, `proxy GET "/v1/models" trusted without an API key, via=local`, `reason="direct request from this server's user"`)

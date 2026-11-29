@@ -138,7 +138,8 @@ func (m *LogFormatter) Format(entry *log.Entry) ([]byte, error) {
 	} else {
 		formatted = fmt.Sprintf("[%s] [%s] [%s] %s%s\n", timestamp, reqID, levelStr, message, fieldsStr)
 	}
-	buffer.WriteString(formatted)
+	// devyre: no line names an account's address, at any level (devyre_redact.go).
+	buffer.WriteString(Redact(formatted))
 
 	return buffer.Bytes(), nil
 }
