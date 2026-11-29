@@ -151,8 +151,12 @@ func TestModelsKnownValue_PastTheBackstopTheListIsKnown(t *testing.T) {
 		t.Fatal("pending within the backstop: not known")
 	}
 	launchedAt = time.Now().Add(-ModelsKnownBackstop)
-	if ModelsKnownValue(true) != "true" {
-		t.Fatal("pending past the backstop: known for starts")
+	// Known for a start to go, said apart from known: a refusal may still be the passing one.
+	if ModelsKnownValue(true) != "backstop" {
+		t.Fatal("pending past the backstop: known for starts, by the backstop alone")
+	}
+	if ModelsKnownValue(false) != "true" {
+		t.Fatal("none pending: known")
 	}
 	learner := &pendingLearner{}
 	claudeaccountmodels.SetLearner(learner)

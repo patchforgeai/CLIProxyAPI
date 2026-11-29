@@ -155,8 +155,11 @@ func pendingAsks(provider string) []func() (bool, time.Duration) {
 
 // ModelsKnownHeader is the header a model list says with whether it is known:
 // "true" once every enabled credential of the accounts it lists has answered in
-// this launch, "false" while one has not (Pending). A client reads a list
-// without it as a router older than it, which does not say.
+// this launch, "false" while one has not (Pending), and "backstop" while one has
+// not past the backstop (ModelsKnownBackstop): known for a start to go, which
+// should not wait any longer, but not for judging a refusal, which may still be
+// the passing one. A client reads a list without it as a router older than it,
+// which does not say.
 const ModelsKnownHeader = "X-Models-Known"
 
 // ModelsKnownBackstop is how long after the router's launch a list counts as
@@ -172,8 +175,17 @@ const ModelsKnownBackstop = 90 * time.Second
 var launchedAt = time.Now()
 
 // ModelsKnownValue is the header's value for a list whose accounts are pending
-// as `pending` says: known once none is, or once the router is older than the
-// backstop.
+// as `pending` says: "true" once none is, "backstop" while one is past the
+// backstop (the second attack's R6 on Anvil's start race: read as known, a
+// start-up outage past 90 s was judged final after one look while the router
+// still refused the model as passing), else "false".
 func ModelsKnownValue(pending bool) string {
-	return strconv.FormatBool(!pending || time.Since(launchedAt) >= ModelsKnownBackstop)
+	switch {
+	case !pending:
+		return "true"
+	case time.Since(launchedAt) >= ModelsKnownBackstop:
+		return "backstop"
+	default:
+		return "false"
+	}
 }
