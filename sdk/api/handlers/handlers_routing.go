@@ -227,6 +227,15 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 	}
 
 	if len(providers) == 0 {
+		// devyre: while a credential of the accounts has no answer in this launch, a model no
+		// one serves may still be one of its: refused as passing, never as unknown
+		// (ModelsNotKnownYetError).
+		if pending, retryIn := ModelsPending(); pending {
+			return nil, "", &interfaces.ErrorMessage{
+				StatusCode: http.StatusServiceUnavailable,
+				Error:      NewModelsNotKnownYetError(modelName, retryIn),
+			}
+		}
 		// The client asked for a model this proxy cannot route. Report it as a request
 		// error so streaming clients receive an actionable message instead of a
 		// gateway failure they would keep retrying. 400 is used rather than 404 to keep

@@ -37,6 +37,12 @@ const (
 	// devyreClaudeModelsRetryGap spaces the lookups an unknown model starts,
 	// and a failed credential's next attempt.
 	devyreClaudeModelsRetryGap = time.Minute
+	// devyreClaudeModelsPendingGap spaces them instead while a credential has no
+	// answer in this launch (Pending): it may serve a model the router would
+	// otherwise refuse as unknown, so it is asked again soon. On 2026-11-27 the
+	// router started with no network yet, every lookup failed, and for the
+	// minute until it asked again it refused Claude Fable 5.2 as unknown.
+	devyreClaudeModelsPendingGap = 10 * time.Second
 	// devyreClaudeModelsWorkers bounds the credentials asked at once.
 	devyreClaudeModelsWorkers = 4
 	// devyreClaudeModelsMaxPages bounds the pages read for one credential.
@@ -137,7 +143,8 @@ func (l *devyreClaudeModelLearner) Ensure(ctx context.Context) {
 		learned, ok := l.store.Get(auth.ID)
 		switch {
 		case !ok:
-			if !l.recentlyFailed(auth.ID, now) {
+			// No answer in this launch: asked again soon (Pending).
+			if !l.recentlyFailed(auth.ID, now, devyreClaudeModelsPendingGap) {
 				missing = true
 			}
 		case now.Sub(learned.At) >= devyreClaudeModelsTTL:
@@ -154,12 +161,18 @@ func (l *devyreClaudeModelLearner) Ensure(ctx context.Context) {
 }
 
 func (l *devyreClaudeModelLearner) Resolve(ctx context.Context, model string) bool {
-	if strings.TrimSpace(model) == "" || len(l.credentials()) == 0 {
+	credentials := l.credentials()
+	if strings.TrimSpace(model) == "" || len(credentials) == 0 {
 		return false
+	}
+	// While a credential has no answer in this launch, the lookup is due sooner.
+	gap := devyreClaudeModelsRetryGap
+	if l.unanswered(credentials) {
+		gap = devyreClaudeModelsPendingGap
 	}
 	l.mu.Lock()
 	done := l.running
-	recent := !l.lastEnded.IsZero() && l.now().Sub(l.lastEnded) < devyreClaudeModelsRetryGap
+	recent := !l.lastEnded.IsZero() && l.now().Sub(l.lastEnded) < gap
 	l.mu.Unlock()
 	if done == nil {
 		if recent {
@@ -170,11 +183,37 @@ func (l *devyreClaudeModelLearner) Resolve(ctx context.Context, model string) bo
 	return l.wait(ctx, done)
 }
 
-func (l *devyreClaudeModelLearner) recentlyFailed(authID string, now time.Time) bool {
+func (l *devyreClaudeModelLearner) recentlyFailed(authID string, now time.Time, gap time.Duration) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	at, ok := l.failedAt[authID]
-	return ok && now.Sub(at) < devyreClaudeModelsRetryGap
+	return ok && now.Sub(at) < gap
+}
+
+// unanswered reports whether one of credentials has no answer in this launch.
+func (l *devyreClaudeModelLearner) unanswered(credentials []*coreauth.Auth) bool {
+	for _, auth := range credentials {
+		if _, ok := l.store.Get(auth.ID); !ok {
+			return true
+		}
+	}
+	return false
+}
+
+// Pending reports whether an enabled credential has no answer from Anthropic in
+// this launch (claudeaccountmodels.Pending), and how soon a lookup is asked
+// again: while one runs, at once; else once the pending gap since the last one
+// has passed, a second at least.
+func (l *devyreClaudeModelLearner) Pending() (bool, time.Duration) {
+	if !l.unanswered(l.credentials()) {
+		return false, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.running != nil || l.lastEnded.IsZero() {
+		return true, time.Second
+	}
+	return true, max(devyreClaudeModelsPendingGap-l.now().Sub(l.lastEnded), time.Second)
 }
 
 // start begins a lookup unless one already runs, and returns the channel closed
@@ -249,6 +288,12 @@ func (l *devyreClaudeModelLearner) learn(auth *coreauth.Auth) {
 	ctx, cancel := context.WithTimeout(context.Background(), devyreClaudeModelsFetchTimeout)
 	defer cancel()
 	entries, errFetch := l.fetchAll(ctx, auth)
+	if _, had := l.store.Get(auth.ID); !had && errFetch != nil && devyreDefinitiveRefusal(errFetch) {
+		// Asking again soon cannot change it: answered, with no models of its own, so the
+		// account's list is known (Pending). One that answered before keeps that answer.
+		log.WithError(errFetch).Warnf("claude account models: Anthropic refused the lookup for a credential (index=%s); its catalog stands", auth.Index)
+		entries, errFetch = nil, nil
+	}
 	if errFetch != nil {
 		l.mu.Lock()
 		l.failedAt[auth.ID] = l.now()

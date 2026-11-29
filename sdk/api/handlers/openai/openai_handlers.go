@@ -65,6 +65,9 @@ func (h *OpenAIAPIHandler) OpenAIModels(c *gin.Context) {
 		clientVersion := c.Query("client_version")
 		// devyre: the Codex accounts' own catalogs for this client's version first.
 		codexaccountmodels.Ensure(c.Request.Context(), clientVersion)
+		// devyre: whether every Codex account has answered in this launch for this client.
+		pending, _ := codexaccountmodels.IsPending(clientVersion)
+		c.Header(handlers.ModelsKnownHeader, handlers.ModelsKnownValue(pending))
 		body, errMarshal := codexmodels.MarshalCompact(h.codexClientModelsResponse(clientVersion))
 		if errMarshal != nil {
 			c.JSON(http.StatusInternalServerError, handlers.ErrorResponse{
@@ -103,6 +106,9 @@ func (h *OpenAIAPIHandler) OpenAIModels(c *gin.Context) {
 		filteredModels[i] = filteredModel
 	}
 
+	// devyre: whether every account it lists has answered in this launch.
+	pending, _ := handlers.ModelsPending()
+	c.Header(handlers.ModelsKnownHeader, handlers.ModelsKnownValue(pending))
 	h.WriteModelListResponse(c, h.HandlerType(), gin.H{
 		"object": "list",
 		"data":   filteredModels,

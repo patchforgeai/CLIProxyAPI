@@ -428,3 +428,25 @@ func Resolve(ctx context.Context, model string) bool {
 	}
 	return false
 }
+
+// Pending is the service's word on whether its lists are known yet (devyre): a
+// learner that has it reports whether an enabled credential still has no answer
+// from OpenAI in this launch for a Codex client of clientVersion (any version when empty) (its lookups failed, or none ran yet), and
+// how soon it asks again. While one is pending, a model no credential serves
+// may still be one of its, so the router does not refuse it as unknown: it
+// answers models_not_known_yet (handlers.ModelsNotKnownYetError), and its model
+// lists say they are not known yet (X-Models-Known).
+type Pending interface {
+	Pending(clientVersion string) (pending bool, retryIn time.Duration)
+}
+
+// IsPending asks the installed learner, if any and if it can tell (Pending):
+// false without one.
+func IsPending(clientVersion string) (bool, time.Duration) {
+	if box := currentLearner.Load(); box != nil {
+		if reporter, ok := box.learner.(Pending); ok {
+			return reporter.Pending(clientVersion)
+		}
+	}
+	return false, 0
+}

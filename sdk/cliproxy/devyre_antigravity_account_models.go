@@ -327,6 +327,32 @@ func (l *devyreAntigravityModelLearner) anyAsks() bool {
 	return false
 }
 
+// Pending reports whether a credential that asks Google has no answer in this
+// launch (antigravityaccountmodels.Pending), and how soon a lookup is asked
+// again: while one runs, at once; else once the retry gap since the last one
+// has passed, a second at least.
+func (l *devyreAntigravityModelLearner) Pending() (bool, time.Duration) {
+	pending := false
+	for _, auth := range l.credentials() {
+		if !devyreAsksGoogleForModels(auth) {
+			continue
+		}
+		if _, ok := l.store.Get(auth.ID); !ok {
+			pending = true
+			break
+		}
+	}
+	if !pending {
+		return false, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.running != nil || l.lastEnded.IsZero() {
+		return true, time.Second
+	}
+	return true, max(devyreAntigravityModelsRetryGap-l.now().Sub(l.lastEnded), time.Second)
+}
+
 // recentlyFailed reports whether the credential's lookup failed within the
 // gap with its current token.
 func (l *devyreAntigravityModelLearner) recentlyFailed(auth *coreauth.Auth, now time.Time) bool {

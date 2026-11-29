@@ -162,6 +162,9 @@ func (h *ClaudeCodeAPIHandler) ClaudeModels(c *gin.Context) {
 		ctx = c.Request.Context()
 	}
 	claudeaccountmodels.Ensure(ctx)
+	// devyre: whether every Claude account has answered in this launch.
+	pending, _ := claudeaccountmodels.IsPending()
+	c.Header(handlers.ModelsKnownHeader, handlers.ModelsKnownValue(pending))
 	disableCloaking := h.Cfg != nil && h.Cfg.ClaudeCode.DisableCloakingModelList
 	h.WriteModelListResponse(c, h.HandlerType(), claudemodels.BuildResponse(h.Models(), disableCloaking))
 }

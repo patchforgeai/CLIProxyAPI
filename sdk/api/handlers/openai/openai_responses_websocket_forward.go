@@ -260,8 +260,9 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if coreauth.IsTerminalAuthError(errMsg.Error) {
 		return true
 	}
-	// devyre: no credential serves the model, which no reconnect can change.
-	if handlers.IsUnroutableModel(errMsg.Error) {
+	// devyre: no credential serves the model, which no reconnect can change; nor can one
+	// change the accounts' models not being known yet, which the client is told at once.
+	if handlers.IsUnroutableModel(errMsg.Error) || handlers.IsModelsNotKnownYet(errMsg.Error) {
 		return true
 	}
 	return clienterror.IsRequestFault(responsesWebsocketErrorStatus(errMsg), errMsg.Error)

@@ -127,6 +127,11 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 		for _, value := range coreauth.SafeResponseHeaders(msg.Error).Values("Retry-After") {
 			c.Writer.Header().Add("Retry-After", value)
 		}
+		// devyre: when the accounts' models are looked up again.
+		var notKnown *ModelsNotKnownYetError
+		if errors.As(msg.Error, &notKnown) {
+			c.Writer.Header().Set("Retry-After", notKnown.RetryAfter())
+		}
 	}
 	if msg != nil && msg.Addon != nil && PassthroughHeadersEnabled(h.Cfg) {
 		for key, values := range msg.Addon {

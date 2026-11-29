@@ -62,7 +62,7 @@ func (e *CodexExecutor) DevyreFetchAccountModels(ctx context.Context, auth *clip
 	}
 	if resp.StatusCode != http.StatusOK {
 		// The body is not echoed: it can carry account details.
-		return nil, fmt.Errorf("codex account models: the catalog answered %d", resp.StatusCode)
+		return nil, &DevyreModelListRefused{What: "codex account models: the catalog", Status: resp.StatusCode}
 	}
 	if len(body) > devyreCodexCatalogLimit {
 		return nil, fmt.Errorf("codex account models: the catalog is larger than %d bytes", devyreCodexCatalogLimit)

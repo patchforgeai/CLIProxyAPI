@@ -1,0 +1,115 @@
+package handlers
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/claudeaccountmodels"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+)
+
+// pendingLearner is a Claude learner whose accounts have not all answered in
+// this launch (claudeaccountmodels.Pending) until `answered`.
+type pendingLearner struct {
+	answered bool
+	resolved int
+}
+
+func (l *pendingLearner) Ensure(context.Context) {}
+
+func (l *pendingLearner) Resolve(context.Context, string) bool {
+	l.resolved++
+	return false
+}
+
+func (l *pendingLearner) Pending() (bool, time.Duration) {
+	if l.answered {
+		return false, 0
+	}
+	return true, 7 * time.Second
+}
+
+// On 2026-11-27 the router started with no network yet; its accounts' lookups
+// failed, and for the minute until it asked again it refused Claude Fable 5.2 as
+// unknown. While an account has no answer, such a model is refused as passing.
+func TestGetRequestDetails_AModelNobodyServesWhileTheAccountsArePendingIsPassing(t *testing.T) {
+	learner := &pendingLearner{}
+	claudeaccountmodels.SetLearner(learner)
+	t.Cleanup(func() { claudeaccountmodels.SetLearner(nil) })
+
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil))
+	_, _, errMsg := handler.getRequestDetails("claude-devyre-not-listed-yet")
+	if errMsg == nil || errMsg.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("errMsg = %+v, want a 503", errMsg)
+	}
+	if !IsModelsNotKnownYet(errMsg.Error) || IsUnroutableModel(errMsg.Error) {
+		t.Fatalf("error %T is not the passing refusal", errMsg.Error)
+	}
+	if !IsModelsNotKnownYet(fmt.Errorf("wrapped: %w", errMsg.Error)) {
+		t.Fatal("a wrapped refusal is still recognised")
+	}
+	if learner.resolved != 1 {
+		t.Fatalf("resolved %d times, want the accounts asked first", learner.resolved)
+	}
+	var body struct {
+		Error struct {
+			Code         string `json:"code"`
+			RetrySeconds int    `json:"retry_seconds"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(errMsg.Error.Error()), &body); err != nil {
+		t.Fatalf("body %q: %v", errMsg.Error.Error(), err)
+	}
+	if body.Error.Code != "models_not_known_yet" || body.Error.RetrySeconds != 7 {
+		t.Fatalf("body = %+v", body)
+	}
+
+	// Written with when to send it again.
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	handler.WriteErrorResponse(c, errMsg)
+	if recorder.Code != http.StatusServiceUnavailable || recorder.Header().Get("Retry-After") != "7" {
+		t.Fatalf("status %d, Retry-After %q", recorder.Code, recorder.Header().Get("Retry-After"))
+	}
+
+	// Once every account has answered, a model nobody serves is unknown.
+	learner.answered = true
+	_, _, errMsg = handler.getRequestDetails("claude-devyre-not-listed-yet")
+	if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest || !IsUnroutableModel(errMsg.Error) {
+		t.Fatalf("errMsg = %+v, want the unknown model's 400", errMsg)
+	}
+}
+
+func TestModelsPending_WithoutALearnerThatSaysNothingIsPending(t *testing.T) {
+	claudeaccountmodels.SetLearner(nil)
+	if pending, _ := ModelsPending(); pending {
+		t.Fatal("no learner, nothing pending")
+	}
+	// A learner from before Pending says nothing either.
+	claudeaccountmodels.SetLearner(oldLearner{})
+	t.Cleanup(func() { claudeaccountmodels.SetLearner(nil) })
+	if pending, _ := ModelsPending(); pending {
+		t.Fatal("a learner that cannot tell is not pending")
+	}
+	if ModelsKnownValue(true) != "false" || ModelsKnownValue(false) != "true" {
+		t.Fatal("the header says known as the opposite of pending")
+	}
+	if IsModelsNotKnownYet(errors.New("models_not_known_yet")) {
+		t.Fatal("only the router's own refusal is one, not its words")
+	}
+}
+
+type oldLearner struct{}
+
+func (oldLearner) Ensure(context.Context)               {}
+func (oldLearner) Resolve(context.Context, string) bool { return false }

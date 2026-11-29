@@ -62,7 +62,7 @@ func (e *ClaudeExecutor) DevyreFetchAccountModels(ctx context.Context, auth *cli
 	}
 	if resp.StatusCode != http.StatusOK {
 		// The body is not echoed: it can carry account details.
-		return nil, fmt.Errorf("claude account models: the list answered %d", resp.StatusCode)
+		return nil, &DevyreModelListRefused{What: "claude account models: the list", Status: resp.StatusCode}
 	}
 	if len(body) > devyreClaudeModelsLimit {
 		return nil, fmt.Errorf("claude account models: the list is larger than %d bytes", devyreClaudeModelsLimit)

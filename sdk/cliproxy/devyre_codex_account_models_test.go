@@ -454,3 +454,30 @@ func TestRegisterModelsForAuth_CodexAddsTheAccountsOwnModels(t *testing.T) {
 		t.Fatal("the account's own model is registered for it")
 	}
 }
+
+// A Codex credential is pending while it has no answer in this launch for the
+// client's version, and is asked again soon.
+func TestDevyreCodexModels_PendingForAClientVersionUntilEveryCredentialAnswered(t *testing.T) {
+	f := newFakeCodexModels("codex-a.json")
+	f.fail["codex-a.json"] = errors.New("codex account models: dial tcp: no such host")
+	l := f.learner()
+	l.Ensure(context.Background(), "0.172.0")
+	if pending, retryIn := l.Pending("0.172.0"); !pending || retryIn > devyreCodexModelsPendingGap {
+		t.Fatalf("pending=%v retryIn=%v", pending, retryIn)
+	}
+	f.advance(devyreCodexModelsPendingGap)
+	f.mu.Lock()
+	delete(f.fail, "codex-a.json")
+	f.mu.Unlock()
+	l.Ensure(context.Background(), "0.172.0")
+	if pending, _ := l.Pending("0.172.0"); pending {
+		t.Fatal("answered for the client's version: known")
+	}
+	// A newer client's version is not answered yet.
+	if pending, _ := l.Pending("0.180.0"); !pending {
+		t.Fatal("an answer for an older client says nothing of a newer one's models")
+	}
+	if pending, _ := l.Pending(""); pending {
+		t.Fatal("any answer counts for no version")
+	}
+}

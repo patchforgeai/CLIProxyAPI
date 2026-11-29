@@ -34,6 +34,9 @@ const (
 	devyreCodexModelsTTL = 15 * time.Minute
 	// devyreCodexModelsRetryGap spaces the lookups an unknown model starts.
 	devyreCodexModelsRetryGap = time.Minute
+	// devyreCodexModelsPendingGap spaces them instead while a credential has no
+	// answer in this launch (Pending), as devyreClaudeModelsPendingGap does.
+	devyreCodexModelsPendingGap = 10 * time.Second
 	// devyreCodexModelsWorkers bounds the credentials asked at once.
 	devyreCodexModelsWorkers = 4
 )
@@ -163,7 +166,12 @@ func (l *devyreCodexModelLearner) Ensure(ctx context.Context, clientVersion stri
 		learned, ok := l.store.Get(auth.ID)
 		switch {
 		case !ok || codexaccountmodels.CompareVersions(learned.ClientVersion, version) < 0:
-			if !l.recentlyFailed(auth.ID, now) {
+			// No answer in this launch is asked again soon (Pending).
+			gap := devyreCodexModelsRetryGap
+			if !ok {
+				gap = devyreCodexModelsPendingGap
+			}
+			if !l.recentlyFailed(auth.ID, now, gap) {
 				missing = true
 			}
 		case now.Sub(learned.At) >= devyreCodexModelsTTL:
@@ -180,13 +188,21 @@ func (l *devyreCodexModelLearner) Ensure(ctx context.Context, clientVersion stri
 }
 
 func (l *devyreCodexModelLearner) Resolve(ctx context.Context, model string) bool {
-	if strings.TrimSpace(model) == "" || len(l.credentials()) == 0 {
+	credentials := l.credentials()
+	if strings.TrimSpace(model) == "" || len(credentials) == 0 {
 		return false
 	}
 	l.mu.Lock()
-	done := l.running
-	recent := !l.lastEnded.IsZero() && l.now().Sub(l.lastEnded) < devyreCodexModelsRetryGap
 	version := l.version
+	l.mu.Unlock()
+	// While a credential has no answer in this launch, the lookup is due sooner.
+	gap := devyreCodexModelsRetryGap
+	if l.unanswered(credentials, version) {
+		gap = devyreCodexModelsPendingGap
+	}
+	l.mu.Lock()
+	done := l.running
+	recent := !l.lastEnded.IsZero() && l.now().Sub(l.lastEnded) < gap
 	l.mu.Unlock()
 	if done == nil {
 		if recent {
@@ -208,11 +224,41 @@ func (l *devyreCodexModelLearner) noteVersion(clientVersion string) string {
 	return l.version
 }
 
-func (l *devyreCodexModelLearner) recentlyFailed(authID string, now time.Time) bool {
+func (l *devyreCodexModelLearner) recentlyFailed(authID string, now time.Time, gap time.Duration) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	at, ok := l.failedAt[authID]
-	return ok && now.Sub(at) < devyreCodexModelsRetryGap
+	return ok && now.Sub(at) < gap
+}
+
+// unanswered reports whether one of credentials has no answer in this launch
+// for a client of version (any answer, for an empty one).
+func (l *devyreCodexModelLearner) unanswered(credentials []*coreauth.Auth, version string) bool {
+	for _, auth := range credentials {
+		learned, ok := l.store.Get(auth.ID)
+		if !ok {
+			return true
+		}
+		if codexaccountmodels.ValidVersion(version) && codexaccountmodels.CompareVersions(learned.ClientVersion, version) < 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Pending reports whether an enabled credential has no answer from OpenAI in
+// this launch for a Codex client of clientVersion (codexaccountmodels.Pending),
+// and how soon a lookup is asked again.
+func (l *devyreCodexModelLearner) Pending(clientVersion string) (bool, time.Duration) {
+	if !l.unanswered(l.credentials(), strings.TrimSpace(clientVersion)) {
+		return false, 0
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.running != nil || l.lastEnded.IsZero() {
+		return true, time.Second
+	}
+	return true, max(devyreCodexModelsPendingGap-l.now().Sub(l.lastEnded), time.Second)
 }
 
 // start begins a lookup for version unless one already runs for it or a newer
@@ -303,6 +349,11 @@ func (l *devyreCodexModelLearner) learn(auth *coreauth.Auth, version string) {
 	var entries []map[string]any
 	if errFetch == nil {
 		entries, errFetch = codexaccountmodels.ParseCatalog(body)
+	} else if _, had := l.store.Get(auth.ID); !had && devyreDefinitiveRefusal(errFetch) {
+		// Asking again soon cannot change it: answered, with no models of its own, so the
+		// account's list is known (Pending). One that answered before keeps that answer.
+		log.WithError(errFetch).Warnf("codex account models: OpenAI refused the lookup for a credential (index=%s); its catalog stands", auth.Index)
+		entries, errFetch = nil, nil
 	}
 	if errFetch != nil {
 		l.mu.Lock()

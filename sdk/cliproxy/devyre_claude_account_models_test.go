@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/claudeaccountmodels"
 	internalregistry "github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -386,5 +388,83 @@ func TestRegisterModelsForAuth_ClaudeAddsTheAccountsOwnModels(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the Claude model list does not show the account's own model")
+	}
+}
+
+// A credential is pending while it has no answer in this launch (its lookups
+// failed or none ran), and stops being pending once it answers, or once
+// Anthropic refuses it in a way asking again cannot change.
+func TestDevyreClaudeModels_PendingUntilEveryCredentialAnswered(t *testing.T) {
+	f := newFakeClaudeModels("claude-a.json", "claude-b.json")
+	f.fail["claude-b.json"] = errors.New("claude account models: dial tcp: lookup api.anthropic.com: no such host")
+	l := f.learner()
+	if pending, _ := l.Pending(); !pending {
+		t.Fatal("before any lookup, every credential is pending")
+	}
+	l.Ensure(context.Background())
+	pending, retryIn := l.Pending()
+	if !pending || retryIn < time.Second || retryIn > devyreClaudeModelsPendingGap {
+		t.Fatalf("pending=%v retryIn=%v, want pending with the next look within the pending gap", pending, retryIn)
+	}
+	// Asked again on the next list once the pending gap has passed, not a minute later.
+	f.advance(devyreClaudeModelsPendingGap)
+	f.mu.Lock()
+	delete(f.fail, "claude-b.json")
+	f.mu.Unlock()
+	l.Ensure(context.Background())
+	if pending, _ := l.Pending(); pending {
+		t.Fatal("every credential answered: the list is known")
+	}
+}
+
+func TestDevyreClaudeModels_ADefinitiveRefusalIsAnAnswerAPassingOneIsNot(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		pending bool
+	}{{401, false}, {403, false}, {404, false}, {408, true}, {429, true}, {500, true}, {503, true}} {
+		f := newFakeClaudeModels("claude-a.json")
+		f.fail["claude-a.json"] = fmt.Errorf("claude account models: %w", &executor.DevyreModelListRefused{What: "claude account models: the list", Status: tc.status})
+		l := f.learner()
+		l.Ensure(context.Background())
+		if pending, _ := l.Pending(); pending != tc.pending {
+			t.Fatalf("status %d: pending=%v, want %v", tc.status, pending, tc.pending)
+		}
+		if !tc.pending {
+			if learned, ok := l.store.Get("claude-a.json"); !ok || len(learned.Entries) != 0 {
+				t.Fatalf("status %d: learned=%+v ok=%v, want an empty answer", tc.status, learned, ok)
+			}
+		}
+	}
+	// One that answered before keeps that answer through a refusal.
+	f := newFakeClaudeModels("claude-a.json")
+	l := f.learner()
+	l.Ensure(context.Background())
+	f.advance(devyreClaudeModelsTTL)
+	f.mu.Lock()
+	f.fail["claude-a.json"] = &executor.DevyreModelListRefused{What: "claude account models: the list", Status: 403}
+	f.mu.Unlock()
+	l.Ensure(context.Background())
+	idleClaude(t, l)
+	if learned, _ := l.store.Get("claude-a.json"); len(learned.Entries) != 2 {
+		t.Fatalf("learned = %+v, want the earlier answer kept", learned)
+	}
+}
+
+func TestDevyreClaudeModels_ResolveLooksAgainSoonWhileACredentialIsPending(t *testing.T) {
+	f := newFakeClaudeModels("claude-a.json")
+	f.fail["claude-a.json"] = errors.New("claude account models: dial tcp: no such host")
+	l := f.learner()
+	if !l.Resolve(context.Background(), "claude-fable-5-2") {
+		t.Fatal("the first unknown model starts a lookup and waits for it")
+	}
+	if l.Resolve(context.Background(), "claude-fable-5-2") {
+		t.Fatal("within the pending gap no lookup starts")
+	}
+	f.advance(devyreClaudeModelsPendingGap)
+	if !l.Resolve(context.Background(), "claude-fable-5-2") {
+		t.Fatal("once the pending gap passed it looks again, not a minute later")
+	}
+	if fetched, _ := f.snapshot(); len(fetched) != 2 {
+		t.Fatalf("fetched = %v", fetched)
 	}
 }
