@@ -288,7 +288,7 @@ func (l *devyreClaudeModelLearner) learn(auth *coreauth.Auth) {
 	ctx, cancel := context.WithTimeout(context.Background(), devyreClaudeModelsFetchTimeout)
 	defer cancel()
 	entries, errFetch := l.fetchAll(ctx, auth)
-	if _, had := l.store.Get(auth.ID); !had && errFetch != nil && devyreDefinitiveRefusal(errFetch) {
+	if _, had := l.store.Get(auth.ID); !had && errFetch != nil && devyreDefinitiveRefusal(errFetch, auth) {
 		// Asking again soon cannot change it: answered, with no models of its own, so the
 		// account's list is known (Pending). One that answered before keeps that answer.
 		log.WithError(errFetch).Warnf("claude account models: Anthropic refused the lookup for a credential (index=%s); its catalog stands", auth.Index)

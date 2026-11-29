@@ -230,7 +230,7 @@ func (h *BaseAPIHandler) getRequestDetailsWithOptions(modelName string, allowIma
 		// devyre: while a credential of the accounts has no answer in this launch, a model no
 		// one serves may still be one of its: refused as passing, never as unknown
 		// (ModelsNotKnownYetError).
-		if pending, retryIn := ModelsPending(); pending {
+		if pending, retryIn := ModelsPending(baseModel); pending {
 			return nil, "", &interfaces.ErrorMessage{
 				StatusCode: http.StatusServiceUnavailable,
 				Error:      NewModelsNotKnownYetError(modelName, retryIn),

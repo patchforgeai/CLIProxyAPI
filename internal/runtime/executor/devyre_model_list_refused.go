@@ -17,10 +17,20 @@ func (e *DevyreModelListRefused) Error() string {
 }
 
 // Definitive reports whether asking again soon cannot change the answer: the
-// provider refused the credential or the request (a 4xx), not a passing 408 or
-// 429, nor a server error. The learners count such a credential as answered,
-// with no models of its own, so its account's list is known
-// (claudeaccountmodels.Pending): it never holds every unknown model as passing.
+// provider refused the request (a 4xx), not a passing 408 or 429, nor a server
+// error. The learners count such a credential as answered, with no models of its
+// own, so its account's list is known (claudeaccountmodels.Pending): it never
+// holds every unknown model as passing. A refused credential (401, 403) is no
+// such answer by itself (SignInRefused): on 2026-11-27 every Claude lookup at a
+// router's start answered 401 while requests on the same tokens worked seconds
+// later; only a credential known to be signed out answers so.
 func (e *DevyreModelListRefused) Definitive() bool {
-	return e.Status >= 400 && e.Status < 500 && e.Status != 408 && e.Status != 429
+	return e.Status >= 400 && e.Status < 500 && e.Status != 408 && e.Status != 429 &&
+		!e.SignInRefused()
+}
+
+// SignInRefused reports whether the provider refused the credential itself (401,
+// 403): an answer only for a credential known to be signed out.
+func (e *DevyreModelListRefused) SignInRefused() bool {
+	return e.Status == 401 || e.Status == 403
 }

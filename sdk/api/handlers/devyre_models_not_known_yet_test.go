@@ -92,13 +92,13 @@ func TestGetRequestDetails_AModelNobodyServesWhileTheAccountsArePendingIsPassing
 
 func TestModelsPending_WithoutALearnerThatSaysNothingIsPending(t *testing.T) {
 	claudeaccountmodels.SetLearner(nil)
-	if pending, _ := ModelsPending(); pending {
+	if pending, _ := ModelsPending("claude-fable-5-2"); pending {
 		t.Fatal("no learner, nothing pending")
 	}
 	// A learner from before Pending says nothing either.
 	claudeaccountmodels.SetLearner(oldLearner{})
 	t.Cleanup(func() { claudeaccountmodels.SetLearner(nil) })
-	if pending, _ := ModelsPending(); pending {
+	if pending, _ := ModelsPending("claude-fable-5-2"); pending {
 		t.Fatal("a learner that cannot tell is not pending")
 	}
 	if ModelsKnownValue(true) != "false" || ModelsKnownValue(false) != "true" {
@@ -113,3 +113,53 @@ type oldLearner struct{}
 
 func (oldLearner) Ensure(context.Context)               {}
 func (oldLearner) Resolve(context.Context, string) bool { return false }
+
+// The second attack on the start race (2026-11-28): one provider's credential with
+// no answer held every other provider's unknown model as passing. Pending is the
+// provider's whose family the model names.
+func TestModelsPending_IsTheProviderOfTheModel(t *testing.T) {
+	learner := &pendingLearner{}
+	claudeaccountmodels.SetLearner(learner)
+	t.Cleanup(func() { claudeaccountmodels.SetLearner(nil) })
+	if pending, _ := ModelsPending("claude-fable-5-2"); !pending {
+		t.Fatal("a Claude model waits on the Claude accounts")
+	}
+	for _, model := range []string{"gpt-6.2-astra", "o4-mini", "codex-mini-latest", "gemini-4-neon"} {
+		if pending, _ := ModelsPending(model); pending {
+			t.Fatalf("%s is no Claude account's: it does not wait on one", model)
+		}
+	}
+	// A model of no family the accounts name may be any provider's.
+	if pending, _ := ModelsPending("mystery-1"); !pending {
+		t.Fatal("a model of no family waits on every provider's accounts")
+	}
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil))
+	if _, _, errMsg := handler.getRequestDetails("gpt-devyre-not-listed"); errMsg == nil ||
+		errMsg.StatusCode != http.StatusBadRequest || !IsUnroutableModel(errMsg.Error) {
+		t.Fatalf("an OpenAI model while only Claude's accounts are pending: %+v, want unknown", errMsg)
+	}
+}
+
+// A credential whose lookups keep failing would make every start that names a
+// model the list lacks wait for it: past the backstop the list says it is known,
+// and a request for such a model is still the passing refusal.
+func TestModelsKnownValue_PastTheBackstopTheListIsKnown(t *testing.T) {
+	was := launchedAt
+	t.Cleanup(func() { launchedAt = was })
+	launchedAt = time.Now()
+	if ModelsKnownValue(true) != "false" {
+		t.Fatal("pending within the backstop: not known")
+	}
+	launchedAt = time.Now().Add(-ModelsKnownBackstop)
+	if ModelsKnownValue(true) != "true" {
+		t.Fatal("pending past the backstop: known for starts")
+	}
+	learner := &pendingLearner{}
+	claudeaccountmodels.SetLearner(learner)
+	t.Cleanup(func() { claudeaccountmodels.SetLearner(nil) })
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil))
+	if _, _, errMsg := handler.getRequestDetails("claude-devyre-not-listed-yet"); errMsg == nil ||
+		!IsModelsNotKnownYet(errMsg.Error) {
+		t.Fatalf("past the backstop, a model a pending account may serve: %+v, want the passing refusal", errMsg)
+	}
+}

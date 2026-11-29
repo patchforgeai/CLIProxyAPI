@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityaccountmodels"
@@ -98,16 +99,17 @@ func IsModelsNotKnownYet(err error) bool {
 	return errors.As(err, &notKnown)
 }
 
-// ModelsPending reports whether a credential of the accounts has no answer from
-// its provider in this launch, and the soonest one of them is asked again.
-func ModelsPending() (bool, time.Duration) {
+// ModelsPending reports whether a credential of the accounts that may serve model
+// has no answer from its provider in this launch, and how soon the soonest of
+// them is asked again: Claude's for a Claude model, Codex's for an OpenAI one,
+// Antigravity's for a Gemini one (modelProviderOf), every provider's for a model
+// of no family they name. Another provider's credential that has no answer says
+// nothing of model: a Codex lookup that keeps failing never holds a Claude model
+// as passing.
+func ModelsPending(model string) (bool, time.Duration) {
 	pending := false
 	soonest := time.Duration(0)
-	for _, ask := range []func() (bool, time.Duration){
-		claudeaccountmodels.IsPending,
-		func() (bool, time.Duration) { return codexaccountmodels.IsPending("") },
-		antigravityaccountmodels.IsPending,
-	} {
+	for _, ask := range pendingAsks(modelProviderOf(model)) {
 		if each, retryIn := ask(); each {
 			if !pending || retryIn < soonest {
 				soonest = retryIn
@@ -118,12 +120,60 @@ func ModelsPending() (bool, time.Duration) {
 	return pending, soonest
 }
 
+// The providers whose accounts learn their own models, by the family a model id
+// names (ModelsPending); "" for one none of them names.
+func modelProviderOf(model string) string {
+	id := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.HasPrefix(id, "claude"):
+		return "claude"
+	case strings.HasPrefix(id, "gpt") || strings.HasPrefix(id, "codex") ||
+		(len(id) > 1 && id[0] == 'o' && id[1] >= '0' && id[1] <= '9'):
+		return "codex"
+	case strings.HasPrefix(id, "gemini"):
+		return "antigravity"
+	default:
+		return ""
+	}
+}
+
+func pendingAsks(provider string) []func() (bool, time.Duration) {
+	claude := claudeaccountmodels.IsPending
+	codex := func() (bool, time.Duration) { return codexaccountmodels.IsPending("") }
+	antigravity := antigravityaccountmodels.IsPending
+	switch provider {
+	case "claude":
+		return []func() (bool, time.Duration){claude}
+	case "codex":
+		return []func() (bool, time.Duration){codex}
+	case "antigravity":
+		return []func() (bool, time.Duration){antigravity}
+	default:
+		return []func() (bool, time.Duration){claude, codex, antigravity}
+	}
+}
+
 // ModelsKnownHeader is the header a model list says with whether it is known:
 // "true" once every enabled credential of the accounts it lists has answered in
 // this launch, "false" while one has not (Pending). A client reads a list
 // without it as a router older than it, which does not say.
 const ModelsKnownHeader = "X-Models-Known"
 
+// ModelsKnownBackstop is how long after the router's launch a list counts as
+// known though a credential has no answer yet: one whose lookups keep failing
+// (an outage of its provider's list, a time-out) would otherwise make every start
+// that names a model the list lacks wait for it, every time. A request for such a
+// model is still refused as passing while the credential has no answer
+// (ModelsNotKnownYetError), and the client takes it up again. As long as a
+// client that does not see the header waits (Anvil's MODELS_SETTLE_MS).
+const ModelsKnownBackstop = 90 * time.Second
+
+// launchedAt is when this router started: what the backstop counts from.
+var launchedAt = time.Now()
+
 // ModelsKnownValue is the header's value for a list whose accounts are pending
-// as `pending` says.
-func ModelsKnownValue(pending bool) string { return strconv.FormatBool(!pending) }
+// as `pending` says: known once none is, or once the router is older than the
+// backstop.
+func ModelsKnownValue(pending bool) string {
+	return strconv.FormatBool(!pending || time.Since(launchedAt) >= ModelsKnownBackstop)
+}

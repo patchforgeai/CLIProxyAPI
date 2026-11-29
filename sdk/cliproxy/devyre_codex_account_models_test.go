@@ -10,6 +10,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexaccountmodels"
 	internalregistry "github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -479,5 +480,27 @@ func TestDevyreCodexModels_PendingForAClientVersionUntilEveryCredentialAnswered(
 	}
 	if pending, _ := l.Pending(""); pending {
 		t.Fatal("any answer counts for no version")
+	}
+}
+
+// A Codex credential's lookup refused for the credential (401, 403) answers only once the
+// credential is known to be signed out; a refusal of the request (another 4xx) answers at once.
+func TestDevyreCodexModels_ARefusedCredentialAnswersOnlyWhenSignedOut(t *testing.T) {
+	signedOut := &coreauth.Error{Code: "unauthorized", Message: "signed out", HTTPStatus: 401}
+	for _, tc := range []struct {
+		status    int
+		signedOut bool
+		pending   bool
+	}{{401, false, true}, {403, false, true}, {401, true, false}, {404, false, false}} {
+		f := newFakeCodexModels("codex-a.json")
+		if tc.signedOut {
+			f.credentials[0].LastError = signedOut
+		}
+		f.fail["codex-a.json"] = &executor.DevyreModelListRefused{What: "codex account models: the catalog", Status: tc.status}
+		l := f.learner()
+		l.Ensure(context.Background(), "0.172.0")
+		if pending, _ := l.Pending("0.172.0"); pending != tc.pending {
+			t.Fatalf("status %d (signed out %v): pending=%v, want %v", tc.status, tc.signedOut, pending, tc.pending)
+		}
 	}
 }

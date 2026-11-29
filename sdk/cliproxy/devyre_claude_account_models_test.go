@@ -418,16 +418,28 @@ func TestDevyreClaudeModels_PendingUntilEveryCredentialAnswered(t *testing.T) {
 }
 
 func TestDevyreClaudeModels_ADefinitiveRefusalIsAnAnswerAPassingOneIsNot(t *testing.T) {
+	// A refused credential (401, 403) answers only when it is known to be signed out: on
+	// 2026-11-27 every lookup at a router's start answered 401 while requests on the same tokens
+	// worked seconds later (the second attack on the start race).
+	signedOut := &coreauth.Error{Code: "unauthorized", Message: "signed out", HTTPStatus: 401}
 	for _, tc := range []struct {
-		status  int
-		pending bool
-	}{{401, false}, {403, false}, {404, false}, {408, true}, {429, true}, {500, true}, {503, true}} {
+		status    int
+		signedOut bool
+		pending   bool
+	}{
+		{401, false, true}, {403, false, true}, {401, true, false}, {403, true, false},
+		{404, false, false}, {400, false, false}, {408, false, true}, {429, false, true},
+		{500, false, true}, {503, false, true},
+	} {
 		f := newFakeClaudeModels("claude-a.json")
+		if tc.signedOut {
+			f.credentials[0].LastError = signedOut
+		}
 		f.fail["claude-a.json"] = fmt.Errorf("claude account models: %w", &executor.DevyreModelListRefused{What: "claude account models: the list", Status: tc.status})
 		l := f.learner()
 		l.Ensure(context.Background())
 		if pending, _ := l.Pending(); pending != tc.pending {
-			t.Fatalf("status %d: pending=%v, want %v", tc.status, pending, tc.pending)
+			t.Fatalf("status %d (signed out %v): pending=%v, want %v", tc.status, tc.signedOut, pending, tc.pending)
 		}
 		if !tc.pending {
 			if learned, ok := l.store.Get("claude-a.json"); !ok || len(learned.Entries) != 0 {

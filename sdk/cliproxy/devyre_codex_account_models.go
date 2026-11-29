@@ -349,7 +349,7 @@ func (l *devyreCodexModelLearner) learn(auth *coreauth.Auth, version string) {
 	var entries []map[string]any
 	if errFetch == nil {
 		entries, errFetch = codexaccountmodels.ParseCatalog(body)
-	} else if _, had := l.store.Get(auth.ID); !had && devyreDefinitiveRefusal(errFetch) {
+	} else if _, had := l.store.Get(auth.ID); !had && devyreDefinitiveRefusal(errFetch, auth) {
 		// Asking again soon cannot change it: answered, with no models of its own, so the
 		// account's list is known (Pending). One that answered before keeps that answer.
 		log.WithError(errFetch).Warnf("codex account models: OpenAI refused the lookup for a credential (index=%s); its catalog stands", auth.Index)

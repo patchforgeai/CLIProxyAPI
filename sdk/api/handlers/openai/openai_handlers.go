@@ -107,7 +107,7 @@ func (h *OpenAIAPIHandler) OpenAIModels(c *gin.Context) {
 	}
 
 	// devyre: whether every account it lists has answered in this launch.
-	pending, _ := handlers.ModelsPending()
+	pending, _ := handlers.ModelsPending("")
 	c.Header(handlers.ModelsKnownHeader, handlers.ModelsKnownValue(pending))
 	h.WriteModelListResponse(c, h.HandlerType(), gin.H{
 		"object": "list",

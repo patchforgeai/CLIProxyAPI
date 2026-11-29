@@ -261,6 +261,11 @@ func (m *Manager) devyreLimitOverSignIn(homeMode bool, last, errPick error, trie
 	return m.devyreLimitOf(auths, routeModel, now).devyreRefusal(routeModel, "", now, last)
 }
 
+// DevyreSignedOut reports whether the provider refused the credential's sign-in, as its last error
+// says (a 401 or an invalid grant): an account's model lookup refused for it then answers that it
+// has no models of its own (sdk/cliproxy devyreDefinitiveRefusal).
+func DevyreSignedOut(auth *Auth) bool { return devyreSignedOut(auth, "") }
+
 // devyreSignedOut reports whether the provider refused the sign-in of the credential, for it or
 // for model: its last error, or the model's, is a 401 or an invalid grant.
 func devyreSignedOut(auth *Auth, model string) bool {
