@@ -13,6 +13,7 @@ import (
 	internalregistry "github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
@@ -495,6 +496,64 @@ func TestDevyreClaudeModels_AListForbiddenToACredentialThatServesIsItsAnswer(t *
 	l2.Ensure(context.Background())
 	if pending, _ := l2.Pending(); !pending {
 		t.Fatal("a 401 is no answer for a credential not known to be signed out")
+	}
+}
+
+// The F5 account of Anvil's round 3 audit answered 403 to every lookup from 2026-11-26 on and may
+// never serve a request: its 403 from the first lookup on, again once the backstop has passed, is
+// its answer. A 401 so never is, nor a 403 that did not start at the first lookup.
+func TestDevyreClaudeModels_AListForbiddenFromTheFirstLookupAcrossTheBackstopIsItsAnswer(t *testing.T) {
+	refusal := func(status int) error {
+		return fmt.Errorf("claude account models: %w", &executor.DevyreModelListRefused{What: "claude account models: the list", Status: status})
+	}
+	// Asked at the start, then every pending gap, until past the backstop.
+	lookAcross := func(f *fakeClaudeModels, l *devyreClaudeModelLearner) {
+		for elapsed := time.Duration(0); elapsed <= handlers.ModelsKnownBackstop; elapsed += devyreClaudeModelsPendingGap {
+			l.Ensure(context.Background())
+			idleClaude(t, l)
+			f.advance(devyreClaudeModelsPendingGap)
+		}
+		l.Ensure(context.Background())
+		idleClaude(t, l)
+	}
+
+	f := newFakeClaudeModels("claude-a.json", "claude-b.json")
+	f.fail["claude-b.json"] = refusal(403)
+	l := f.learner()
+	l.Ensure(context.Background())
+	idleClaude(t, l)
+	if pending, _ := l.Pending(); !pending {
+		t.Fatal("a 403 at the first lookup alone is no answer")
+	}
+	lookAcross(f, l)
+	if pending, _ := l.Pending(); pending {
+		t.Fatal("forbidden from the first lookup across the backstop: answered, the lists known")
+	}
+	if learned, ok := l.store.Get("claude-b.json"); !ok || len(learned.Entries) != 0 {
+		t.Fatalf("learned=%+v ok=%v, want an empty answer", learned, ok)
+	}
+
+	// A 401 across the backstop stays no answer.
+	f401 := newFakeClaudeModels("claude-a.json")
+	f401.fail["claude-a.json"] = refusal(401)
+	l401 := f401.learner()
+	lookAcross(f401, l401)
+	if pending, _ := l401.Pending(); !pending {
+		t.Fatal("a 401 is never an answer for a credential not known to be signed out")
+	}
+
+	// A 403 that did not start at the first lookup (a network failure first) stays no answer.
+	late := newFakeClaudeModels("claude-a.json")
+	late.fail["claude-a.json"] = errors.New("claude account models: dial tcp: no such host")
+	lateL := late.learner()
+	lateL.Ensure(context.Background())
+	idleClaude(t, lateL)
+	late.mu.Lock()
+	late.fail["claude-a.json"] = refusal(403)
+	late.mu.Unlock()
+	lookAcross(late, lateL)
+	if pending, _ := lateL.Pending(); !pending {
+		t.Fatal("a 403 that did not start at the first lookup is no answer")
 	}
 }
 

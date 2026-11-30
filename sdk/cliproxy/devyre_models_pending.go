@@ -2,6 +2,8 @@ package cliproxy
 
 import (
 	"errors"
+	"sync"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -20,9 +22,12 @@ import (
 // its list, which asking again does not change (Anvil's round 3 audit, F5: one
 // Claude account's 403 on every lookup kept Claude's lists not known for the
 // whole launch, its menus settling, a model nobody serves passing for half an
-// hour). A network failure, a time-out, a 429 or a server error stays pending,
-// and is asked again soon.
-func devyreDefinitiveRefusal(err error, auth *coreauth.Auth) bool {
+// hour). So is a list forbidden from the credential's first lookup in this launch
+// on, every lookup since, across the backstop (`forbiddenAcrossBackstop`,
+// devyreForbiddenLookups): that account may never serve a request, and its 403
+// is no passing state. A 401 never is. A network failure, a time-out, a 429 or a
+// server error stays pending, and is asked again soon.
+func devyreDefinitiveRefusal(err error, auth *coreauth.Auth, forbiddenAcrossBackstop bool) bool {
 	var refused interface {
 		Definitive() bool
 		SignInRefused() bool
@@ -34,10 +39,54 @@ func devyreDefinitiveRefusal(err error, auth *coreauth.Auth) bool {
 		if coreauth.DevyreSignedOut(auth) {
 			return true
 		}
-		var forbidden interface{ ListForbidden() bool }
-		return errors.As(err, &forbidden) && forbidden.ListForbidden() && devyreRequestServed(auth)
+		return devyreListForbidden(err) && (devyreRequestServed(auth) || forbiddenAcrossBackstop)
 	}
 	return refused.Definitive()
+}
+
+// devyreListForbidden reports whether a lookup's error is its list forbidden (403).
+func devyreListForbidden(err error) bool {
+	var forbidden interface{ ListForbidden() bool }
+	return err != nil && errors.As(err, &forbidden) && forbidden.ListForbidden()
+}
+
+// devyreForbiddenLookups remembers, by credential, since when its model list has been forbidden
+// (403) from its first lookup in this launch, every lookup since forbidden too. The F5 account of
+// Anvil's round 3 audit answered 403 to every lookup from 2026-11-26 on and may never serve a
+// request, so a 403 counted only once one succeeded (devyreRequestServed) kept Claude's lists not
+// known all launch, then known by the backstop alone. Its 403 at the first lookup and again once
+// the backstop has passed since is its answer (devyreDefinitiveRefusal).
+type devyreForbiddenLookups struct {
+	mu sync.Mutex
+	// looked holds the credentials asked in this launch, whatever they answered.
+	looked map[string]bool
+	// since holds, for those whose first lookup was forbidden and every one since, when it was.
+	since map[string]time.Time
+}
+
+func newDevyreForbiddenLookups() *devyreForbiddenLookups {
+	return &devyreForbiddenLookups{looked: make(map[string]bool), since: make(map[string]time.Time)}
+}
+
+// note takes one lookup's outcome for a credential (forbidden or not) and reports whether its list
+// has been forbidden from its first lookup on for the backstop's length or more.
+func (f *devyreForbiddenLookups) note(authID string, forbidden bool, now time.Time) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	first := !f.looked[authID]
+	f.looked[authID] = true
+	if !forbidden {
+		delete(f.since, authID)
+		return false
+	}
+	at, ok := f.since[authID]
+	if !ok {
+		if first {
+			f.since[authID] = now
+		}
+		return false
+	}
+	return now.Sub(at) >= handlers.ModelsKnownBackstop
 }
 
 // devyreStartAccountModels installs the accounts' model learners (Codex's, Claude's,

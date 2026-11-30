@@ -69,15 +69,18 @@ type devyreCodexModelLearner struct {
 	lastEnded time.Time
 	// failedAt is when each credential's last lookup failed.
 	failedAt map[string]time.Time
+	// forbidden follows the credentials whose list has been forbidden from their first lookup on.
+	forbidden *devyreForbiddenLookups
 }
 
 func newDevyreCodexModelLearner(s *Service) *devyreCodexModelLearner {
 	l := &devyreCodexModelLearner{
-		s:        s,
-		store:    codexaccountmodels.Default(),
-		now:      time.Now,
-		version:  codexaccountmodels.FloorClientVersion,
-		failedAt: make(map[string]time.Time),
+		s:         s,
+		store:     codexaccountmodels.Default(),
+		now:       time.Now,
+		version:   codexaccountmodels.FloorClientVersion,
+		failedAt:  make(map[string]time.Time),
+		forbidden: newDevyreForbiddenLookups(),
 	}
 	l.fetch = l.executorFetch
 	l.credentials = l.serviceCredentials
@@ -346,10 +349,11 @@ func (l *devyreCodexModelLearner) learn(auth *coreauth.Auth, version string) {
 	ctx, cancel := context.WithTimeout(context.Background(), devyreCodexModelsFetchTimeout)
 	defer cancel()
 	body, errFetch := l.fetch(ctx, auth, version)
+	acrossBackstop := l.forbidden.note(auth.ID, devyreListForbidden(errFetch), l.now())
 	var entries []map[string]any
 	if errFetch == nil {
 		entries, errFetch = codexaccountmodels.ParseCatalog(body)
-	} else if _, had := l.store.Get(auth.ID); !had && devyreDefinitiveRefusal(errFetch, auth) {
+	} else if _, had := l.store.Get(auth.ID); !had && devyreDefinitiveRefusal(errFetch, auth, acrossBackstop) {
 		// Asking again soon cannot change it: answered, with no models of its own, so the
 		// account's list is known (Pending). One that answered before keeps that answer.
 		log.WithError(errFetch).Warnf("codex account models: OpenAI refused the lookup for a credential (index=%s); its catalog stands", auth.Index)

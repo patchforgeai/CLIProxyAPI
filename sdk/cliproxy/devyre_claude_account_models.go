@@ -74,14 +74,17 @@ type devyreClaudeModelLearner struct {
 	lastEnded time.Time
 	// failedAt is when each credential's last lookup failed.
 	failedAt map[string]time.Time
+	// forbidden follows the credentials whose list has been forbidden from their first lookup on.
+	forbidden *devyreForbiddenLookups
 }
 
 func newDevyreClaudeModelLearner(s *Service) *devyreClaudeModelLearner {
 	l := &devyreClaudeModelLearner{
-		s:        s,
-		store:    claudeaccountmodels.Default(),
-		now:      time.Now,
-		failedAt: make(map[string]time.Time),
+		s:         s,
+		store:     claudeaccountmodels.Default(),
+		now:       time.Now,
+		failedAt:  make(map[string]time.Time),
+		forbidden: newDevyreForbiddenLookups(),
 	}
 	l.fetch = l.executorFetch
 	l.credentials = l.serviceCredentials
@@ -288,7 +291,8 @@ func (l *devyreClaudeModelLearner) learn(auth *coreauth.Auth) {
 	ctx, cancel := context.WithTimeout(context.Background(), devyreClaudeModelsFetchTimeout)
 	defer cancel()
 	entries, errFetch := l.fetchAll(ctx, auth)
-	if _, had := l.store.Get(auth.ID); !had && errFetch != nil && devyreDefinitiveRefusal(errFetch, auth) {
+	acrossBackstop := l.forbidden.note(auth.ID, devyreListForbidden(errFetch), l.now())
+	if _, had := l.store.Get(auth.ID); !had && errFetch != nil && devyreDefinitiveRefusal(errFetch, auth, acrossBackstop) {
 		// Asking again soon cannot change it: answered, with no models of its own, so the
 		// account's list is known (Pending). One that answered before keeps that answer.
 		log.WithError(errFetch).Warnf("claude account models: Anthropic refused the lookup for a credential (index=%s); its catalog stands", auth.Index)
