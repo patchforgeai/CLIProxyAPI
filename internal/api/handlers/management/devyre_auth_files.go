@@ -7,16 +7,22 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-// devyreAddAccountUUID lists a credential's account_uuid (a Claude account's, from its OAuth
-// profile), which a supervising app used to read from the auth file itself: once the file is
-// sealed (internal/authseal) only this process can read it.
-func devyreAddAccountUUID(entry gin.H, auth *coreauth.Auth) {
+// devyreAddAccountIdentity lists a credential's account_uuid and organization_uuid (a Claude
+// account's, from its OAuth profile, which the executor keeps in the credential's metadata at
+// sign-in, first use and every refresh), which a supervising app used to read from the auth file
+// itself: once the file is sealed (internal/authseal) only this process can read it. The
+// organization is what the file's name hashes (claude.CredentialFileName), so an app tells which
+// organization a credential is of where its name does not say: a legacy name of the address alone,
+// or one an address change left behind.
+func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 	if entry == nil || auth == nil || auth.Metadata == nil {
 		return
 	}
-	if uuid, ok := auth.Metadata["account_uuid"].(string); ok {
-		if trimmed := strings.TrimSpace(uuid); trimmed != "" {
-			entry["account_uuid"] = trimmed
+	for _, key := range []string{"account_uuid", "organization_uuid"} {
+		if value, ok := auth.Metadata[key].(string); ok {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				entry[key] = trimmed
+			}
 		}
 	}
 }

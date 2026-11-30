@@ -20,8 +20,8 @@ import (
 )
 
 // devyre: with the auth files sealed (internal/authseal), the auth-file routes work as before:
-// an upload is stored sealed, the listing names the account's uuid, a download is the JSON, and
-// a status change rewrites the file sealed.
+// an upload is stored sealed, the listing names the account's and its organization's uuids, a
+// download is the JSON, and a status change rewrites the file sealed.
 func TestDevyreAuthFileRoutesWithSealedFiles(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 	gin.SetMode(gin.TestMode)
@@ -37,7 +37,7 @@ func TestDevyreAuthFileRoutesWithSealedFiles(t *testing.T) {
 	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
 
 	const name = "claude-ada@example.com.json"
-	content := `{"type":"claude","email":"ada@example.com","access_token":"sk-ant-oat01-not-real","account_uuid":"0b1e5a5e-uuid"}`
+	content := `{"type":"claude","email":"ada@example.com","access_token":"sk-ant-oat01-not-real","account_uuid":"0b1e5a5e-uuid","organization_uuid":"6f0c2d1e-org"}`
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	part, err := writer.CreateFormFile("file", name)
@@ -78,6 +78,9 @@ func TestDevyreAuthFileRoutesWithSealedFiles(t *testing.T) {
 	}
 	if got := listing.Files[0]["account_uuid"]; got != "0b1e5a5e-uuid" {
 		t.Fatalf("listed account_uuid %#v", got)
+	}
+	if got := listing.Files[0]["organization_uuid"]; got != "6f0c2d1e-org" {
+		t.Fatalf("listed organization_uuid %#v", got)
 	}
 
 	rec = httptest.NewRecorder()

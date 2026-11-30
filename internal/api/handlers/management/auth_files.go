@@ -752,7 +752,7 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quotaSupported .
 	if claims := extractCodexIDTokenClaims(auth); claims != nil {
 		entry["id_token"] = claims
 	}
-	devyreAddAccountUUID(entry, auth) // devyre: what the app read from the file before it was sealed
+	devyreAddAccountIdentity(entry, auth) // devyre: what the app read from the file before it was sealed
 	// Expose priority from Attributes (set by synthesizer from JSON "priority" field).
 	// Fall back to Metadata for auths registered via UploadAuthFile (no synthesizer).
 	if p := strings.TrimSpace(authAttribute(auth, "priority")); p != "" {
