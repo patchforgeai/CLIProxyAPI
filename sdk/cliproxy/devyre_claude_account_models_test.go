@@ -462,6 +462,42 @@ func TestDevyreClaudeModels_ADefinitiveRefusalIsAnAnswerAPassingOneIsNot(t *test
 	}
 }
 
+// Anvil's round 3 audit (F5): one Claude account's model list answered 403 on every lookup while
+// its requests worked, and kept Claude's lists not known for the whole launch. A list forbidden to
+// a credential whose requests have succeeded in this launch is its answer: no list of its own.
+func TestDevyreClaudeModels_AListForbiddenToACredentialThatServesIsItsAnswer(t *testing.T) {
+	forbidden := fmt.Errorf("claude account models: %w", &executor.DevyreModelListRefused{What: "claude account models: the list", Status: 403})
+	f := newFakeClaudeModels("claude-a.json", "claude-b.json")
+	f.fail["claude-b.json"] = forbidden
+	l := f.learner()
+	l.Ensure(context.Background())
+	if pending, _ := l.Pending(); !pending {
+		t.Fatal("a 403 from a credential that has served nothing yet is no answer")
+	}
+	// A request through it succeeds: its next lookup's 403 is its answer.
+	f.mu.Lock()
+	f.credentials[1].Success = 1
+	f.mu.Unlock()
+	f.advance(devyreClaudeModelsPendingGap)
+	l.Ensure(context.Background())
+	idleClaude(t, l)
+	if pending, _ := l.Pending(); pending {
+		t.Fatal("the credential that serves and may not read its list has answered: the lists are known")
+	}
+	if learned, ok := l.store.Get("claude-b.json"); !ok || len(learned.Entries) != 0 {
+		t.Fatalf("learned=%+v ok=%v, want an empty answer", learned, ok)
+	}
+	// A 401 stays no answer however the credential has served: its sign-in is in question.
+	f2 := newFakeClaudeModels("claude-a.json")
+	f2.credentials[0].Success = 3
+	f2.fail["claude-a.json"] = fmt.Errorf("claude account models: %w", &executor.DevyreModelListRefused{What: "claude account models: the list", Status: 401})
+	l2 := f2.learner()
+	l2.Ensure(context.Background())
+	if pending, _ := l2.Pending(); !pending {
+		t.Fatal("a 401 is no answer for a credential not known to be signed out")
+	}
+}
+
 func TestDevyreClaudeModels_ResolveLooksAgainSoonWhileACredentialIsPending(t *testing.T) {
 	f := newFakeClaudeModels("claude-a.json")
 	f.fail["claude-a.json"] = errors.New("claude account models: dial tcp: no such host")

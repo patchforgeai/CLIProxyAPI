@@ -14,9 +14,14 @@ import (
 // (claudeaccountmodels.Pending, codexaccountmodels.Pending). A refusal of the
 // credential itself (401, 403) is such an answer only for a credential known to
 // be signed out (coreauth.DevyreSignedOut): at a router's start every lookup can
-// answer 401 while requests on the same tokens work seconds later. A network
-// failure, a time-out, a 429 or a server error stays pending, and is asked
-// again soon.
+// answer 401 while requests on the same tokens work seconds later. A list
+// forbidden (403) to a credential whose requests have succeeded in this launch
+// (devyreRequestServed) is such an answer too: the account works and may not read
+// its list, which asking again does not change (Anvil's round 3 audit, F5: one
+// Claude account's 403 on every lookup kept Claude's lists not known for the
+// whole launch, its menus settling, a model nobody serves passing for half an
+// hour). A network failure, a time-out, a 429 or a server error stays pending,
+// and is asked again soon.
 func devyreDefinitiveRefusal(err error, auth *coreauth.Auth) bool {
 	var refused interface {
 		Definitive() bool
@@ -26,7 +31,11 @@ func devyreDefinitiveRefusal(err error, auth *coreauth.Auth) bool {
 		return false
 	}
 	if refused.SignInRefused() {
-		return coreauth.DevyreSignedOut(auth)
+		if coreauth.DevyreSignedOut(auth) {
+			return true
+		}
+		var forbidden interface{ ListForbidden() bool }
+		return errors.As(err, &forbidden) && forbidden.ListForbidden() && devyreRequestServed(auth)
 	}
 	return refused.Definitive()
 }
@@ -46,4 +55,10 @@ func (s *Service) devyreStartAccountModels() {
 	// devyre: the models Google offers each Antigravity account.
 	s.devyreStartAntigravityAccountModels()
 	handlers.DevyreAccountsModelsStarted()
+}
+
+// devyreRequestServed reports whether a request through the credential has succeeded in this
+// launch: its token works, whatever its model list answers (devyreDefinitiveRefusal).
+func devyreRequestServed(auth *coreauth.Auth) bool {
+	return auth != nil && auth.Success > 0
 }

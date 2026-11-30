@@ -34,3 +34,10 @@ func (e *DevyreModelListRefused) Definitive() bool {
 func (e *DevyreModelListRefused) SignInRefused() bool {
 	return e.Status == 401 || e.Status == 403
 }
+
+// ListForbidden reports whether the provider forbade the credential its list (403):
+// an answer once a request through the credential has succeeded, the account
+// working but not allowed to read its list (cliproxy devyreDefinitiveRefusal).
+func (e *DevyreModelListRefused) ListForbidden() bool {
+	return e.Status == 403
+}
