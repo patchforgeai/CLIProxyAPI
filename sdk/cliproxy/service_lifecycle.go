@@ -12,6 +12,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
@@ -166,6 +167,9 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	s.devyreStartSessionPersistence() // devyre: restore the session bindings before the first request
+	// devyre: until the accounts' models are registered and their lookups started (below), every
+	// model is pending: no list says it is known, no model is refused as unknown.
+	handlers.DevyreAccountsModelsStarting()
 
 	s.serverErr = make(chan error, 1)
 	go func() {
@@ -212,12 +216,7 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 
 	s.registerModelRefreshCallback()
-	// devyre: the models OpenAI offers each Codex account.
-	s.devyreStartCodexAccountModels()
-	// devyre: the models Anthropic offers each Claude account.
-	s.devyreStartClaudeAccountModels()
-	// devyre: the models Google offers each Antigravity account.
-	s.devyreStartAntigravityAccountModels()
+	s.devyreStartAccountModels()
 
 	select {
 	case <-ctx.Done():

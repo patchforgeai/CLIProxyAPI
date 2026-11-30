@@ -90,6 +90,35 @@ func TestGetRequestDetails_AModelNobodyServesWhileTheAccountsArePendingIsPassing
 	}
 }
 
+// Anvil's round 3 audit (F1): the router opens its port before it registers the accounts' models
+// and starts their lookups, and no learner said anything meanwhile: on 2026-11-30 11:47:53Z a list
+// lacking every Claude model said it was known, and a request then was refused as unknown. Until
+// the accounts' models start, every model is pending, of every family.
+func TestGetRequestDetails_BeforeTheAccountsModelsStartEveryModelIsPassing(t *testing.T) {
+	claudeaccountmodels.SetLearner(nil)
+	DevyreAccountsModelsStarting()
+	t.Cleanup(DevyreAccountsModelsStarted)
+
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, coreauth.NewManager(nil, nil, nil))
+	for _, model := range []string{"claude-opus-5-5", "gpt-6.2-astra", "gemini-3-pro", "kimi-k2"} {
+		_, _, errMsg := handler.getRequestDetails(model)
+		if errMsg == nil || errMsg.StatusCode != http.StatusServiceUnavailable || !IsModelsNotKnownYet(errMsg.Error) {
+			t.Fatalf("%s: errMsg = %+v, want the passing 503", model, errMsg)
+		}
+	}
+	pending, retryIn := ModelsPending("")
+	if !pending || retryIn != time.Second || ModelsKnownValue(pending) != "false" {
+		t.Fatalf("pending=%v retryIn=%v: the lists say they are not known yet", pending, retryIn)
+	}
+
+	// Started, with no learner that says otherwise: a model nobody serves is unknown.
+	DevyreAccountsModelsStarted()
+	_, _, errMsg := handler.getRequestDetails("claude-opus-5-5")
+	if errMsg == nil || errMsg.StatusCode != http.StatusBadRequest || !IsUnroutableModel(errMsg.Error) {
+		t.Fatalf("errMsg = %+v, want the unknown model's 400", errMsg)
+	}
+}
+
 func TestModelsPending_WithoutALearnerThatSaysNothingIsPending(t *testing.T) {
 	claudeaccountmodels.SetLearner(nil)
 	if pending, _ := ModelsPending("claude-fable-5-2"); pending {

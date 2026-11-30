@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"errors"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -28,4 +29,21 @@ func devyreDefinitiveRefusal(err error, auth *coreauth.Auth) bool {
 		return coreauth.DevyreSignedOut(auth)
 	}
 	return refused.Definitive()
+}
+
+// devyreStartAccountModels installs the accounts' model learners (Codex's, Claude's,
+// Antigravity's) and starts their first lookups, then says the accounts' models started
+// (handlers.DevyreAccountsModelsStarted): from here each learner's own pending state says whether
+// its accounts' lists are known, every credential the start loaded counting as unanswered until
+// its lookup answers (claudeaccountmodels.Pending). Until then the router's start holds every
+// model pending (handlers.DevyreAccountsModelsStarting, set before the port opens): its port opens
+// first, so the management API answers at once, and no list says it is known in between.
+func (s *Service) devyreStartAccountModels() {
+	// devyre: the models OpenAI offers each Codex account.
+	s.devyreStartCodexAccountModels()
+	// devyre: the models Anthropic offers each Claude account.
+	s.devyreStartClaudeAccountModels()
+	// devyre: the models Google offers each Antigravity account.
+	s.devyreStartAntigravityAccountModels()
+	handlers.DevyreAccountsModelsStarted()
 }

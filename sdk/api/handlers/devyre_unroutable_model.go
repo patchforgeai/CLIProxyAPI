@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/antigravityaccountmodels"
@@ -107,6 +108,11 @@ func IsModelsNotKnownYet(err error) bool {
 // nothing of model: a Codex lookup that keeps failing never holds a Claude model
 // as passing.
 func ModelsPending(model string) (bool, time.Duration) {
+	// Before the accounts' models are registered and their lookups started, every model is
+	// pending, whatever family it names (DevyreAccountsModelsStarting).
+	if accountsModelsStarting.Load() {
+		return true, time.Second
+	}
 	pending := false
 	soonest := time.Duration(0)
 	for _, ask := range pendingAsks(modelProviderOf(model)) {
@@ -119,6 +125,24 @@ func ModelsPending(model string) (bool, time.Duration) {
 	}
 	return pending, soonest
 }
+
+// accountsModelsStarting is set while the service has not yet registered the accounts' models
+// and started their lookups (DevyreAccountsModelsStarting).
+var accountsModelsStarting atomic.Bool
+
+// DevyreAccountsModelsStarting says the router's start has not yet registered the accounts'
+// models nor started their lookups: the service opens its port first (sdk/cliproxy
+// service_lifecycle.go, Run), and the learners say nothing until they are installed, so a model
+// list then said it was known and a request for a model the accounts serve was refused as unknown
+// (Anvil's round 3 audit, F1: on 2026-11-30 11:47:53Z a list read 53 ms before the router logged
+// "the accounts list no Claude models yet" lacked every Claude model and said it was known).
+// Until DevyreAccountsModelsStarted, every model is pending (ModelsPending): its lists say they are
+// not known, and a model no credential serves yet is refused as passing, never as unknown.
+func DevyreAccountsModelsStarting() { accountsModelsStarting.Store(true) }
+
+// DevyreAccountsModelsStarted says the accounts' models are registered and their lookups started:
+// each learner's own pending state says the rest (claudeaccountmodels.Pending).
+func DevyreAccountsModelsStarted() { accountsModelsStarting.Store(false) }
 
 // The providers whose accounts learn their own models, by the family a model id
 // names (ModelsPending); "" for one none of them names.
