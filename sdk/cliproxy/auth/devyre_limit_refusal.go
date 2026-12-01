@@ -12,11 +12,16 @@ package auth
 // limit (Anvil's sessions) left the session failed when the limit lifted. Seen on 2026-11-24: four
 // of seven Claude accounts signed out on one computer, the other three at Fable's weekly limit.
 //
-// A credential the provider refused the sign-in of (a 401, an invalid grant) is out until it is
-// signed in again, though the router tries it again every 30 minutes: each try meets the same
-// refusal, and signing in again changes its tokens, which clears it (Manager.Update). A credential
-// that comes back by itself (another failure's retry time) is no limit and not out: beside one,
-// the refusal stays the 503 it was.
+// A credential whose sign-in its provider refused (an invalid grant, a refresh refused for good:
+// the sign-in ended) is out until it is signed in again: signing in again changes its tokens,
+// which clears it (Manager.Update). One whose access token the API refused (a 401) while its
+// refreshes are fine is reconnecting instead (devyreAPIRefusalHold, as the listing says it:
+// devyre_sign_in.go), back at the router's next try of it: a provider's incident refuses every
+// token for a while and passes, and before 2026-12-01 (the attack on round 4 of Anvil's
+// convenience audit) such a turn ended as a refused sign-in, the next ones within the 30 minutes
+// as a server error. Only once the API refused a just-refreshed token at two tries in a row is it
+// out. A credential that comes back by itself (another failure's retry time) is no limit and not
+// out: beside one, the refusal stays the 503 it was.
 //
 // A request every candidate of which is reconnecting (its access token ran out, and the router
 // renews it by itself: a passing refresh failure's next try, or the refresh that is due), each
@@ -58,7 +63,10 @@ func (s *devyreLimitSummary) add(auth *Auth, model string, blocked bool, reason 
 		s.cooling++
 		s.firstHoldEnds = earlierTime(s.firstHoldEnds, next)
 	default:
-		if try, ok := devyreReconnecting(auth, now); ok {
+		if try, ok := devyreAPIRefusalHold(auth, model, now); ok {
+			s.reconnecting++
+			s.firstTry = earlierTime(s.firstTry, try)
+		} else if try, ok := devyreReconnecting(auth, now); ok {
 			s.reconnecting++
 			s.firstTry = earlierTime(s.firstTry, try)
 		} else if next.IsZero() || devyreSignedOut(auth, model) {
@@ -263,13 +271,19 @@ func (m *Manager) devyreLimitOverSignIn(homeMode bool, last, errPick error, trie
 
 // DevyreSignedOut reports whether the provider refused the credential's sign-in, as its last error
 // says (a 401 or an invalid grant): an account's model lookup refused for it then answers that it
-// has no models of its own (sdk/cliproxy devyreDefinitiveRefusal).
+// has no models of its own (sdk/cliproxy devyreDefinitiveRefusal). Not while the refusal is the
+// API's of an access token the router tries again (devyreAPIRefusalHold): a lookup's 401 then
+// leaves the list as it was.
 func DevyreSignedOut(auth *Auth) bool { return devyreSignedOut(auth, "") }
 
 // devyreSignedOut reports whether the provider refused the sign-in of the credential, for it or
-// for model: its last error, or the model's, is a 401 or an invalid grant.
+// for model: its last error, or the model's, is a 401 or an invalid grant, and no passing refusal
+// of its access token the router tries again.
 func devyreSignedOut(auth *Auth, model string) bool {
 	if auth == nil {
+		return false
+	}
+	if _, passing := devyreAPIRefusalHold(auth, model, time.Now()); passing {
 		return false
 	}
 	if devyreSignInRefused(auth.LastError) {

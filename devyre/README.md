@@ -494,6 +494,16 @@ Anvil's convenience audit, F1), it was listed as nothing at all with the status 
 which Anvil read as signed out ("Sign in again", pushed to the phones) though nothing of the sign-in
 had ended: a provider's incident would have said it of every account on every computer at once.
 
+The router's own decisions read it the same way (`devyreAPIRefusalHold`, the attack on that round):
+a request every account of which is held so, or at a limit, or out for good, is refused as
+reconnecting (`accounts_reconnecting`, Retry-After at the first next try), the turn that met the 401
+itself ends so, and a model lookup's 401 meanwhile leaves the account's list as it was. Before, they
+read it as signed out: the turn ended as a refused sign-in, the next ones within the 30 minutes as
+a server error, and a lookup counted the account as serving no models. Not for ever: once the API
+refused a just-refreshed token at two tries in a row (`apiRefusals`, tries at least 10 minutes
+apart, each on a token other than the last one refused), the sign-in is listed as ended (reason
+`api_refused`, the API's answer, at most 200 bytes cut between characters) and is out, until a
+request on it works again (in memory: a restart tries it afresh).
 ### Refreshes spread out
 
 A credential is due at its access token's expiry less its provider's lead: Claude's 4 h of an 8 h

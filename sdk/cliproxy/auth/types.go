@@ -110,6 +110,9 @@ type Auth struct {
 	// devyre: the end of the sign-in the last refresh's answer gave (RFC 3339, empty when it gave
 	// none), for its log line (devyre_refresh_outcome.go logRefreshed), in memory.
 	devyreAnsweredEnd string
+	// devyre: the tries in a row whose access token the provider's API refused (devyre_sign_in.go
+	// apiRefusals), in memory.
+	devyreAPIRefused apiRefusals
 }
 
 const (

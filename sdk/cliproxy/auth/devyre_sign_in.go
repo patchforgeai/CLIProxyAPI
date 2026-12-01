@@ -24,14 +24,19 @@ package auth
 // it lasts.
 //
 // An access token the provider's API refused (a 401) while the refreshes are fine is retrying too,
-// as a supervising app is told it (SignInListedStatusOf): upstream holds such a credential 30
-// minutes and tries it again (conductor_cooldown.go), and nothing of the sign-in ended. Listed as
-// nothing at all before (2026-12-01), it read as signed out wherever the status text was read.
+// as a supervising app is told it (SignInListedStatusOf), and as the router's own refusals and
+// model lookups read it (devyreAPIRefusalHold): upstream holds such a credential 30 minutes and
+// tries it again (conductor_cooldown.go), refreshing it first, and nothing of the sign-in ended.
+// Listed as nothing at all before (2026-12-01), it read as signed out wherever the status text was
+// read. It is not retrying for ever: once the API refused a just-refreshed token at two tries in a
+// row (apiRefusals), the sign-in is listed as ended by the API (`api_refused`), with its answer,
+// until a request on it works again.
 
 import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -149,29 +154,125 @@ func SignInStatusOf(auth *Auth) SignInStatus {
 // never terminal. The router tries it again at its next try, refreshing it first.
 const SignInReasonUnauthorized tokenrefresh.Kind = "unauthorized"
 
+// SignInReasonAPIRefused is the listed reason of a sign-in the provider's API refused a
+// just-refreshed token of at apiRefusalsEnd tries in a row: listed as ended, with the API's
+// answer, until a request on it works again (in memory: a restart tries it afresh).
+const SignInReasonAPIRefused tokenrefresh.Kind = "api_refused"
+
 // maxAPIRefusalAnswer bounds what is listed of the API's answer to a refused access token.
 const maxAPIRefusalAnswer = 200
 
+// apiRefusalsEnd is how many tries in a row whose just-refreshed token the API refused end the
+// sign-in as the listing says it; apiRefusalTryGap how far apart two refusals must be to be two
+// tries, not one request's (a 401, the refresh, the request again).
+const (
+	apiRefusalsEnd   = 2
+	apiRefusalTryGap = 10 * time.Minute
+)
+
+// apiRefusals is a credential's tries in a row whose access token the provider's API refused: the
+// digest of the last token refused, when, how many tries, and the API's answer.
+type apiRefusals struct {
+	token  string
+	at     time.Time
+	count  int
+	answer string
+}
+
+// devyreNoteAPIRefusal counts a request's result toward the credential's API refusals: one that
+// worked clears them; a 401 counts as a try of its own when it refused another token than the last
+// one counted (the router refreshed it between) at least apiRefusalTryGap after it.
+func devyreNoteAPIRefusal(auth *Auth, result Result, now time.Time) {
+	if auth == nil {
+		return
+	}
+	if result.Success {
+		auth.devyreAPIRefused = apiRefusals{}
+		return
+	}
+	if !apiRefused(result.Error) {
+		return
+	}
+	token := tokenDigest(authAccessToken(auth))
+	last := auth.devyreAPIRefused
+	if last.count > 0 && (token == last.token || now.Sub(last.at) < apiRefusalTryGap) {
+		return
+	}
+	auth.devyreAPIRefused = apiRefusals{token: token, at: now, count: last.count + 1, answer: apiAnswer(result.Error)}
+}
+
+// apiRefused reports whether err is the API refusing an access token: a 401, never an invalid grant.
+func apiRefused(err *Error) bool {
+	return err != nil && !isInvalidGrantResultError(err) &&
+		(err.StatusCode() == http.StatusUnauthorized || strings.EqualFold(strings.TrimSpace(err.Code), "unauthorized"))
+}
+
+// apiAnswer is what is listed and logged of an API's refusal: its message, safe for a log, at
+// most maxAPIRefusalAnswer bytes, cut between characters.
+func apiAnswer(err *Error) string {
+	if err == nil {
+		return ""
+	}
+	return cutAnswer(logging.SafeDiagnosticForLog(err.Message), maxAPIRefusalAnswer)
+}
+
+// cutAnswer is text at most limit bytes long, cut at a character's start, with "…" where cut.
+func cutAnswer(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "…"
+}
+
 // SignInListedStatusOf is how auth's sign-in stands as a supervising app is told it at now (the
-// v8 listing's sign_in): SignInStatusOf, and one whose refreshes are fine but whose access token
-// the provider's API refused, which upstream holds back until its next try, as retrying with that
-// try (SignInReasonUnauthorized). An API's 401 for one model while the others serve holds the
-// credential for that model alone, and is not listed.
+// v8 listing's sign_in): SignInStatusOf; one whose refreshes are fine but whose access token the
+// provider's API refused, which upstream holds back until its next try, as retrying with that try
+// (SignInReasonUnauthorized); and one the API refused a just-refreshed token of at two tries in a
+// row as ended (SignInReasonAPIRefused). An API's 401 for one model while the others serve holds
+// the credential for that model alone, and is not listed.
 func SignInListedStatusOf(auth *Auth, now time.Time) SignInStatus {
 	status := SignInStatusOf(auth)
 	if status.State != SignInFine || auth == nil {
 		return status
 	}
+	if refusals := auth.devyreAPIRefused; refusals.count >= apiRefusalsEnd {
+		return SignInStatus{State: SignInEnded, Reason: SignInReasonAPIRefused, Answer: refusals.answer, Since: refusals.at}
+	}
 	refused := auth.LastError
-	if refused == nil || !auth.Unavailable || !auth.NextRetryAfter.After(now) ||
-		(refused.StatusCode() != http.StatusUnauthorized && !strings.EqualFold(strings.TrimSpace(refused.Code), "unauthorized")) {
+	if !apiRefused(refused) || !auth.Unavailable || !auth.NextRetryAfter.After(now) {
 		return status
 	}
-	answer := logging.SafeDiagnosticForLog(refused.Message)
-	if len(answer) > maxAPIRefusalAnswer {
-		answer = answer[:maxAPIRefusalAnswer] + "…"
+	return SignInStatus{State: SignInRetrying, Reason: SignInReasonUnauthorized, Answer: apiAnswer(refused), NextTryAt: auth.NextRetryAfter}
+}
+
+// devyreAPIRefusalHold reports whether auth is held for model only because the provider's API
+// refused its access token, which the router tries again at the time it returns (refreshing it
+// first): as the listing says it (SignInListedStatusOf), or for that model alone (for no model, a
+// model lookup's: for any). Never for a sign-in that ended, nor one the API refused at two tries
+// in a row.
+func devyreAPIRefusalHold(auth *Auth, model string, now time.Time) (time.Time, bool) {
+	if auth == nil || hasEndedSignIn(auth) || auth.devyreAPIRefused.count >= apiRefusalsEnd {
+		return time.Time{}, false
 	}
-	return SignInStatus{State: SignInRetrying, Reason: SignInReasonUnauthorized, Answer: answer, NextTryAt: auth.NextRetryAfter}
+	if status := SignInListedStatusOf(auth, now); status.State == SignInRetrying && status.Reason == SignInReasonUnauthorized {
+		return status.NextTryAt, true
+	}
+	// For one model, its own hold; for none (a model lookup's), any model's.
+	key := canonicalModelKey(model)
+	first := time.Time{}
+	for stateModel, state := range auth.ModelStates {
+		if state == nil || (key != "" && canonicalModelKey(stateModel) != key) {
+			continue
+		}
+		if apiRefused(state.LastError) && state.NextRetryAfter.After(now) {
+			first = earlierTime(first, state.NextRetryAfter)
+		}
+	}
+	return first, !first.IsZero()
 }
 
 // RenewsAccessToken reports whether the router renews auth's access token by itself, as it runs
@@ -261,6 +362,9 @@ func devyreKeepSignInState(existing, replacement *Auth) {
 	}
 	if !replacement.devyreSignIn.active() {
 		replacement.devyreSignIn = existing.devyreSignIn
+	}
+	if replacement.devyreAPIRefused.count == 0 {
+		replacement.devyreAPIRefused = existing.devyreAPIRefused
 	}
 	if hasUnauthorizedAuthFailure(existing) && !hasUnauthorizedAuthFailure(replacement) {
 		replacement.Unavailable = existing.Unavailable

@@ -794,6 +794,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		} else {
 			auth.Failed++
 		}
+		devyreNoteAPIRefusal(auth, result, now) // devyre: an API's refusal of its token (devyre_sign_in.go)
 		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
 
 		if result.Success {

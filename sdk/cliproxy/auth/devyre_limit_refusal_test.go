@@ -41,18 +41,22 @@ func devyreRefusalCandidates(model string, next time.Time) (signedOut, disabled,
 	return signedOut, disabled, held
 }
 
-// Credentials signed out while in use, as the router marks them: the provider's 401 or an invalid
-// grant, which it tries again 30 minutes later (MarkResult). They serve nothing until signed in
-// again.
+// Credentials signed out while in use: one whose 401 led to a refresh its provider refused for good
+// (the sign-in ended, its token file says so), and one whose model's request met an invalid grant,
+// each held 30 minutes by MarkResult. They serve nothing until signed in again. (A 401 whose
+// refreshes are fine is reconnecting instead: devyreRefusalAPIRefused.)
 func devyreRefusalRevoked(model string, retry time.Time) (unauthorized, invalidGrant *Auth) {
 	unauthorized = &Auth{
 		ID:             "devyre-refusal-revoked",
 		Provider:       "claude",
 		Status:         StatusError,
-		StatusMessage:  "unauthorized",
+		StatusMessage:  "sign-in ended by the provider (revoked)",
 		Unavailable:    true,
 		NextRetryAfter: retry,
-		LastError:      &Error{Code: "unauthorized", Message: "invalid x-api-key", HTTPStatus: http.StatusUnauthorized},
+		Metadata: map[string]any{
+			MetadataSignInEnded: map[string]any{"reason": "revoked", "answer": "invalid_grant", "at": "2026-11-28T09:00:00Z"},
+		},
+		LastError: &Error{Code: "unauthorized", Message: "invalid x-api-key", HTTPStatus: http.StatusUnauthorized},
 		ModelStates: map[string]*ModelState{
 			model: {
 				Status:         StatusError,
@@ -381,4 +385,116 @@ func TestDevyreLimitOverSignInBesideReconnecting(t *testing.T) {
 	noneLeft := &Error{Code: "auth_not_found", Message: "no auth candidates"}
 	tried := map[string]struct{}{unauthorized.ID: {}, reconnecting.ID: {}}
 	devyreWantReconnecting(t, manager.devyreLimitOverSignIn(false, signInRefused, noneLeft, tried, model), time.Minute)
+}
+
+// A credential whose access token the provider's API refused (a 401) while its refreshes are fine,
+// as MarkResult holds it: the whole of it, and the model, until retry.
+func devyreRefusalAPIRefused(model string, retry time.Time) *Auth {
+	return &Auth{
+		ID:             "devyre-refusal-api-refused",
+		Provider:       "claude",
+		Status:         StatusError,
+		StatusMessage:  "unauthorized",
+		Unavailable:    true,
+		NextRetryAfter: retry,
+		Metadata:       map[string]any{"access_token": "devyre-test-access", "refresh_token": "devyre-test-refresh"},
+		LastError:      &Error{Code: "unauthorized", Message: "authentication_error", HTTPStatus: http.StatusUnauthorized},
+		ModelStates: map[string]*ModelState{
+			model: {
+				Status:         StatusError,
+				Unavailable:    true,
+				NextRetryAfter: retry,
+				LastError:      &Error{Message: "authentication_error", HTTPStatus: http.StatusUnauthorized},
+			},
+		},
+	}
+}
+
+// The attack on round 4 of Anvil's convenience audit (major 2): an incident's 401 on every account,
+// the refreshes fine. The listing said retrying, the router's own refusals signed out: the turn
+// that met the 401 ended as a refused sign-in, the next ones within the 30 minutes as a server
+// error, and a model lookup's 401 counted as no models. Now each reads it as reconnecting.
+func TestDevyreAnAPIRefusalIsReconnectingInTheRoutersOwnDecisions(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	const model = "model-a"
+	m, a := newCooldownMonotonicManager(t, model)
+	refusal := &Error{HTTPStatus: http.StatusUnauthorized, Message: `{"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}`}
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: model, Success: false, Error: refusal})
+	refused, _ := m.GetByID(a.ID)
+	now := time.Now()
+	if listed := SignInListedStatusOf(refused, now); listed.State != SignInRetrying || listed.Reason != SignInReasonUnauthorized {
+		t.Fatalf("listed %+v, want retrying", listed)
+	}
+	if DevyreSignedOut(refused) {
+		t.Fatal("a model lookup reads a passing refusal as signed out")
+	}
+	// A new turn's refusal: reconnecting, back at the router's next try.
+	_, err := m.availableAuthsForRouteModel([]*Auth{refused}, "claude", model, now)
+	devyreWantReconnecting(t, err, 30*time.Minute)
+	// The turn that met the 401 ends reconnecting, never as the refused sign-in.
+	tried := map[string]struct{}{refused.ID: {}}
+	over := m.devyreLimitOverSignIn(false, refusal, &Error{Code: "auth_not_found", Message: "no auth candidates"}, tried, model)
+	devyreWantReconnecting(t, over, 30*time.Minute)
+
+	// Beside an account at its limit: reconnecting, back at the earlier of the two.
+	next := time.Now().Add(23 * time.Minute)
+	_, _, held := devyreRefusalCandidates(model, next)
+	apiRefused := devyreRefusalAPIRefused(model, time.Now().Add(5*time.Minute))
+	_, err = NewManager(nil, nil, nil).availableAuthsForRouteModel([]*Auth{apiRefused, held}, "claude", model, time.Now())
+	devyreWantReconnecting(t, err, 5*time.Minute)
+	if DevyreSignedOut(apiRefused) || devyreSignedOut(apiRefused, model) {
+		t.Fatal("a passing refusal is signed out")
+	}
+	// A sign-in that ended is out for good, as before.
+	ended, _ := devyreRefusalRevoked(model, time.Now().Add(5*time.Minute))
+	if !DevyreSignedOut(ended) {
+		t.Fatal("an ended sign-in is not signed out")
+	}
+}
+
+// Round 4's attack, minor 3: never "Reconnecting" for ever. Once the API refused a just-refreshed
+// token at two tries in a row, the sign-in is listed as ended by the API, with its answer, and out
+// for good, until a request on it works again.
+func TestDevyreAnAPIRefusalAtTwoTriesInARowEndsTheSignIn(t *testing.T) {
+	const model = "model-a"
+	auth := devyreRefusalAPIRefused(model, time.Now().Add(30*time.Minute))
+	refusal := &Error{HTTPStatus: http.StatusUnauthorized, Message: "authentication_error: Invalid bearer token"}
+	at := time.Now()
+	devyreNoteAPIRefusal(auth, Result{Error: refusal}, at)
+	// The same request again on the same token, or a moment later: the same try.
+	devyreNoteAPIRefusal(auth, Result{Error: refusal}, at.Add(time.Minute))
+	auth.Metadata["access_token"] = "devyre-test-access-2"
+	devyreNoteAPIRefusal(auth, Result{Error: refusal}, at.Add(2*time.Minute))
+	if status := SignInListedStatusOf(auth, at.Add(2*time.Minute)); status.State != SignInRetrying {
+		t.Fatalf("after one try: %+v, want retrying", status)
+	}
+	// The next try, 30 minutes on, its token refreshed: refused again.
+	auth.Metadata["access_token"] = "devyre-test-access-3"
+	devyreNoteAPIRefusal(auth, Result{Error: refusal}, at.Add(31*time.Minute))
+	status := SignInListedStatusOf(auth, at.Add(31*time.Minute))
+	if status.State != SignInEnded || status.Reason != SignInReasonAPIRefused || !strings.Contains(status.Answer, "Invalid bearer") {
+		t.Fatalf("after two tries: %+v, want ended by the API with its answer", status)
+	}
+	if !DevyreSignedOut(auth) {
+		t.Fatal("ended by the API, it is not signed out")
+	}
+	// A request that works clears it.
+	devyreNoteAPIRefusal(auth, Result{Success: true}, at.Add(40*time.Minute))
+	if auth.devyreAPIRefused.count != 0 {
+		t.Fatal("a request that worked kept the refusals")
+	}
+}
+
+func TestDevyreAnAnswerIsCutBetweenCharacters(t *testing.T) {
+	text := strings.Repeat("a", 199) + "é" + "tail"
+	cut := cutAnswer(text, 200)
+	if cut != strings.Repeat("a", 199)+"…" {
+		t.Fatalf("cut %q", cut)
+	}
+	if cutAnswer("short", 200) != "short" {
+		t.Fatal("a short answer was cut")
+	}
 }
