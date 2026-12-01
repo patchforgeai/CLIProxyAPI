@@ -71,14 +71,14 @@ func TestDevyreTheV8ListingSaysHowTheSignInStands(t *testing.T) {
 			"access_token": "not-a-real-token",
 			"expired":      "2026-11-26T10:00:00Z",
 			coreauth.MetadataSignInEnded: map[string]any{
-				"reason": "ended", "answer": "invalid_grant: Refresh token expired", "at": "2026-11-26T06:05:04Z",
+				"reason": "ended", "answer": "invalid_grant: Refresh token expired", "at": "2026-11-26T06:05:04Z", "cause": "answer_lost",
 			},
 		},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	signIn, _ := devyreListCredentials(t, h, true)["sign_in"].(map[string]any)
-	if signIn["state"] != "ended" || signIn["reason"] != "ended" || signIn["answer"] != "invalid_grant: Refresh token expired" ||
+	if signIn["state"] != "ended" || signIn["reason"] != "ended" || signIn["cause"] != "answer_lost" || signIn["answer"] != "invalid_grant: Refresh token expired" ||
 		signIn["since"] != "2026-11-26T06:05:04Z" || signIn["access_expires_at"] != "2026-11-26T10:00:00Z" {
 		t.Fatalf("v8 sign_in = %#v", signIn)
 	}

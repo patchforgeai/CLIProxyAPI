@@ -38,8 +38,9 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //   - `state`: `retrying` (its last refresh failed in passing, or the provider's API refused its
 //     access token, tried again at `next_try_at`) or `ended` (the provider ended the sign-in),
 //     absent while it is fine, with `reason` (a tokenrefresh.Kind, or `unauthorized` for the
-//     API's refusal: coreauth.SignInListedStatusOf), `answer` (the provider's, in a few words) and
-//     `since`.
+//     API's refusal, `api_refused` for one it refused at two tries in a row:
+//     coreauth.SignInListedStatusOf), `cause` where an ended sign-in's is known (`answer_lost`: its
+//     last refresh's answer never landed), `answer` (the provider's, in a few words) and `since`.
 func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if entry == nil || auth == nil {
 		return
@@ -56,6 +57,9 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if status.State != coreauth.SignInFine {
 		signIn["state"] = string(status.State)
 		signIn["reason"] = string(status.Reason)
+		if status.Cause != "" {
+			signIn["cause"] = status.Cause
+		}
 		if status.Answer != "" {
 			signIn["answer"] = status.Answer
 		}

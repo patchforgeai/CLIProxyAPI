@@ -93,7 +93,10 @@ func (s *Service) Run(ctx context.Context) error {
 			auths:           s.coreManager.List(),
 		})
 		interval := 15 * time.Minute
-		s.devyreLookAtTheNetwork() // devyre: a wake's wait for the network ends when it answers
+		// devyre: a wake's wait for the network ends when it answers; the answers that never
+		// landed are journaled in the auth folder (devyre_refresh_journal.go).
+		s.devyreLookAtTheNetwork()
+		s.coreManager.SetRefreshJournal(s.cfg.AuthDir)
 		s.coreManager.StartAutoRefresh(ctx, interval)
 		log.Infof("core auth auto-refresh started (interval=%s)", interval)
 	}

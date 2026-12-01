@@ -59,6 +59,8 @@ type devyreManagerState struct {
 	// networkUp looks at the network after a wake (devyre_wake.go); nil waits it out. Guarded by
 	// the manager's mu.
 	networkUp func(ctx context.Context) bool
+	// journal holds the refreshes whose answer has not reached the token file (devyre_refresh_journal.go).
+	journal refreshJournal
 }
 
 // devyreMarkBound tells the conductor that the request's session was already

@@ -624,9 +624,11 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	}
 
 	base := auth.Clone()
+	m.journalBegin(base) // devyre: its answer is journaled until it lands (devyre_refresh_journal.go)
 	updated, err := exec.Refresh(ctx, base.Clone())
 	// devyre: a refresh given up before it was sent says nothing of the sign-in.
 	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, tokenrefresh.ErrNotSent)) {
+		m.journalAnswered(base, false) // devyre: nothing was sent
 		log.Debugf("refresh canceled for %s, %s", auth.Provider, auth.ID)
 		return nil, err
 	}
@@ -656,7 +658,23 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 			}
 			failure = refreshFailure{unschedule: true, persist: current.Clone()}
 		} else {
+			// devyre: an answer lost before (on the wire, or by a router that ended first) is why
+			// a refusal now ends the sign-in (devyre_refresh_journal.go).
+			lostBefore := current.devyreSignIn.reason == tokenrefresh.KindLost
+			outcome := refreshOutcomeOf(err)
+			if outcome.kind.Terminal() {
+				lostBefore = m.journalLost(current) || lostBefore
+			} else {
+				m.journalAnswered(current, outcome.kind == tokenrefresh.KindLost)
+			}
 			failure = applyRefreshFailure(current, err, failedAccessToken, now)
+			if outcome.kind.Terminal() && lostBefore {
+				noteSignInEndCause(current, SignInCauseAnswerLost)
+				if failure.persist != nil {
+					noteSignInEndCause(failure.persist, SignInCauseAnswerLost)
+				}
+				failure.to = SignInStatusOf(current)
+			}
 		}
 		m.auths[id] = current
 		if m.scheduler != nil {
@@ -721,6 +739,10 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	}
 	if saved == nil {
 		return nil, fmt.Errorf("auth %s not found", id)
+	}
+	// devyre: saved, its answer landed, though its provider kept the refresh token as it was.
+	if !m.savePending(id) {
+		m.journalAnswered(saved, false)
 	}
 	logSignInChange(saved, "refresh", signInBefore, SignInStatusOf(saved))
 	logSignInEnd(auth, saved)

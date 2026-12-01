@@ -110,6 +110,7 @@ func (m *Manager) devyreNoteSave(auth *Auth, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if err == nil {
+		m.journalLanded(auth) // devyre: a refresh's tokens on disk (devyre_refresh_journal.go)
 		if pending := r.pending[auth.ID]; pending != nil {
 			delete(r.pending, auth.ID)
 			fields := signInLogFields(auth)
@@ -193,6 +194,14 @@ func (m *Manager) retrySaves(now bool) {
 		m.armSaveRetryLocked(r)
 	}
 	r.mu.Unlock()
+}
+
+// savePending reports whether a save of id has failed and not landed since.
+func (m *Manager) savePending(id string) bool {
+	r := &m.devyre.saves
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pending[id] != nil
 }
 
 // FlushPendingSaves tries once more, now, every save that has not landed, and stops trying

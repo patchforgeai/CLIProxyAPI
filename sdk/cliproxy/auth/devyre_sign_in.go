@@ -112,11 +112,18 @@ const (
 	SignInEnded SignInState = "ended"
 )
 
+// SignInCauseAnswerLost is the cause of a sign-in that ended after the answer to its last refresh
+// was lost: on the wire, or by a router that ended before it reached the token file
+// (devyre_refresh_journal.go). Signing in again is the fix all the same; the cause says why.
+const SignInCauseAnswerLost = "answer_lost"
+
 // SignInStatus is what a credential's refreshes said of its sign-in.
 type SignInStatus struct {
 	State SignInState
 	// Reason is why (the failure's tokenrefresh.Kind); empty while fine.
 	Reason tokenrefresh.Kind
+	// Cause is what led to an ended sign-in where it is known (SignInCauseAnswerLost).
+	Cause string
 	// Answer is the provider's answer in a few words; never a token.
 	Answer string
 	// Since is when the state began.
@@ -300,7 +307,24 @@ func signInEnded(auth *Auth) (SignInStatus, bool) {
 		reason = tokenrefresh.KindRefused
 	}
 	since, _ := tokenrefresh.ParseEnd(text("at"))
-	return SignInStatus{State: SignInEnded, Reason: reason, Answer: text("answer"), Since: since}, true
+	return SignInStatus{State: SignInEnded, Reason: reason, Cause: text("cause"), Answer: text("answer"), Since: since}, true
+}
+
+// noteSignInEndCause records what led to auth's ended sign-in, in what its token file keeps.
+func noteSignInEndCause(auth *Auth, cause string) {
+	if auth == nil || auth.Metadata == nil {
+		return
+	}
+	ended, ok := auth.Metadata[MetadataSignInEnded].(map[string]any)
+	if !ok {
+		return
+	}
+	copied := make(map[string]any, len(ended)+1)
+	for key, value := range ended {
+		copied[key] = value
+	}
+	copied["cause"] = cause
+	auth.Metadata[MetadataSignInEnded] = copied
 }
 
 // hasEndedSignIn reports whether the provider ended auth's sign-in: never refreshed again.

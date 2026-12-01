@@ -204,7 +204,8 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/api/handlers/openai/devyre_responses_interrupt_test.go` | In both modes: what Codex does on a steer (the interrupt unchanged on the upstream socket, its zero-output end passed through, the next create on the same socket, no error); interrupts before any response, after one ended and for an unknown id, answered without reaching upstream; the disabled-credential refusal |
 | `sdk/auth/devyre_filestore_seal_test.go` | The store with a key: a sign-in's file and a refresh's written sealed and listed back, an unchanged save not written, another key's file replaced by a save, nothing sealed listed without the key |
 | `sdk/cliproxy/auth/devyre_codex_recovery_test.go` | ChatGPT recovery lifts the credential-wide usage-limit block for every model, several models rejected together in either order, and a model-scoped usage limit; it needs new evidence and a response with room, keeps a per-minute rate limit, a model at capacity and a rejection that raced the usage call, and each provider's response lifts its own holds alone |
-| `sdk/cliproxy/auth/devyre_sign_in.go` | A sign-in's life: its end in the token file (`MetadataSignInEndsAt`, `SignInEndsAt`, `NoteSignInEnd`, learned from two answers that agree through `MetadataSignInEndAnswered`), how it stands (`SignInStatusOf`: fine, retrying or ended), the ended mark the token file keeps (`MetadataSignInEnded`), and what the same tokens read again keep of it (`devyreKeepSignInState`) |
+| `sdk/cliproxy/auth/devyre_sign_in.go` | A sign-in's life: its end in the token file (`MetadataSignInEndsAt`, `SignInEndsAt`, `NoteSignInEnd`, learned from two answers that agree through `MetadataSignInEndAnswered`), how it stands (`SignInStatusOf`: fine, retrying or ended), the ended mark the token file keeps (`MetadataSignInEnded`, with its `cause`), what the same tokens read again keep of it (`devyreKeepSignInState`), and how it is listed and decided on while the API refuses its access token (`SignInListedStatusOf`, `devyreAPIRefusalHold`, `apiRefusals`) |
+| `sdk/cliproxy/auth/devyre_refresh_journal.go` | The journal of the refreshes whose answer has not reached the token file (`.devyre-refreshes`, `SetRefreshJournal`): what an ended sign-in's `cause` `answer_lost` is told by |
 | `sdk/cliproxy/auth/devyre_sign_in_test.go` | A refresh keeps the earlier end and learns none it had not kept; a new sign-in takes nothing of the old one's end |
 | `internal/logging/devyre_redact.go`, `devyre_redact_test.go` | The log's redaction ("The log names no address"): `NameCredential`, `CredentialGone`, `Redact`, `AddressesIn`; tested for each form of a name (a Windows path quoted and with forward slashes, a lower-cased ID, URL-escaped), a shared address naming neither, a credential gone keeping its label until 256 others went, a bare word, a short name and a module's version left as they are |
 | `sdk/cliproxy/auth/devyre_log_names.go`, `devyre_log_names_test.go` | The conductor's names of a credential for the log (`nameInLog`, `unnameInLog`, `logNamesOf`); tested by logging every shape of line the attack on round 5 of Anvil's convenience audit found naming a token file (the watcher's, the persist failures run for real with the path in their wrapped error, the session affinity's at debug and info, the conductor's and quota's run as written, the account models', the routing focus', service_auth's, the management auth files', the sealing's, a URL-escaped name) for three credentials named as Claude and Codex name them: no line names an address, each names its label, and a removed one's line keeps it; and an address no credential names (a deleted file's, a new sign-in's, a URL's) marked |
@@ -504,6 +505,18 @@ refused a just-refreshed token at two tries in a row (`apiRefusals`, tries at le
 apart, each on a token other than the last one refused), the sign-in is listed as ended (reason
 `api_refused`, the API's answer, at most 200 bytes cut between characters) and is out, until a
 request on it works again (in memory: a restart tries it afresh).
+
+**An answer that never landed** (`devyre_refresh_journal.go`, round 4's A3). A refresh token is
+single use, so a router that ends while a refresh is on the wire, or before its answer's save
+lands, leaves the spent token on disk, and the next refresh meets an invalid grant: a sign-out that
+looked random. Each refresh is journaled before it is sent (`.devyre-refreshes` in the auth folder,
+written whole, synced and renamed into place, naming credentials by their index alone) and leaves
+the journal once its tokens are on disk (a save with another refresh token, or the refresh's own
+save), or once it failed in a way that spent nothing. What a router finds there as it starts is an
+answer lost; so is one lost on the wire in this run (`lost`). The sign-in that then ends keeps the
+cause in its token file and lists it (`sign_in.cause` `answer_lost`, beside its `reason`, which
+still says what the provider answered and whether the last access token serves on).
+
 ### Refreshes spread out
 
 A credential is due at its access token's expiry less its provider's lead: Claude's 4 h of an 8 h
