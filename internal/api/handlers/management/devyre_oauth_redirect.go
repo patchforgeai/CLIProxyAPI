@@ -21,6 +21,20 @@ import (
 // changes.
 const devyreRedirectPortQuery = "redirect_port"
 
+// devyreManualRedirectQuery is the opt-in query parameter of the Claude OAuth start that redirects
+// to Claude's own code page (claude.ManualRedirectURI) instead of a loopback one: for a caller
+// whose browser cannot reach any listener of the router's computer (a phone signing in for it),
+// which hands the code and state the page shows to POST oauth/callback as any other callback.
+// Without it nothing changes.
+const devyreManualRedirectQuery = "manual_redirect"
+
+// devyreFlowQuery is the opt-in query parameter of the Codex OAuth start that signs in with
+// OpenAI's device code (`flow=device`): the answer gives the code and the page to enter it on
+// (`user_code`, `url`, `flow` "device", as the xAI and Meta starts answer), and the router polls
+// until it is entered. For a caller whose browser cannot reach any listener of the router's
+// computer, as `manual_redirect` for Claude.
+const devyreFlowQuery = "flow"
+
 // devyreOAuthRedirect reads redirect_port. It returns "" when the parameter is absent (the
 // provider's fixed redirect), the redirect URI that loopbackURI builds for the port, or writes a
 // 400 and returns ok=false when the value is not a port, or comes with is_webui (whose callback
@@ -40,6 +54,25 @@ func devyreOAuthRedirect(c *gin.Context, loopbackURI func(port int) string) (red
 		return "", false
 	}
 	return loopbackURI(port), true
+}
+
+// devyreClaudeManualRedirect reads manual_redirect: claude.ManualRedirectURI when it is "1" or
+// "true", "" when it is absent, or writes a 400 and returns ok=false for another value, or one that
+// comes with redirect_port or is_webui (whose callbacks land on a listener).
+func devyreClaudeManualRedirect(c *gin.Context) (redirectURI string, ok bool) {
+	raw, present := c.GetQuery(devyreManualRedirectQuery)
+	if !present {
+		return "", true
+	}
+	if raw != "1" && raw != "true" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid manual_redirect"})
+		return "", false
+	}
+	if _, port := c.GetQuery(devyreRedirectPortQuery); port || isWebUIRequest(c) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "manual_redirect cannot be combined with redirect_port or is_webui"})
+		return "", false
+	}
+	return claude.ManualRedirectURI, true
 }
 
 // devyreParsePort accepts plain decimal digits for a port from 1 to 65535.

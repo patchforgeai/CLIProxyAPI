@@ -30,3 +30,11 @@ func (o *ClaudeAuth) ExchangeCodeForTokensWithRedirect(ctx context.Context, code
 	}
 	return o.exchangeCodeForTokens(ctx, code, state, pkceCodes, redirectURI)
 }
+
+// ManualRedirectURI is the redirect of a sign-in finished on Claude's own code page: after the
+// consent, the browser lands on platform.claude.com's page, which shows the code and the state
+// (`code#state`) for the person to copy into the app that asked. Claude Code sends it where no
+// listener of its own can be reached (its MANUAL_REDIRECT_URL, read in the bundle of Claude Code
+// that @anthropic-ai/claude-agent-sdk 0.3.296 ships), and the token exchange takes the same
+// redirect.
+const ManualRedirectURI = "https://platform.claude.com/oauth/code/callback"
