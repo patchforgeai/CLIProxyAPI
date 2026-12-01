@@ -106,7 +106,7 @@ func TestDevyreAnAccessTokenTheAPIRefusedIsListedAsRetrying(t *testing.T) {
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 
 	for _, model := range []string{"", "model-a"} {
-		m, auth := newCooldownMonotonicManager(t, "model-a")
+		m, auth := devyreRenewedManager(t, "model-a")
 		if status := SignInListedStatusOf(auth, time.Now()); status.State != SignInFine {
 			t.Fatalf("a fresh credential is listed %+v", status)
 		}
@@ -142,7 +142,7 @@ func TestDevyreAnAPIRefusalOfOneModelBesideOneThatServesIsNotListed(t *testing.T
 	quotaCooldownDisabled.Store(false)
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 
-	m, auth := newCooldownMonotonicManager(t, "model-a", "model-b")
+	m, auth := devyreRenewedManager(t, "model-a", "model-b")
 	m.MarkResult(context.Background(), Result{AuthID: auth.ID, Provider: auth.Provider, Model: "model-a", Success: true})
 	m.MarkResult(context.Background(), Result{
 		AuthID: auth.ID, Provider: auth.Provider, Model: "model-b",
@@ -151,5 +151,38 @@ func TestDevyreAnAPIRefusalOfOneModelBesideOneThatServesIsNotListed(t *testing.T
 	current, _ := m.GetByID(auth.ID)
 	if status := SignInListedStatusOf(current, time.Now()); status.State != SignInFine {
 		t.Fatalf("listed %+v beside a model that serves", status)
+	}
+}
+
+// devyreRenewedManager is newCooldownMonotonicManager's, its credential one the router renews: an
+// OAuth sign-in with its tokens (an API key's 401 is no passing refusal).
+func devyreRenewedManager(t *testing.T, models ...string) (*Manager, *Auth) {
+	t.Helper()
+	m, auth := newCooldownMonotonicManager(t, models...)
+	current, _ := m.GetByID(auth.ID)
+	current.Metadata = map[string]any{"access_token": "devyre-test-access", "refresh_token": "devyre-test-refresh"}
+	if _, err := m.Update(WithSkipPersist(context.Background()), current); err != nil {
+		t.Fatal(err)
+	}
+	renewed, _ := m.GetByID(auth.ID)
+	return m, renewed
+}
+
+// An API key's 401 is the key refused: no passing refusal, nothing renews it.
+func TestDevyreAnAPIKeysRefusalIsNoPassingOne(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	m, auth := newCooldownMonotonicManager(t, "model-a")
+	m.MarkResult(context.Background(), Result{
+		AuthID: auth.ID, Provider: auth.Provider, Model: "model-a",
+		Success: false, Error: &Error{HTTPStatus: http.StatusUnauthorized, Message: "invalid x-api-key"},
+	})
+	refused, _ := m.GetByID(auth.ID)
+	if _, passing := devyreAPIRefusalHold(refused, "model-a", time.Now()); passing {
+		t.Fatal("an API key's 401 reads as a passing refusal")
+	}
+	if status := SignInListedStatusOf(refused, time.Now()); status.State != SignInFine {
+		t.Fatalf("an API key's 401 is listed %+v", status)
 	}
 }

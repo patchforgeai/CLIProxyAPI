@@ -420,7 +420,7 @@ func TestDevyreAnAPIRefusalIsReconnectingInTheRoutersOwnDecisions(t *testing.T) 
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 
 	const model = "model-a"
-	m, a := newCooldownMonotonicManager(t, model)
+	m, a := devyreRenewedManager(t, model)
 	refusal := &Error{HTTPStatus: http.StatusUnauthorized, Message: `{"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}`}
 	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: model, Success: false, Error: refusal})
 	refused, _ := m.GetByID(a.ID)

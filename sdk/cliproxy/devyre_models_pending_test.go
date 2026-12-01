@@ -17,6 +17,7 @@ func TestDevyreALookupsRefusalDuringAnAPIRefusalIsNoAnswer(t *testing.T) {
 	passing := &coreauth.Auth{
 		ID: "claude-a@example.com.json", Provider: "claude", Status: coreauth.StatusError, Unavailable: true,
 		NextRetryAfter: time.Now().Add(30 * time.Minute),
+		Metadata:       map[string]any{"access_token": "devyre-test-access", "refresh_token": "devyre-test-refresh"},
 		LastError:      &coreauth.Error{Code: "unauthorized", Message: "authentication_error", HTTPStatus: http.StatusUnauthorized},
 	}
 	if devyreDefinitiveRefusal(refused, passing, false) {
@@ -24,8 +25,14 @@ func TestDevyreALookupsRefusalDuringAnAPIRefusalIsNoAnswer(t *testing.T) {
 	}
 	ended := passing.Clone()
 	ended.NextRetryAfter = time.Time{}
-	ended.Metadata = map[string]any{coreauth.MetadataSignInEnded: map[string]any{"reason": "revoked", "answer": "invalid_grant", "at": "2026-11-28T09:00:00Z"}}
+	ended.Metadata[coreauth.MetadataSignInEnded] = map[string]any{"reason": "revoked", "answer": "invalid_grant", "at": "2026-11-28T09:00:00Z"}
 	if !devyreDefinitiveRefusal(refused, ended, false) {
 		t.Fatal("a lookup's 401 of an ended sign-in is not its answer")
+	}
+	// An API key's 401 is its answer: nothing renews it.
+	key := passing.Clone()
+	key.Metadata = nil
+	if !devyreDefinitiveRefusal(refused, key, false) {
+		t.Fatal("a lookup's 401 of an API key is not its answer")
 	}
 }

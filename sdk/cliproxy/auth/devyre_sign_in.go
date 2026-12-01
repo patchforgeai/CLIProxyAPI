@@ -238,7 +238,7 @@ func cutAnswer(text string, limit int) string {
 // SignInListedStatusOf is how auth's sign-in stands as a supervising app is told it at now (the
 // v8 listing's sign_in): SignInStatusOf; one whose refreshes are fine but whose access token the
 // provider's API refused, which upstream holds back until its next try, as retrying with that try
-// (SignInReasonUnauthorized); and one the API refused a just-refreshed token of at two tries in a
+// (SignInReasonUnauthorized), where the router renews that token (RenewsAccessToken); and one the API refused a just-refreshed token of at two tries in a
 // row as ended (SignInReasonAPIRefused). An API's 401 for one model while the others serve holds
 // the credential for that model alone, and is not listed.
 func SignInListedStatusOf(auth *Auth, now time.Time) SignInStatus {
@@ -250,7 +250,7 @@ func SignInListedStatusOf(auth *Auth, now time.Time) SignInStatus {
 		return SignInStatus{State: SignInEnded, Reason: SignInReasonAPIRefused, Answer: refusals.answer, Since: refusals.at}
 	}
 	refused := auth.LastError
-	if !apiRefused(refused) || !auth.Unavailable || !auth.NextRetryAfter.After(now) {
+	if !apiRefused(refused) || !auth.Unavailable || !auth.NextRetryAfter.After(now) || !RenewsAccessToken(auth) {
 		return status
 	}
 	return SignInStatus{State: SignInRetrying, Reason: SignInReasonUnauthorized, Answer: apiAnswer(refused), NextTryAt: auth.NextRetryAfter}
@@ -259,10 +259,12 @@ func SignInListedStatusOf(auth *Auth, now time.Time) SignInStatus {
 // devyreAPIRefusalHold reports whether auth is held for model only because the provider's API
 // refused its access token, which the router tries again at the time it returns (refreshing it
 // first): as the listing says it (SignInListedStatusOf), or for that model alone (for no model, a
-// model lookup's: for any). Never for a sign-in that ended, nor one the API refused at two tries
-// in a row.
+// model lookup's: for any). Only for a credential whose access token the router renews
+// (RenewsAccessToken: never an API key, nor a sign-in that ended), never one the API refused at two
+// tries in a row.
 func devyreAPIRefusalHold(auth *Auth, model string, now time.Time) (time.Time, bool) {
-	if auth == nil || hasEndedSignIn(auth) || auth.devyreAPIRefused.count >= apiRefusalsEnd {
+	// An API key's 401, or a token nothing renews, is no passing refusal: nothing makes it a new one.
+	if auth == nil || !RenewsAccessToken(auth) || auth.devyreAPIRefused.count >= apiRefusalsEnd {
 		return time.Time{}, false
 	}
 	if status := SignInListedStatusOf(auth, now); status.State == SignInRetrying && status.Reason == SignInReasonUnauthorized {
