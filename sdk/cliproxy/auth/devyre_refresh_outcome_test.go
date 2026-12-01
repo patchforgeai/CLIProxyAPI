@@ -351,6 +351,50 @@ func TestDevyreAWakeHoldsDueRefreshesForTheNetwork(t *testing.T) {
 	}
 }
 
+// A start's first refreshes due wait for the network as a wake's do (round 4 of Anvil's convenience
+// audit, F6): held until the network answers, once a loop, and only where it can be looked at.
+func TestDevyreAStartHoldsItsFirstDueRefreshesForTheNetwork(t *testing.T) {
+	every := wakeProbeEvery
+	wakeProbeEvery = 5 * time.Millisecond
+	t.Cleanup(func() { wakeProbeEvery = every })
+	manager := NewManager(nil, nil, nil)
+	var looks atomic.Int32
+	manager.SetNetworkProbe(func(context.Context) bool { return looks.Add(1) >= 2 })
+	loop := newAuthAutoRefreshLoop(manager, time.Second, 1)
+	now := time.Now()
+	loop.notePass(now)
+	loop.upsert("a.json", now.Add(-time.Minute))
+	loop.handleDue(context.Background(), now)
+	if next, ok := loop.peek(); !ok || !next.Equal(now.Add(wakeSettle)) {
+		t.Fatalf("the first due refresh after a start waits until %s, want %s", next, now.Add(wakeSettle))
+	}
+	due := func() bool {
+		loop.mu.Lock()
+		defer loop.mu.Unlock()
+		_, dirty := loop.dirty["a.json"]
+		return dirty
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !due() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !due() || looks.Load() != 2 {
+		t.Fatalf("the held refresh is due again %v after %d looks, want once the network answered (2)", due(), looks.Load())
+	}
+	// The loop's next passes go out at once.
+	loop.noteFirstDue(time.Now())
+	if loop.waitForNetwork([]string{"a.json"}, time.Now()) {
+		t.Fatal("a later pass waits for the network too")
+	}
+
+	// Nothing to look at the network with: a start holds nothing.
+	blind := newAuthAutoRefreshLoop(NewManager(nil, nil, nil), time.Second, 1)
+	blind.noteFirstDue(now)
+	if blind.waitForNetwork([]string{"a.json"}, now) {
+		t.Fatal("a start without a look at the network held its refreshes")
+	}
+}
+
 // A refresh given up before it was sent (its caller's deadline, while it waited for a slot) says
 // nothing of the sign-in: no state, no backoff.
 func TestDevyreARefreshNotSentChangesNothing(t *testing.T) {

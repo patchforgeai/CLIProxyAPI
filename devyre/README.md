@@ -472,7 +472,12 @@ credential the loop renews, or the proxy that credential's refreshes go through 
 `proxy_url`, else the configured one), worked out at each look so a sign-in or a reload counts at
 once; with no such credential it dials nothing. Before the look, it was a fixed 20 s after every
 overnight sleep, with every Claude token run out; until 2026-11-27 the look dialed both providers'
-endpoints wherever only one had accounts.
+endpoints wherever only one had accounts. A start waits the same way (2026-12-01, round 4 of
+Anvil's convenience audit, F6): the loop's first pass with refreshes due holds them for the same
+look, 20 s at most (`noteFirstDue`), once a loop, so a computer that starts after days off, every
+credential due at once and its Wi-Fi or VPN not up yet, sends none of them before the network
+answers. Only where the network can be looked at (`SetNetworkProbe`, which the service sets before
+the loop starts): with no gap to say it went away, a start holds nothing on a guess.
 
 The v8 listing's `sign_in`, on every credential (`{}` with nothing to say, so a reader knows the
 router says it), says all of it: `state` (`retrying` or `ended`, absent while fine),

@@ -29,11 +29,13 @@ type authAutoRefreshLoop struct {
 	wakeCh chan struct{}
 	jobs   chan *authRefreshJob
 
-	// devyre: the loop's last pass and whether its timer was armed (the loop's goroutine alone),
-	// and the wait for the network after a wake (devyre_wake.go).
-	lastPass   time.Time
-	timerArmed bool
-	wake       wakeWait
+	// devyre: the loop's last pass, whether its timer was armed and whether a pass had refreshes
+	// due yet (the loop's goroutine alone), and the wait for the network after a start or a wake
+	// (devyre_wake.go).
+	lastPass     time.Time
+	timerArmed   bool
+	firstDueSeen bool
+	wake         wakeWait
 }
 
 type authRefreshJob struct {
@@ -244,6 +246,7 @@ func (l *authAutoRefreshLoop) handleDue(ctx context.Context, now time.Time) {
 	if len(due) == 0 {
 		return
 	}
+	l.noteFirstDue(now)             // devyre: after a start too, the network first
 	if l.waitForNetwork(due, now) { // devyre: after a wake, the network first
 		return
 	}

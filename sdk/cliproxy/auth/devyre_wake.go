@@ -9,6 +9,11 @@ package auth
 // single-use refresh token. So after a wake the due refreshes wait for the network: until a token
 // endpoint answers a connection (SetNetworkProbe), wakeSettle at most. The look dials only the ways
 // the refreshes of the credentials the loop renews leave (RefreshRoutes).
+//
+// A start is looked at the same way (noteFirstDue, 2026-12-01: round 4 of Anvil's convenience
+// audit, F6): a computer that starts after days off has every credential due at once, its Wi-Fi or
+// VPN maybe not up yet, and its first refreshes wait for the network as a wake's do. Only where the
+// network can be looked at: with no gap to say it went away, a start holds nothing on a guess.
 
 import (
 	"context"
@@ -90,19 +95,52 @@ func (l *authAutoRefreshLoop) notePass(now time.Time) {
 	if elapsed < maxRefreshTimerWait+wakeGap {
 		return
 	}
+	log.WithFields(log.Fields{"asleep": elapsed.Round(time.Second).String(), "wait": wakeSettle.String()}).
+		Infof("auth auto-refresh: woke after %s; refreshes due wait up to %s for the network", elapsed.Round(time.Second), wakeSettle)
+	l.holdForNetwork(now, l.networkProbe())
+}
+
+// noteFirstDue holds the loop's first refreshes due after its start until the network answers, as
+// after a wake, wakeSettle at most: once a loop, and only with a look at the network (probe). A wait
+// already running (a wake noted on the same pass) is left as it is.
+func (l *authAutoRefreshLoop) noteFirstDue(now time.Time) {
+	if l.firstDueSeen {
+		return
+	}
+	l.firstDueSeen = true
+	probe := l.networkProbe()
+	if probe == nil {
+		return
+	}
+	l.wake.mu.Lock()
+	waiting := now.Before(l.wake.until)
+	l.wake.mu.Unlock()
+	if waiting {
+		return
+	}
+	log.WithFields(log.Fields{"wait": wakeSettle.String()}).
+		Infof("auth auto-refresh: started with refreshes due; they wait up to %s for the network", wakeSettle)
+	l.holdForNetwork(now, probe)
+}
+
+// networkProbe is the manager's look at the network (SetNetworkProbe); nil without one.
+func (l *authAutoRefreshLoop) networkProbe() func(context.Context) bool {
+	if l.manager == nil {
+		return nil
+	}
+	l.manager.mu.RLock()
+	defer l.manager.mu.RUnlock()
+	return l.manager.devyre.networkUp
+}
+
+// holdForNetwork holds the refreshes due until wakeSettle from now, or until probe says the
+// network answers.
+func (l *authAutoRefreshLoop) holdForNetwork(now time.Time, probe func(context.Context) bool) {
 	until := now.Add(wakeSettle)
 	l.wake.mu.Lock()
 	l.wake.until = until
 	l.wake.held = make(map[string]struct{})
 	l.wake.mu.Unlock()
-	log.WithFields(log.Fields{"asleep": elapsed.Round(time.Second).String(), "wait": wakeSettle.String()}).
-		Infof("auth auto-refresh: woke after %s; refreshes due wait up to %s for the network", elapsed.Round(time.Second), wakeSettle)
-	var probe func(context.Context) bool
-	if l.manager != nil {
-		l.manager.mu.RLock()
-		probe = l.manager.devyre.networkUp
-		l.manager.mu.RUnlock()
-	}
 	if probe != nil {
 		go l.lookForNetwork(probe, until)
 	}
