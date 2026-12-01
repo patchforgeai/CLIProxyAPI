@@ -39,10 +39,7 @@ func refreshOutcomeOf(err error) refreshOutcome {
 	if failure, ok := tokenrefresh.AsFailure(err); ok {
 		return refreshOutcome{kind: failure.Kind, answer: failure.Answer(), wait: failure.Wait}
 	}
-	answer := safeErrorDiagnosticForLog(err)
-	if len(answer) > maxUntypedAnswer {
-		answer = answer[:maxUntypedAnswer] + "…"
-	}
+	answer := tokenrefresh.Cut(safeErrorDiagnosticForLog(err), maxUntypedAnswer)
 	switch {
 	case isInvalidGrantError(err) || isUnauthorizedError(err):
 		return refreshOutcome{kind: tokenrefresh.KindRefused, answer: answer}

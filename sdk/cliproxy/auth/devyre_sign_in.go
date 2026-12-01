@@ -39,7 +39,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
@@ -228,19 +227,7 @@ func apiAnswer(err *Error) string {
 	if err == nil {
 		return ""
 	}
-	return cutAnswer(logging.SafeDiagnosticForLog(err.Message), maxAPIRefusalAnswer)
-}
-
-// cutAnswer is text at most limit bytes long, cut at a character's start, with "…" where cut.
-func cutAnswer(text string, limit int) string {
-	if len(text) <= limit {
-		return text
-	}
-	cut := limit
-	for cut > 0 && !utf8.RuneStart(text[cut]) {
-		cut--
-	}
-	return text[:cut] + "…"
+	return tokenrefresh.Cut(logging.SafeDiagnosticForLog(err.Message), maxAPIRefusalAnswer)
 }
 
 // SignInListedStatusOf is how auth's sign-in stands as a supervising app is told it at now (the

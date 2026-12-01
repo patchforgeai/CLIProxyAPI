@@ -554,14 +554,3 @@ func TestDevyreAnIncidentPastTheHoldSignsNothingOut(t *testing.T) {
 		t.Fatalf("after a request that worked: listed %q, want fine", state)
 	}
 }
-
-func TestDevyreAnAnswerIsCutBetweenCharacters(t *testing.T) {
-	text := strings.Repeat("a", 199) + "é" + "tail"
-	cut := cutAnswer(text, 200)
-	if cut != strings.Repeat("a", 199)+"…" {
-		t.Fatalf("cut %q", cut)
-	}
-	if cutAnswer("short", 200) != "short" {
-		t.Fatal("a short answer was cut")
-	}
-}

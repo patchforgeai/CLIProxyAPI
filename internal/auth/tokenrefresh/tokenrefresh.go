@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	log "github.com/sirupsen/logrus"
 )
@@ -674,11 +675,21 @@ func isChallenge(resp *http.Response, body []byte) bool {
 }
 
 func excerpt(body []byte) string {
-	text := strings.Join(strings.Fields(string(body[:min(len(body), 4*maxExcerpt)])), " ")
-	if len(text) > maxExcerpt {
-		text = text[:maxExcerpt] + "…"
+	head := strings.ToValidUTF8(string(body[:min(len(body), 4*maxExcerpt)]), "")
+	return Cut(strings.Join(strings.Fields(head), " "), maxExcerpt)
+}
+
+// Cut is text at most limit bytes long, cut at a character's start with "…" where cut: what is
+// kept of a provider's answer for a listing or a log, never half a character (devyre).
+func Cut(text string, limit int) string {
+	if len(text) <= limit {
+		return text
 	}
-	return text
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut] + "…"
 }
 
 // retryAfter is the hold a 429 asks for: its Retry-After in seconds or as a date, else its

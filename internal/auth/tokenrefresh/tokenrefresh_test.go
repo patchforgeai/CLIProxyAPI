@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func TestMain(m *testing.M) {
@@ -128,6 +129,22 @@ func TestAPageInPlaceOfAnAnswerIsShortInTheLog(t *testing.T) {
 	_, failure, _ := refreshOnce(t, "claude", answerWith(502, page, nil))
 	if len(failure.Excerpt) > maxExcerpt+len("…") {
 		t.Fatalf("excerpt is %d bytes, want at most %d", len(failure.Excerpt), maxExcerpt)
+	}
+	// A page in another script is cut between its characters (the attack on round 4's fixes, nit).
+	_, failure, _ = refreshOnce(t, "claude", answerWith(502, strings.Repeat("é", 4*maxExcerpt), nil))
+	if !utf8.ValidString(failure.Excerpt) || !strings.HasSuffix(failure.Excerpt, "…") {
+		t.Fatalf("excerpt %q is cut inside a character", failure.Excerpt)
+	}
+}
+
+// An answer is cut at a character's start, never inside one, with "…" where cut.
+func TestAnAnswerIsCutBetweenCharacters(t *testing.T) {
+	text := strings.Repeat("a", 199) + "é" + "tail"
+	if cut := Cut(text, 200); cut != strings.Repeat("a", 199)+"…" {
+		t.Fatalf("cut %q", cut)
+	}
+	if Cut("short", 200) != "short" {
+		t.Fatal("a short answer was cut")
 	}
 }
 
