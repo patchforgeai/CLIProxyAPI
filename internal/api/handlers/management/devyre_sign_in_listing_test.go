@@ -127,7 +127,8 @@ func TestDevyreTheV8ListingListsASignInWithNothingToSay(t *testing.T) {
 }
 
 // An access token the provider's API refused (a 401) is listed as retrying at the router's next
-// try, whatever its status text says (round 4's F1).
+// try, since its first refusal, whatever its status text says (round 4's F1). One the router keeps
+// meeting is refusing (coreauth's TestDevyreAnAPIRefusalTheRouterKeepsMeetingIsRefusingNeverEnded).
 func TestDevyreTheV8ListingSaysAnAPIRefusalIsRetried(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	manager := coreauth.NewManager(nil, nil, nil)
@@ -146,7 +147,7 @@ func TestDevyreTheV8ListingSaysAnAPIRefusalIsRetried(t *testing.T) {
 	entry := devyreListCredentials(t, h, true)
 	signIn, _ := entry["sign_in"].(map[string]any)
 	if entry["status_message"] != "unauthorized" || signIn["state"] != "retrying" || signIn["reason"] != "unauthorized" ||
-		signIn["next_try_at"] == nil || signIn["answer"] != "authentication_error: the token was refused" {
-		t.Fatalf("listed status %v, sign_in %#v; want retrying at its next try", entry["status_message"], signIn)
+		signIn["next_try_at"] == nil || signIn["since"] == nil || signIn["answer"] != "authentication_error: the token was refused" {
+		t.Fatalf("listed status %v, sign_in %#v; want retrying at its next try, since the refusal", entry["status_message"], signIn)
 	}
 }

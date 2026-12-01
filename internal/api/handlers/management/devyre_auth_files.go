@@ -36,11 +36,13 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //   - `access_expires_at`: when its access token runs out, and `renews`: whether the router
 //     renews it by itself (coreauth.RenewsAccessToken);
 //   - `state`: `retrying` (its last refresh failed in passing, or the provider's API refused its
-//     access token, tried again at `next_try_at`) or `ended` (the provider ended the sign-in),
-//     absent while it is fine, with `reason` (a tokenrefresh.Kind, or `unauthorized` for the
-//     API's refusal, `api_refused` for one it refused at two tries in a row:
-//     coreauth.SignInListedStatusOf), `cause` where an ended sign-in's is known (`answer_lost`: its
-//     last refresh's answer never landed), `answer` (the provider's, in a few words) and `since`.
+//     access token, tried again at `next_try_at`), `refusing` (the API refused a just-refreshed
+//     token at two tries in a row, its refreshes fine: tried again at each next try, `next_try_at`
+//     while held, and cleared by a request that works; never a sign-out) or `ended` (the provider
+//     ended the sign-in), absent while it is fine, with `reason` (a tokenrefresh.Kind, or
+//     `unauthorized` for the API's refusal: coreauth.SignInListedStatusOf), `cause` where an ended
+//     sign-in's is known (`answer_lost`: its last refresh's answer never landed), `answer` (the
+//     provider's, in a few words) and `since`.
 func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if entry == nil || auth == nil {
 		return
@@ -66,7 +68,7 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 		if !status.Since.IsZero() {
 			signIn["since"] = status.Since.UTC()
 		}
-		if status.State == coreauth.SignInRetrying && !status.NextTryAt.IsZero() {
+		if status.State != coreauth.SignInEnded && !status.NextTryAt.IsZero() {
 			signIn["next_try_at"] = status.NextTryAt.UTC()
 		}
 	}

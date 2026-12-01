@@ -19,9 +19,10 @@ package auth
 // devyre_sign_in.go), back at the router's next try of it: a provider's incident refuses every
 // token for a while and passes, and before 2026-12-01 (the attack on round 4 of Anvil's
 // convenience audit) such a turn ended as a refused sign-in, the next ones within the 30 minutes
-// as a server error. Only once the API refused a just-refreshed token at two tries in a row is it
-// out. A credential that comes back by itself (another failure's retry time) is no limit and not
-// out: beside one, the refusal stays the 503 it was.
+// as a server error. One the API keeps refusing (refusing, at each next try) stays reconnecting:
+// nothing of its sign-in ended (a round that put it out after two tries made an incident past the
+// hold a sign-out of every account). A credential that comes back by itself (another failure's
+// retry time) is no limit and not out: beside one, the refusal stays the 503 it was.
 //
 // A request every candidate of which is reconnecting (its access token ran out, and the router
 // renews it by itself: a passing refresh failure's next try, or the refresh that is due), each

@@ -455,10 +455,11 @@ func TestDevyreAnAPIRefusalIsReconnectingInTheRoutersOwnDecisions(t *testing.T) 
 	}
 }
 
-// Round 4's attack, minor 3: never "Reconnecting" for ever. Once the API refused a just-refreshed
-// token at two tries in a row, the sign-in is listed as ended by the API, with its answer, and out
-// for good, until a request on it works again.
-func TestDevyreAnAPIRefusalAtTwoTriesInARowEndsTheSignIn(t *testing.T) {
+// Round 4's attack, minor 3, as its next attack found it (major): a refusal the router keeps
+// meeting is a state of its own, never a sign-out. Once the API refused a just-refreshed token at
+// two tries in a row, the sign-in is listed as refusing, with the API's answer and since when, held
+// or not, a passing refusal all the while, until a request on it works again.
+func TestDevyreAnAPIRefusalTheRouterKeepsMeetingIsRefusingNeverEnded(t *testing.T) {
 	const model = "model-a"
 	auth := devyreRefusalAPIRefused(model, time.Now().Add(30*time.Minute))
 	refusal := &Error{HTTPStatus: http.StatusUnauthorized, Message: "authentication_error: Invalid bearer token"}
@@ -468,23 +469,89 @@ func TestDevyreAnAPIRefusalAtTwoTriesInARowEndsTheSignIn(t *testing.T) {
 	devyreNoteAPIRefusal(auth, Result{Error: refusal}, at.Add(time.Minute))
 	auth.Metadata["access_token"] = "devyre-test-access-2"
 	devyreNoteAPIRefusal(auth, Result{Error: refusal}, at.Add(2*time.Minute))
-	if status := SignInListedStatusOf(auth, at.Add(2*time.Minute)); status.State != SignInRetrying {
-		t.Fatalf("after one try: %+v, want retrying", status)
+	if status := SignInListedStatusOf(auth, at.Add(2*time.Minute)); status.State != SignInRetrying || !status.Since.Equal(at) {
+		t.Fatalf("after one try: %+v, want retrying since the first refusal", status)
 	}
 	// The next try, 30 minutes on, its token refreshed: refused again.
 	auth.Metadata["access_token"] = "devyre-test-access-3"
+	auth.NextRetryAfter = at.Add(61 * time.Minute)
 	devyreNoteAPIRefusal(auth, Result{Error: refusal}, at.Add(31*time.Minute))
 	status := SignInListedStatusOf(auth, at.Add(31*time.Minute))
-	if status.State != SignInEnded || status.Reason != SignInReasonAPIRefused || !strings.Contains(status.Answer, "Invalid bearer") {
-		t.Fatalf("after two tries: %+v, want ended by the API with its answer", status)
+	if status.State != SignInRefusing || status.Reason != SignInReasonUnauthorized ||
+		!strings.Contains(status.Answer, "Invalid bearer") || !status.Since.Equal(at) || !status.NextTryAt.Equal(auth.NextRetryAfter) {
+		t.Fatalf("after two tries: %+v, want refusing since the first, with the API's answer and the next try", status)
 	}
-	if !DevyreSignedOut(auth) {
-		t.Fatal("ended by the API, it is not signed out")
+	if DevyreSignedOut(auth) || devyreSignedOut(auth, model) {
+		t.Fatal("a refusal the router keeps meeting reads as signed out")
+	}
+	// Past the hold, before the next request: refusing all the same, with no next try to say.
+	past := at.Add(70 * time.Minute)
+	if status := SignInListedStatusOf(auth, past); status.State != SignInRefusing || !status.NextTryAt.IsZero() {
+		t.Fatalf("past the hold: %+v, want refusing with no next try", status)
+	}
+	if _, passing := devyreAPIRefusalHold(auth, model, past); !passing {
+		t.Fatal("past the hold, the refusal is no passing one")
 	}
 	// A request that works clears it.
-	devyreNoteAPIRefusal(auth, Result{Success: true}, at.Add(40*time.Minute))
+	devyreNoteAPIRefusal(auth, Result{Success: true}, at.Add(80*time.Minute))
 	if auth.devyreAPIRefused.count != 0 {
 		t.Fatal("a request that worked kept the refusals")
+	}
+}
+
+// The next attack's probe (round2/probes/zz_attack_r2_test.go): a provider's incident that outlasts
+// the router's 30-minute hold. Each account read "ended" at the second try, model lookups "no
+// models", and the turn that met the 401 then ended on it. Now it stays a passing refusal all
+// through, the turn ends reconnecting, and nothing reads as signed out until it works again.
+func TestDevyreAnIncidentPastTheHoldSignsNothingOut(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	const model = "model-a"
+	m, a := devyreRenewedManager(t, model)
+	refusal := &Error{HTTPStatus: http.StatusUnauthorized, Message: `{"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}`}
+	// t0: the first turn meets the incident (the request path refreshed the token first).
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: model, Success: false, Error: refusal})
+	cur, _ := m.GetByID(a.ID)
+	if listed := SignInListedStatusOf(cur, time.Now()); listed.State != SignInRetrying {
+		t.Fatalf("t0: listed %+v, want retrying", listed)
+	}
+	// t0+31m: the hold ended, the router refreshed the token, and the incident refused it again.
+	cur.Metadata["access_token"] = "devyre-test-access-refreshed"
+	at := cur.devyreAPIRefused.at.Add(31 * time.Minute)
+	devyreNoteAPIRefusal(cur, Result{Error: refusal}, at)
+	cur.NextRetryAfter = at.Add(30 * time.Minute)
+	if cur.ModelStates[model] != nil {
+		cur.ModelStates[model].NextRetryAfter = cur.NextRetryAfter
+	}
+	listed := SignInListedStatusOf(cur, at)
+	if listed.State != SignInRefusing || !strings.Contains(listed.Answer, "authentication_error") {
+		t.Fatalf("t0+31m: listed %+v, want refusing with the API's answer", listed)
+	}
+	if try, held := devyreAPIRefusalHold(cur, model, at); !held || !try.Equal(cur.NextRetryAfter) {
+		t.Fatalf("t0+31m: passing hold %v until %v, want one until the next try", held, try)
+	}
+	if DevyreSignedOut(cur) {
+		t.Fatal("t0+31m: a model lookup reads the incident as signed out")
+	}
+	m.mu.Lock()
+	m.auths[cur.ID] = cur
+	m.mu.Unlock()
+	tried := map[string]struct{}{cur.ID: {}}
+	over := m.devyreLimitOverSignIn(false, refusal, &Error{Code: "auth_not_found", Message: "no auth candidates"}, tried, model)
+	var reconnecting *accountsReconnectingError
+	if !errors.As(over, &reconnecting) {
+		t.Fatalf("t0+31m: the turn that met the 401 ends with %v, want reconnecting", over)
+	}
+	// t0+62m, past the hold: refusing still, never ended; the incident over, a request clears it.
+	later := at.Add(31 * time.Minute)
+	if state := SignInListedStatusOf(cur, later).State; state != SignInRefusing {
+		t.Fatalf("t0+62m: listed %q, want refusing", state)
+	}
+	m.MarkResult(context.Background(), Result{AuthID: cur.ID, Provider: cur.Provider, Model: model, Success: true})
+	cleared, _ := m.GetByID(cur.ID)
+	if state := SignInListedStatusOf(cleared, time.Now()).State; state != SignInFine {
+		t.Fatalf("after a request that worked: listed %q, want fine", state)
 	}
 }
 

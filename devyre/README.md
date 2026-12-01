@@ -481,7 +481,7 @@ answers. Only where the network can be looked at (`SetNetworkProbe`, which the s
 the loop starts): with no gap to say it went away, a start holds nothing on a guess.
 
 The v8 listing's `sign_in`, on every credential (`{}` with nothing to say, so a reader knows the
-router says it), says all of it: `state` (`retrying` or `ended`, absent while fine),
+router says it), says all of it: `state` (`retrying`, `refusing` or `ended`, absent while fine),
 `reason`, `answer`, `since`, `next_try_at`, `access_expires_at`, `renews` (whether the router renews
 the access token by itself: an OAuth credential with a refresh token whose sign-in has not ended)
 and `ends_at`.
@@ -500,11 +500,18 @@ a request every account of which is held so, or at a limit, or out for good, is 
 reconnecting (`accounts_reconnecting`, Retry-After at the first next try), the turn that met the 401
 itself ends so, and a model lookup's 401 meanwhile leaves the account's list as it was. Before, they
 read it as signed out: the turn ended as a refused sign-in, the next ones within the 30 minutes as
-a server error, and a lookup counted the account as serving no models. Not for ever: once the API
-refused a just-refreshed token at two tries in a row (`apiRefusals`, tries at least 10 minutes
-apart, each on a token other than the last one refused), the sign-in is listed as ended (reason
-`api_refused`, the API's answer, at most 200 bytes cut between characters) and is out, until a
-request on it works again (in memory: a restart tries it afresh).
+a server error, and a lookup counted the account as serving no models.
+
+One the router keeps meeting has a state of its own: once the API refused a just-refreshed token at
+two tries in a row (`apiRefusals`, tries at least 10 minutes apart, each on a token other than the
+last one refused), it is listed as `refusing` (reason `unauthorized`, the API's answer at most 200
+bytes cut between characters, `since` its first refusal, `next_try_at` while it is held), held or
+not, until a request on it works (in memory: a restart tries it afresh). It stays a passing refusal
+in every decision above, tried again at each next try, its token refreshed first. It never ends the
+sign-in: the round that listed it as ended after two tries (`api_refused`, never released) made a
+provider's incident that outlasts the 30-minute hold a sign-out of every account, with nothing to
+clear it but a request the app no longer sent. Only the provider's own answer to a refresh ends a
+sign-in.
 
 **An answer that never landed** (`devyre_refresh_journal.go`, round 4's A3). A refresh token is
 single use, so a router that ends while a refresh is on the wire, or before its answer's save
