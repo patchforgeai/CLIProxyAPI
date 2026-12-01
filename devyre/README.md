@@ -480,6 +480,15 @@ router says it), says all of it: `state` (`retrying` or `ended`, absent while fi
 the access token by itself: an OAuth credential with a refresh token whose sign-in has not ended)
 and `ends_at`.
 
+An access token the provider's API refused (a 401) while the refreshes are fine is listed as
+retrying too (`SignInListedStatusOf`, reason `unauthorized`, `next_try_at` the router's next try of
+it): upstream holds the credential 30 minutes, the whole of it or every model it was refused for,
+refreshes it before it tries it again, and it serves once the API takes it. A 401 for one model
+beside another that serves holds that model alone, and is not listed. Before (2026-12-01, round 4 of
+Anvil's convenience audit, F1), it was listed as nothing at all with the status `unauthorized`,
+which Anvil read as signed out ("Sign in again", pushed to the phones) though nothing of the sign-in
+had ended: a provider's incident would have said it of every account on every computer at once.
+
 ### Refreshes spread out
 
 A credential is due at its access token's expiry less its provider's lead: Claude's 4 h of an 8 h

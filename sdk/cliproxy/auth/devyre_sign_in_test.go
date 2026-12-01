@@ -1,6 +1,9 @@
 package auth
 
 import (
+	"context"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -91,5 +94,62 @@ func TestDevyreANewSignInReplacesTheEnd(t *testing.T) {
 	}
 	if record.Metadata["note"] != "kept" {
 		t.Fatalf("the merge dropped what it keeps: %v", record.Metadata)
+	}
+}
+
+// devyre: an access token the provider's API refused, with the refreshes fine, is listed as
+// retrying at the router's next try, never as nothing (round 4's F1: a supervising app read the
+// "unauthorized" status of a token the router retries in 30 minutes as signed out, and pushed it).
+func TestDevyreAnAccessTokenTheAPIRefusedIsListedAsRetrying(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	for _, model := range []string{"", "model-a"} {
+		m, auth := newCooldownMonotonicManager(t, "model-a")
+		if status := SignInListedStatusOf(auth, time.Now()); status.State != SignInFine {
+			t.Fatalf("a fresh credential is listed %+v", status)
+		}
+		m.MarkResult(context.Background(), Result{
+			AuthID: auth.ID, Provider: auth.Provider, Model: model,
+			Success: false, Error: &Error{HTTPStatus: http.StatusUnauthorized, Message: `{"type":"error","error":{"type":"authentication_error","message":"Invalid bearer token"}}`},
+		})
+		refused, _ := m.GetByID(auth.ID)
+		status := SignInListedStatusOf(refused, time.Now())
+		if status.State != SignInRetrying || status.Reason != SignInReasonUnauthorized ||
+			status.NextTryAt.Before(time.Now().Add(25*time.Minute)) || !strings.Contains(status.Answer, "authentication_error") {
+			t.Fatalf("model %q: listed %+v, want retrying at the router's next try", model, status)
+		}
+		// Its own sign-in's life says nothing of it: a refresh's lines stay as they were.
+		if own := SignInStatusOf(refused); own.State != SignInFine {
+			t.Fatalf("model %q: the refreshes' status is %+v", model, own)
+		}
+		// Past its next try, or served again, it is fine.
+		if past := SignInListedStatusOf(refused, refused.NextRetryAfter.Add(time.Second)); past.State != SignInFine {
+			t.Fatalf("model %q: past its next try it is listed %+v", model, past)
+		}
+		m.MarkResult(context.Background(), Result{AuthID: auth.ID, Provider: auth.Provider, Model: model, Success: true})
+		served, _ := m.GetByID(auth.ID)
+		if status := SignInListedStatusOf(served, time.Now()); status.State != SignInFine {
+			t.Fatalf("model %q: served again, it is listed %+v", model, status)
+		}
+	}
+}
+
+// A 401 for one model while another serves holds that model alone: the credential is not listed.
+func TestDevyreAnAPIRefusalOfOneModelBesideOneThatServesIsNotListed(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+
+	m, auth := newCooldownMonotonicManager(t, "model-a", "model-b")
+	m.MarkResult(context.Background(), Result{AuthID: auth.ID, Provider: auth.Provider, Model: "model-a", Success: true})
+	m.MarkResult(context.Background(), Result{
+		AuthID: auth.ID, Provider: auth.Provider, Model: "model-b",
+		Success: false, Error: &Error{HTTPStatus: http.StatusUnauthorized, Message: "unauthorized"},
+	})
+	current, _ := m.GetByID(auth.ID)
+	if status := SignInListedStatusOf(current, time.Now()); status.State != SignInFine {
+		t.Fatalf("listed %+v beside a model that serves", status)
 	}
 }

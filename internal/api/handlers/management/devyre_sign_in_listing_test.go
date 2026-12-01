@@ -125,3 +125,28 @@ func TestDevyreTheV8ListingListsASignInWithNothingToSay(t *testing.T) {
 		t.Fatalf("v8 sign_in = %#v, want an empty object", signIn)
 	}
 }
+
+// An access token the provider's API refused (a 401) is listed as retrying at the router's next
+// try, whatever its status text says (round 4's F1).
+func TestDevyreTheV8ListingSaysAnAPIRefusalIsRetried(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	manager := coreauth.NewManager(nil, nil, nil)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+	if _, err := manager.Register(context.Background(), &coreauth.Auth{
+		ID: "claude-d@example.com.json", FileName: "claude-d@example.com.json", Provider: "claude",
+		Attributes: map[string]string{"runtime_only": "true"},
+		Metadata:   map[string]any{"email": "d@example.com", "access_token": "not-a-real-token", "refresh_token": "not-a-real-refresh-token"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	manager.MarkResult(context.Background(), coreauth.Result{
+		AuthID: "claude-d@example.com.json", Provider: "claude",
+		Success: false, Error: &coreauth.Error{HTTPStatus: http.StatusUnauthorized, Message: "authentication_error: the token was refused"},
+	})
+	entry := devyreListCredentials(t, h, true)
+	signIn, _ := entry["sign_in"].(map[string]any)
+	if entry["status_message"] != "unauthorized" || signIn["state"] != "retrying" || signIn["reason"] != "unauthorized" ||
+		signIn["next_try_at"] == nil || signIn["answer"] != "authentication_error: the token was refused" {
+		t.Fatalf("listed status %v, sign_in %#v; want retrying at its next try", entry["status_message"], signIn)
+	}
+}

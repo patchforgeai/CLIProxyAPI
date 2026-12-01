@@ -22,11 +22,19 @@ package auth
 // it does. A refresh that failed in passing (the network, a timeout, a 429, a 5xx, a Cloudflare
 // page) is retrying: tried again at a time that depends on why, its access token serving while
 // it lasts.
+//
+// An access token the provider's API refused (a 401) while the refreshes are fine is retrying too,
+// as a supervising app is told it (SignInListedStatusOf): upstream holds such a credential 30
+// minutes and tries it again (conductor_cooldown.go), and nothing of the sign-in ended. Listed as
+// nothing at all before (2026-12-01), it read as signed out wherever the status text was read.
 
 import (
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 )
 
 const (
@@ -134,6 +142,36 @@ func SignInStatusOf(auth *Auth) SignInStatus {
 		return SignInStatus{State: SignInRetrying, Reason: retry.reason, Answer: retry.answer, Since: retry.since, NextTryAt: auth.NextRefreshAfter}
 	}
 	return SignInStatus{}
+}
+
+// SignInReasonUnauthorized is the listed reason of a credential whose access token the provider's
+// API refused (a 401) while its refreshes are fine: not a refresh's kind (tokenrefresh.Kind), and
+// never terminal. The router tries it again at its next try, refreshing it first.
+const SignInReasonUnauthorized tokenrefresh.Kind = "unauthorized"
+
+// maxAPIRefusalAnswer bounds what is listed of the API's answer to a refused access token.
+const maxAPIRefusalAnswer = 200
+
+// SignInListedStatusOf is how auth's sign-in stands as a supervising app is told it at now (the
+// v8 listing's sign_in): SignInStatusOf, and one whose refreshes are fine but whose access token
+// the provider's API refused, which upstream holds back until its next try, as retrying with that
+// try (SignInReasonUnauthorized). An API's 401 for one model while the others serve holds the
+// credential for that model alone, and is not listed.
+func SignInListedStatusOf(auth *Auth, now time.Time) SignInStatus {
+	status := SignInStatusOf(auth)
+	if status.State != SignInFine || auth == nil {
+		return status
+	}
+	refused := auth.LastError
+	if refused == nil || !auth.Unavailable || !auth.NextRetryAfter.After(now) ||
+		(refused.StatusCode() != http.StatusUnauthorized && !strings.EqualFold(strings.TrimSpace(refused.Code), "unauthorized")) {
+		return status
+	}
+	answer := logging.SafeDiagnosticForLog(refused.Message)
+	if len(answer) > maxAPIRefusalAnswer {
+		answer = answer[:maxAPIRefusalAnswer] + "…"
+	}
+	return SignInStatus{State: SignInRetrying, Reason: SignInReasonUnauthorized, Answer: answer, NextTryAt: auth.NextRetryAfter}
 }
 
 // RenewsAccessToken reports whether the router renews auth's access token by itself, as it runs
