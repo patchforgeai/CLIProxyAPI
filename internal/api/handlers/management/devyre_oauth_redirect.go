@@ -28,13 +28,6 @@ const devyreRedirectPortQuery = "redirect_port"
 // Without it nothing changes.
 const devyreManualRedirectQuery = "manual_redirect"
 
-// devyreFlowQuery is the opt-in query parameter of the Codex OAuth start that signs in with
-// OpenAI's device code (`flow=device`): the answer gives the code and the page to enter it on
-// (`user_code`, `url`, `flow` "device", as the xAI and Meta starts answer), and the router polls
-// until it is entered. For a caller whose browser cannot reach any listener of the router's
-// computer, as `manual_redirect` for Claude.
-const devyreFlowQuery = "flow"
-
 // devyreOAuthRedirect reads redirect_port. It returns "" when the parameter is absent (the
 // provider's fixed redirect), the redirect URI that loopbackURI builds for the port, or writes a
 // 400 and returns ok=false when the value is not a port, or comes with is_webui (whose callback

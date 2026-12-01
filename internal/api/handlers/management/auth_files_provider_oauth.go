@@ -207,15 +207,6 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 }
 
 func (h *Handler) RequestCodexToken(c *gin.Context) {
-	// devyre: OpenAI's device code, for a caller no loopback redirect reaches (devyre_codex_device.go).
-	if flow, present := c.GetQuery(devyreFlowQuery); present {
-		if flow != "device" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid flow"})
-			return
-		}
-		h.devyreRequestCodexDeviceToken(c)
-		return
-	}
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 	// devyre: an opt-in redirect port for the caller's own listener (devyre_oauth_redirect.go).

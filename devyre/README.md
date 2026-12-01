@@ -88,7 +88,6 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/api/handlers/management/devyre_auth_seal_test.go` | With a key, through the routes: an upload stored sealed, the listing's `account_uuid` and `organization_uuid`, a download answering the JSON, a status change written sealed |
 | `internal/api/handlers/management/devyre_auth_files_test.go` | The listing's account and organization from a credential's metadata, trimmed, neither where none is known |
 | `internal/api/handlers/management/devyre_codex_recovery_test.go` | Through `APICall` and the poller: a fresh usage response lifts a ChatGPT account's usage-limit hold; one that shows a limit reached anywhere, a cached one and a malformed one do not; a per-minute rate limit stands; another account's usage lifts nothing |
-| `internal/api/handlers/management/devyre_codex_device.go`, `sdk/auth/devyre_codex_device.go` | A Codex sign-in by OpenAI's device code (`flow=device`): the code and its page answered, the wait and the exchange behind it ([Where no loopback redirect is caught](#where-no-loopback-redirect-is-caught)) |
 | `internal/api/handlers/management/devyre_oauth_redirect.go` | `redirect_port` on the Claude, Codex and Antigravity OAuth starts: parsing, the refusals, and the redirect-aware authorize URL and exchange |
 | `internal/api/handlers/management/devyre_oauth_redirect_test.go` | Through `StartOAuthV8`: the default redirects unchanged, the moved ones per provider, every refused value and the `is_webui` combination, a Codex exchange that uses the moved redirect, and a service that cannot move it |
 | `internal/api/handlers/management/devyre_quota_observer.go` | Idle-credential usage poller; also forgets the readings and the focus of removed credentials |
@@ -1085,25 +1084,18 @@ Evidence (2026-10-13, no sign-in and nothing submitted: each authorize URL a thr
 
 A caller whose browser reaches no listener of the router's computer (Anvil's phone, signing in for
 one of the account's computers; round 4 of Anvil's convenience audit, F4: it pasted the address of
-the page that failed to load) has two more starts, one per provider:
+the page that failed to load) has Claude's code page (`provider=claude&manual_redirect=1`): the
+authorize URL and the token exchange take `https://platform.claude.com/oauth/code/callback`
+(`claude.ManualRedirectURI`), where claude.ai sends the browser after the consent and which shows
+`code#state` to copy. Claude Code itself sends it where its listener cannot be reached (its
+`MANUAL_REDIRECT_URL`, read in the native bundle that `@anthropic-ai/claude-agent-sdk` 0.3.296
+ships, with the same client id). The caller hands the code and state to `oauth/callback` as any
+other. With `redirect_port` or `is_webui`, or another value, it answers 400.
 
-- **Claude's code page** (`provider=claude&manual_redirect=1`): the authorize URL and the token
-  exchange take `https://platform.claude.com/oauth/code/callback` (`claude.ManualRedirectURI`),
-  where claude.ai sends the browser after the consent and which shows `code#state` to copy. Claude
-  Code itself sends it where its listener cannot be reached (its `MANUAL_REDIRECT_URL`, read in the
-  native bundle that `@anthropic-ai/claude-agent-sdk` 0.3.296 ships, with the same client id). The
-  caller hands the code and state to `oauth/callback` as any other. With `redirect_port` or
-  `is_webui`, or another value, it answers 400.
-- **OpenAI's device code** (`provider=codex&flow=device`): the router asks OpenAI for a code and
-  answers `{status, url, state, flow: "device", user_code, expires_in}`, as the xAI and Meta
-  starts answer theirs; it polls OpenAI meanwhile (`sdk/auth/devyre_codex_device.go`, the CLI's
-  `-codex-device-login` requests in two steps) and saves the credential once the code is entered at
-  `url` (`auth.openai.com/codex/device`). `oauth/status` follows it and `DELETE oauth/session`
-  cancels it, as any sign-in. One OpenAI refuses to start answers 502; another `flow` value 400.
-
-Not checked against the real hosts (the fork's tests stub both providers): that claude.ai sends a
-browser to the code page for this client, which Claude Code's own manual sign-in relies on, and
-that a ChatGPT account can sign in by device code without turning it on in its settings first.
+ChatGPT has no such page for this client. OpenAI's device code was tried and taken out
+(2026-12-01, the attack on that round): it works only once the person turns on "device code login"
+in their ChatGPT security settings, or a workspace admin allows it, so it could be a dead end with
+no way round it on a phone. A ChatGPT sign-in there pastes the address as before.
 
 ## Codex response.interrupt
 
