@@ -92,3 +92,68 @@ func TestDevyreASignInThatEndsAfterAnAnswerLostOnTheWireSaysWhy(t *testing.T) {
 		t.Fatalf("sign-in = %+v, want ended with no cause", status)
 	}
 }
+
+// journalPlant leaves the journal a router before would have: index's refresh, sent with token,
+// whose answer never landed.
+func journalPlant(t *testing.T, dir, index, token string) {
+	t.Helper()
+	data, err := json.Marshal(map[string]journalEntry{index: {Token: token}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, RefreshJournalName), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The attack on round 4's fixes, J1 (round2/probes/zz_attack_journal_test.go): the router before
+// ended after a refresh's tokens were saved but before its entry went. The file holds another
+// refresh token than the entry's: nothing was lost, and a sign-in that later ends at its time
+// limit said "answer lost" all the same. Nor is a time limit ever told so.
+func TestDevyreAStaleEntryNeverSaysAnAnswerWasLost(t *testing.T) {
+	dir := t.TempDir()
+	manager, _, _, auth := signInTestManager(t, -time.Hour, claudeTimeLimit)
+	journalPlant(t, dir, currentAuth(t, manager, auth.ID).SignInIndex(), tokenDigest("an-older-refresh-token-whose-answer-landed"))
+	manager.SetRefreshJournal(dir)
+	manager.refreshAuth(context.Background(), auth.ID)
+	if status := SignInStatusOf(currentAuth(t, manager, auth.ID)); status.State != SignInEnded || status.Cause != "" {
+		t.Fatalf("J1: sign-in = %+v, want ended at its time limit with no cause", status)
+	}
+	// The entry's own token, its answer lost: the time limit is still no lost answer.
+	dir2 := t.TempDir()
+	limited, _, _, other := signInTestManager(t, -time.Hour, claudeTimeLimit)
+	current := currentAuth(t, limited, other.ID)
+	journalPlant(t, dir2, current.SignInIndex(), tokenDigest(authRefreshToken(current)))
+	limited.SetRefreshJournal(dir2)
+	limited.refreshAuth(context.Background(), other.ID)
+	if status := SignInStatusOf(currentAuth(t, limited, other.ID)); status.State != SignInEnded || status.Cause != "" {
+		t.Fatalf("time limit: sign-in = %+v, want ended with no cause", status)
+	}
+	if entries := journalEntries(t, dir2); len(entries) != 0 {
+		t.Fatalf("journal once the sign-in ended = %v", entries)
+	}
+}
+
+// J2: the router before ended mid-refresh (its token spent). After the start, the first refresh
+// does not get out (the network is not up past the start's wait), then the spent token's invalid
+// grant: the lost answer stays known through the failure that spent nothing.
+func TestDevyreALostAnswerStaysKnownThroughARefreshThatDidNotGetOut(t *testing.T) {
+	dir := t.TempDir()
+	unreachable := &tokenrefresh.Failure{Provider: "claude", Kind: tokenrefresh.KindUnreachable, Err: errors.New("dial: no route to host")}
+	refused := &tokenrefresh.Failure{Provider: "claude", Kind: tokenrefresh.KindRefused, Status: 400, Code: "invalid_grant", Description: "Refresh token not found or invalid"}
+	manager, _, _, auth := signInTestManager(t, -time.Hour, unreachable, refused)
+	current := currentAuth(t, manager, auth.ID)
+	journalPlant(t, dir, current.SignInIndex(), tokenDigest(authRefreshToken(current)))
+	manager.SetRefreshJournal(dir)
+	manager.refreshAuth(context.Background(), auth.ID)
+	if entries := journalEntries(t, dir); len(entries) != 1 {
+		t.Fatalf("journal after a refresh that did not get out = %v, want the lost answer kept", entries)
+	}
+	manager.mu.Lock()
+	manager.auths[auth.ID].NextRefreshAfter = time.Time{}
+	manager.mu.Unlock()
+	manager.refreshAuth(context.Background(), auth.ID)
+	if status := SignInStatusOf(currentAuth(t, manager, auth.ID)); status.State != SignInEnded || status.Cause != SignInCauseAnswerLost {
+		t.Fatalf("J2: sign-in = %+v, want ended with its answer lost", status)
+	}
+}

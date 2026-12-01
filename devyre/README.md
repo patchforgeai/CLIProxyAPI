@@ -520,9 +520,13 @@ looked random. Each refresh is journaled before it is sent (`.devyre-refreshes` 
 written whole, synced and renamed into place, naming credentials by their index alone) and leaves
 the journal once its tokens are on disk (a save with another refresh token, or the refresh's own
 save), or once it failed in a way that spent nothing. What a router finds there as it starts is an
-answer lost; so is one lost on the wire in this run (`lost`). The sign-in that then ends keeps the
+answer lost; so is one lost on the wire in this run (`lost`). A lost answer stays known through
+refreshes that fail in passing or never get out (a start whose network is not up yet), until one is
+answered; an entry kept for another refresh token than the file's is stale (its answer landed, the
+router ended before the entry went) and is no lost answer. The sign-in that then ends keeps the
 cause in its token file and lists it (`sign_in.cause` `answer_lost`, beside its `reason`, which
-still says what the provider answered and whether the last access token serves on).
+still says what the provider answered and whether the last access token serves on), unless it
+ended at the provider's own time limit, which would have ended it all the same.
 
 ### Refreshes spread out
 

@@ -628,7 +628,7 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	updated, err := exec.Refresh(ctx, base.Clone())
 	// devyre: a refresh given up before it was sent says nothing of the sign-in.
 	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, tokenrefresh.ErrNotSent)) {
-		m.journalAnswered(base, false) // devyre: nothing was sent
+		m.journalFailed(base, false) // devyre: nothing was sent
 		log.Debugf("refresh canceled for %s, %s", auth.Provider, auth.ID)
 		return nil, err
 	}
@@ -659,13 +659,15 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 			failure = refreshFailure{unschedule: true, persist: current.Clone()}
 		} else {
 			// devyre: an answer lost before (on the wire, or by a router that ended first) is why
-			// a refusal now ends the sign-in (devyre_refresh_journal.go).
+			// a refusal now ends the sign-in (devyre_refresh_journal.go); never why one ends at the
+			// provider's own time limit, which would have ended it all the same.
 			lostBefore := current.devyreSignIn.reason == tokenrefresh.KindLost
 			outcome := refreshOutcomeOf(err)
 			if outcome.kind.Terminal() {
 				lostBefore = m.journalLost(current) || lostBefore
+				lostBefore = lostBefore && outcome.kind != tokenrefresh.KindEnded
 			} else {
-				m.journalAnswered(current, outcome.kind == tokenrefresh.KindLost)
+				m.journalFailed(current, outcome.kind == tokenrefresh.KindLost)
 			}
 			failure = applyRefreshFailure(current, err, failedAccessToken, now)
 			if outcome.kind.Terminal() && lostBefore {
@@ -742,7 +744,7 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	}
 	// devyre: saved, its answer landed, though its provider kept the refresh token as it was.
 	if !m.savePending(id) {
-		m.journalAnswered(saved, false)
+		m.journalSettled(saved)
 	}
 	logSignInChange(saved, "refresh", signInBefore, SignInStatusOf(saved))
 	logSignInEnd(auth, saved)

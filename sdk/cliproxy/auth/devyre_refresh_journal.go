@@ -6,9 +6,10 @@ package auth
 // spent token on disk, and the next refresh after a start meets an invalid grant. That sign-out
 // looked random to the person. The journal (`.devyre-refreshes` in the auth folder, written and
 // fsynced before each refresh is sent and as its answer lands) says which credentials' last answer
-// never landed, across a restart; one whose answer was lost on the wire in this run says the same.
-// A sign-in that then ends is listed with the cause (`cause` "answer_lost", markSignInEnded), so
-// the app can say why. Credentials are named by their index (SignInIndex), never by their file's
+// never landed, across a restart; one whose answer was lost on the wire in this run says the same,
+// and both stay known through refreshes that fail in passing until one is answered. A sign-in that
+// then ends is listed with the cause (`cause` "answer_lost", noteSignInEndCause), so the app can say
+// why, unless it ended at the provider's own time limit, which would have ended it all the same. Credentials are named by their index (SignInIndex), never by their file's
 // name, which holds the address.
 
 import (
@@ -67,28 +68,49 @@ func (m *Manager) SetRefreshJournal(dir string) {
 	}
 }
 
-// journalBegin notes a refresh of auth about to be sent, before it is.
+// journalBegin notes a refresh of auth about to be sent, before it is. An entry kept for another
+// refresh token than the one it is sent with is stale: that refresh's answer reached the file (the
+// router ended between the save and the entry's going), and nothing of it is lost (the attack on
+// round 4's fixes, J1).
 func (m *Manager) journalBegin(auth *Auth) {
 	m.journalChange(auth, func(entries map[string]journalEntry, index string) bool {
+		token := tokenDigest(authRefreshToken(auth))
 		entry := entries[index]
-		entry.Token = tokenDigest(authRefreshToken(auth))
+		if entry.Token != token {
+			entry = journalEntry{Token: token}
+		}
 		entries[index] = entry
 		return true
 	})
 }
 
-// journalAnswered notes how a refresh of auth was answered: with nothing the file must take (a
-// failure), its entry goes, unless the answer was lost on the wire (`lost`), which stays known.
-func (m *Manager) journalAnswered(auth *Auth, lost bool) {
+// journalFailed notes a refresh of auth that failed in passing, or was never sent: an answer lost
+// on the wire (`lost`) is known from then on; an entry that already knew one keeps it, as the
+// spent token is still the file's (a start whose first refresh did not get out, J2); any other
+// goes, as nothing was spent.
+func (m *Manager) journalFailed(auth *Auth, lost bool) {
 	m.journalChange(auth, func(entries map[string]journalEntry, index string) bool {
 		entry, ok := entries[index]
-		if !lost {
+		switch {
+		case lost:
+			entry.Lost = true
+			entries[index] = entry
+			return true
+		case ok && entry.Lost:
+			return false
+		default:
 			delete(entries, index)
 			return ok
 		}
-		entry.Lost = true
-		entries[index] = entry
-		return true
+	})
+}
+
+// journalSettled notes a refresh of auth that was answered and saved: nothing of it is lost.
+func (m *Manager) journalSettled(auth *Auth) {
+	m.journalChange(auth, func(entries map[string]journalEntry, index string) bool {
+		_, ok := entries[index]
+		delete(entries, index)
+		return ok
 	})
 }
 
@@ -105,8 +127,8 @@ func (m *Manager) journalLanded(auth *Auth) {
 	})
 }
 
-// journalLost reports whether auth's last refresh answer is known never to have landed, and
-// forgets it: what a sign-in that ends now is told by.
+// journalLost reports whether the answer to a refresh with auth's refresh token is known never to
+// have landed, and forgets it: what a sign-in that ends now is told by.
 func (m *Manager) journalLost(auth *Auth) bool {
 	lost := false
 	m.journalChange(auth, func(entries map[string]journalEntry, index string) bool {
@@ -114,7 +136,7 @@ func (m *Manager) journalLost(auth *Auth) bool {
 		if !ok {
 			return false
 		}
-		lost = entry.Lost
+		lost = entry.Lost && entry.Token == tokenDigest(authRefreshToken(auth))
 		delete(entries, index)
 		return true
 	})
