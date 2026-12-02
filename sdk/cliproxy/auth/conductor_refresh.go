@@ -117,7 +117,8 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	if a == nil {
 		return false
 	}
-	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasEndedSignIn(a) {
+	// devyre: a long-lived token has nothing to refresh (devyre_long_lived.go).
+	if hasUnauthorizedAuthFailure(a) || hasDisabledInvalidGrantFailure(a) || hasEndedSignIn(a) || LongLived(a) {
 		return false
 	}
 	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {

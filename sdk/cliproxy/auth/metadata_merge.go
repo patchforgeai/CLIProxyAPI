@@ -15,7 +15,10 @@ func IsAuthTokenPayloadKey(key string) bool {
 		"token_type", "user_code", "verification_uri", "verification_uri_complete",
 		// devyre: the end of a sign-in, the answer its end is learned from, and that it ended, are
 		// the sign-in's own; a new one never takes the old one's, and a refresh's always applies.
-		MetadataSignInEndsAt, MetadataSignInEnded, MetadataSignInEndAnswered:
+		// So are its kind and what it was granted: a long-lived token's mark, scope and revocation
+		// token, which a four-week sign-in after it must not take.
+		MetadataSignInEndsAt, MetadataSignInEnded, MetadataSignInEndAnswered,
+		MetadataLongLived, MetadataRevocationToken, "scope", "scopes":
 		return true
 	default:
 		return false

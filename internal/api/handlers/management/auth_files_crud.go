@@ -180,18 +180,20 @@ func (h *Handler) DeleteAuthFile(c *gin.Context) {
 		return
 	}
 	if len(names) == 1 {
-		if _, status, errDelete := h.deleteAuthFileByName(ctx, names[0]); errDelete != nil {
+		// devyre: a long-lived token the file held is ended, and the answer says so (devyre_long_lived.go).
+		_, status, ended, errDelete := h.devyreDeleteAuthFileByName(ctx, names[0])
+		if errDelete != nil {
 			c.JSON(status, gin.H{"error": errDelete.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+		c.JSON(http.StatusOK, devyreLongLivedAnswer(gin.H{"status": "ok"}, ended))
 		return
 	}
 
 	deletedFiles := make([]string, 0, len(names))
 	failed := make([]gin.H, 0)
 	for _, name := range names {
-		deletedName, _, errDelete := h.deleteAuthFileByName(ctx, name)
+		deletedName, _, _, errDelete := h.devyreDeleteAuthFileByName(ctx, name) // devyre: ends a long-lived token too
 		if errDelete != nil {
 			failed = append(failed, gin.H{"name": name, "error": errDelete.Error()})
 			continue

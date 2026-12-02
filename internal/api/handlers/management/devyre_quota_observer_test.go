@@ -179,8 +179,11 @@ func TestQuotaObserverCandidatesUseEffectiveReadings(t *testing.T) {
 	disabled.Status = coreauth.StatusDisabled
 	apiKey := &coreauth.Auth{ID: "claude-key", Provider: "claude", Attributes: map[string]string{"api_key": "sk-test"}}
 	xai := &coreauth.Auth{ID: "xai.json", Provider: "xai", Metadata: map[string]any{"access_token": "xai-token"}}
+	// devyre: a long-lived token is never polled (its usage is read from its replies' headers).
+	longLived := usageTestClaudeAuth("claude-long-lived.json", "long-lived-token")
+	longLived.Metadata[coreauth.MetadataLongLived] = true
 
-	candidates, polls := cache.quotaPollCandidates([]*coreauth.Auth{busy, polled, shortOnly, disabled, apiKey, xai, nil}, clock.Now())
+	candidates, polls := cache.quotaPollCandidates([]*coreauth.Auth{busy, polled, shortOnly, disabled, apiKey, xai, longLived, nil}, clock.Now())
 	got := make(map[string]quotaPollCandidate, len(candidates))
 	for _, candidate := range candidates {
 		got[candidate.authID] = candidate

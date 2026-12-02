@@ -54,6 +54,19 @@ type ClaudeTokenStorage struct {
 	// while no answer has said.
 	RefreshTokenExpiresAt string `json:"refresh_token_expires_at,omitempty"`
 
+	// Scope is what the token was granted, where its answer said (a long-lived token's:
+	// user:inference).
+	Scope string `json:"scope,omitempty"`
+
+	// SetupToken marks Claude Code's long-lived token (what `claude setup-token` makes; devyre:
+	// devyre_long_lived.go): it ends a year after it is made and nothing refreshes it. The key is
+	// the one upstream's executor already reads to look no profile up with such a token.
+	SetupToken bool `json:"setup_token,omitempty"`
+
+	// RevocationToken is the refresh token a long-lived token's answer gave, if any: never spent,
+	// kept only to end the token's grant at Anthropic when its account is removed.
+	RevocationToken string `json:"revocation_token,omitempty"`
+
 	// Metadata holds arbitrary key-value pairs injected via hooks.
 	// It is not exported to JSON directly to allow flattening during serialization.
 	Metadata map[string]any `json:"-"`

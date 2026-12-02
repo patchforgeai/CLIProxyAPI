@@ -19,7 +19,7 @@ func (o *ClaudeAuth) GenerateAuthURLWithRedirect(state string, pkceCodes *PKCECo
 	if redirectURI == "" {
 		return "", "", fmt.Errorf("redirect URI is required")
 	}
-	return o.generateAuthURL(state, pkceCodes, redirectURI)
+	return o.generateAuthURL(state, pkceCodes, redirectURI, ClaudeOAuthScope)
 }
 
 // ExchangeCodeForTokensWithRedirect is ExchangeCodeForTokens for a sign-in started with
@@ -28,7 +28,7 @@ func (o *ClaudeAuth) ExchangeCodeForTokensWithRedirect(ctx context.Context, code
 	if redirectURI == "" {
 		return nil, fmt.Errorf("redirect URI is required for token exchange")
 	}
-	return o.exchangeCodeForTokens(ctx, code, state, pkceCodes, redirectURI)
+	return o.exchangeCodeForTokens(ctx, code, state, pkceCodes, redirectURI, false)
 }
 
 // ManualRedirectURI is the redirect of a sign-in finished on Claude's own code page: after the

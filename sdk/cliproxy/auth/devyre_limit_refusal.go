@@ -300,7 +300,12 @@ func devyreSignedOut(auth *Auth, model string) bool {
 	if auth == nil {
 		return false
 	}
-	if _, passing := devyreAPIRefusalHold(auth, model, time.Now()); passing {
+	now := time.Now()
+	// A long-lived token whose sign-in ended (past its end, revoked) serves nothing more.
+	if LongLived(auth) && signInStatusAt(auth, now).State == SignInEnded {
+		return true
+	}
+	if _, passing := devyreAPIRefusalHold(auth, model, now); passing {
 		return false
 	}
 	if devyreSignInRefused(auth.LastError) {

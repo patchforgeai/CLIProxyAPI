@@ -150,10 +150,19 @@ func (r signInRetry) active() bool { return r.reason != "" }
 
 // SignInStatusOf is how auth's sign-in stands.
 func SignInStatusOf(auth *Auth) SignInStatus {
+	return signInStatusAt(auth, time.Now())
+}
+
+// signInStatusAt is how auth's sign-in stands at now: a long-lived token past its end is ended
+// (longLivedEnd), whatever its file says yet.
+func signInStatusAt(auth *Auth, now time.Time) SignInStatus {
 	if auth == nil {
 		return SignInStatus{}
 	}
 	if ended, ok := signInEnded(auth); ok {
+		return ended
+	}
+	if ended, ok := longLivedEnd(auth, now); ok {
 		return ended
 	}
 	if retry := auth.devyreSignIn; retry.active() {
@@ -193,7 +202,9 @@ type apiRefusals struct {
 
 // devyreNoteAPIRefusal counts a request's result toward the credential's API refusals: one that
 // worked clears them; a 401 counts as a try of its own when it refused another token than the last
-// one counted (the router refreshed it between) at least apiRefusalTryGap after it.
+// one counted (the router refreshed it between) at least apiRefusalTryGap after it. A long-lived
+// token is never refreshed, so its next try is the same token again, which counts once that gap
+// passed; and one the API says ended or was revoked ends its sign-in (devyreEndLongLivedSignIn).
 func devyreNoteAPIRefusal(auth *Auth, result Result, now time.Time) {
 	if auth == nil {
 		return
@@ -202,12 +213,13 @@ func devyreNoteAPIRefusal(auth *Auth, result Result, now time.Time) {
 		auth.devyreAPIRefused = apiRefusals{}
 		return
 	}
-	if !apiRefused(result.Error) {
+	if devyreEndLongLivedSignIn(auth, result, now) || !apiRefused(result.Error) {
 		return
 	}
 	token := tokenDigest(authAccessToken(auth))
 	last := auth.devyreAPIRefused
-	if last.count > 0 && (token == last.token || now.Sub(last.at) < apiRefusalTryGap) {
+	sameTry := token == last.token && !LongLived(auth)
+	if last.count > 0 && (sameTry || now.Sub(last.at) < apiRefusalTryGap) {
 		return
 	}
 	since := last.since
@@ -247,14 +259,15 @@ func apiAnswer(err *Error) string {
 // SignInListedStatusOf is how auth's sign-in stands as a supervising app is told it at now (the
 // v8 listing's sign_in): SignInStatusOf, and one whose refreshes are fine but whose access token the
 // provider's API refused (the whole credential: an API's 401 for one model while the others serve
-// holds it for that model alone, and is not listed), where the router renews that token
-// (RenewsAccessToken). Such a refusal is retrying (SignInReasonUnauthorized) while upstream holds
-// the credential back until its next try, and refusing (SignInRefusing) once the API refused a
-// just-refreshed token at apiRefusalsKept tries in a row, with since when, held or not, a refresh
-// between included, until a request works: never ended.
+// holds it for that model alone, and is not listed), where the router keeps its sign-in
+// (keepsSignIn: it renews that token, or it is a long-lived one). Such a refusal is retrying
+// (SignInReasonUnauthorized) while upstream holds the credential back until its next try, and
+// refusing (SignInRefusing) once the API refused a just-refreshed token (a long-lived one: the
+// same token) at apiRefusalsKept tries in a row, with since when, held or not, a refresh between
+// included, until a request works: never ended.
 func SignInListedStatusOf(auth *Auth, now time.Time) SignInStatus {
-	status := SignInStatusOf(auth)
-	if status.State != SignInFine || auth == nil || !RenewsAccessToken(auth) {
+	status := signInStatusAt(auth, now)
+	if status.State != SignInFine || auth == nil || !keepsSignIn(auth, now) {
 		return status
 	}
 	refused := auth.LastError
@@ -277,11 +290,11 @@ func SignInListedStatusOf(auth *Auth, now time.Time) SignInStatus {
 // refused its access token, which the router tries again at the time it returns (refreshing it
 // first; zero once that time passed, for one refusing): as the listing says it
 // (SignInListedStatusOf), or for that model alone (for no model, a model lookup's: for any). Only
-// for a credential whose access token the router renews (RenewsAccessToken: never an API key, nor
-// a sign-in that ended).
+// for a credential whose sign-in the router keeps (keepsSignIn: its access token renewed, or a
+// long-lived token; never an API key, nor a sign-in that ended).
 func devyreAPIRefusalHold(auth *Auth, model string, now time.Time) (time.Time, bool) {
-	// An API key's 401, or a token nothing renews, is no passing refusal: nothing makes it a new one.
-	if auth == nil || !RenewsAccessToken(auth) {
+	// An API key's 401, or a token no sign-in keeps, is no passing refusal: nothing makes it a new one.
+	if auth == nil || !keepsSignIn(auth, now) {
 		return time.Time{}, false
 	}
 	if status := SignInListedStatusOf(auth, now); status.Reason == SignInReasonUnauthorized &&

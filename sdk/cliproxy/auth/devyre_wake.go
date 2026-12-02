@@ -62,8 +62,8 @@ type RefreshRoute struct {
 }
 
 // RefreshRoutes lists the ways the refreshes of the credentials the loop renews leave, one for each
-// such credential: not disabled, not an API key, and not a sign-in its provider ended (none of
-// those is ever refreshed). What a wake's look at the network dials, so it dials nothing a refresh
+// such credential: not disabled, not an API key, not a sign-in its provider ended, and not a
+// long-lived token (none of those is ever refreshed). What a wake's look at the network dials, so it dials nothing a refresh
 // would not.
 func (m *Manager) RefreshRoutes() []RefreshRoute {
 	if m == nil {
@@ -73,7 +73,7 @@ func (m *Manager) RefreshRoutes() []RefreshRoute {
 	defer m.mu.RUnlock()
 	routes := make([]RefreshRoute, 0, len(m.auths))
 	for _, auth := range m.auths {
-		if auth == nil || auth.Disabled || auth.AuthKind() == AuthKindAPIKey || hasEndedSignIn(auth) {
+		if auth == nil || auth.Disabled || auth.AuthKind() == AuthKindAPIKey || hasEndedSignIn(auth) || LongLived(auth) {
 			continue
 		}
 		routes = append(routes, RefreshRoute{Provider: auth.Provider, ProxyURL: auth.ProxyURL})

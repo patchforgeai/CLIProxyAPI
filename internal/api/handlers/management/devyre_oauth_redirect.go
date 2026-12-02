@@ -28,6 +28,12 @@ const devyreRedirectPortQuery = "redirect_port"
 // Without it nothing changes.
 const devyreManualRedirectQuery = "manual_redirect"
 
+// devyreLongLivedQuery is the opt-in query parameter of the Claude OAuth start that makes the
+// sign-in a long-lived token, as `claude setup-token` does (internal/auth/claude/
+// devyre_long_lived.go): the scope `user:inference` alone in the authorize URL, a year's life
+// asked for in the token exchange, and a credential nothing refreshes. Without it nothing changes.
+const devyreLongLivedQuery = "long_lived"
+
 // devyreOAuthRedirect reads redirect_port. It returns "" when the parameter is absent (the
 // provider's fixed redirect), the redirect URI that loopbackURI builds for the port, or writes a
 // 400 and returns ok=false when the value is not a port, or comes with is_webui (whose callback
@@ -68,6 +74,20 @@ func devyreClaudeManualRedirect(c *gin.Context) (redirectURI string, ok bool) {
 	return claude.ManualRedirectURI, true
 }
 
+// devyreClaudeLongLived reads long_lived: true when it is "1" or "true", false when it is absent,
+// or writes a 400 and returns ok=false for another value.
+func devyreClaudeLongLived(c *gin.Context) (longLived bool, ok bool) {
+	raw, present := c.GetQuery(devyreLongLivedQuery)
+	if !present {
+		return false, true
+	}
+	if raw != "1" && raw != "true" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid long_lived"})
+		return false, false
+	}
+	return true, true
+}
+
 // devyreParsePort accepts plain decimal digits for a port from 1 to 65535.
 func devyreParsePort(raw string) (int, error) {
 	if raw == "" || len(raw) > 5 || strings.TrimLeft(raw, "0123456789") != "" {
@@ -80,14 +100,20 @@ func devyreParsePort(raw string) (int, error) {
 	return port, nil
 }
 
-func devyreClaudeAuthURL(auth *claude.ClaudeAuth, state string, pkceCodes *claude.PKCECodes, redirectURI string) (string, string, error) {
+func devyreClaudeAuthURL(auth *claude.ClaudeAuth, state string, pkceCodes *claude.PKCECodes, redirectURI string, longLived bool) (string, string, error) {
+	if longLived {
+		return auth.GenerateLongLivedAuthURL(state, pkceCodes, redirectURI)
+	}
 	if redirectURI == "" {
 		return auth.GenerateAuthURL(state, pkceCodes)
 	}
 	return auth.GenerateAuthURLWithRedirect(state, pkceCodes, redirectURI)
 }
 
-func devyreClaudeExchange(ctx context.Context, auth *claude.ClaudeAuth, code, state string, pkceCodes *claude.PKCECodes, redirectURI string) (*claude.ClaudeAuthBundle, error) {
+func devyreClaudeExchange(ctx context.Context, auth *claude.ClaudeAuth, code, state string, pkceCodes *claude.PKCECodes, redirectURI string, longLived bool) (*claude.ClaudeAuthBundle, error) {
+	if longLived {
+		return auth.ExchangeCodeForLongLivedToken(ctx, code, state, pkceCodes, redirectURI)
+	}
 	if redirectURI == "" {
 		return auth.ExchangeCodeForTokens(ctx, code, state, pkceCodes)
 	}

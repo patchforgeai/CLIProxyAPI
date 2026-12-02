@@ -412,7 +412,8 @@ func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time
 	if auth == nil {
 		return time.Time{}, false
 	}
-	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasEndedSignIn(auth) {
+	// devyre: a long-lived token has nothing to refresh (devyre_long_lived.go).
+	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasEndedSignIn(auth) || LongLived(auth) {
 		return time.Time{}, false
 	}
 

@@ -28,6 +28,13 @@ type ClaudeTokenData struct {
 	// RefreshTokenExpiresAt is when the sign-in ends (RFC 3339), from the token answer's
 	// refresh_token_expires_in; empty when no answer said.
 	RefreshTokenExpiresAt string `json:"refresh_token_expires_at,omitempty"`
+	// Scope is what the token was granted, where its answer said (a long-lived token's).
+	Scope string `json:"scope,omitempty"`
+	// LongLived marks a long-lived token (devyre_long_lived.go): nothing refreshes it.
+	LongLived bool `json:"setup_token,omitempty"`
+	// RevocationToken is the refresh token a long-lived token's answer gave, if any: never spent,
+	// kept to end the token's grant when its account is removed.
+	RevocationToken string `json:"revocation_token,omitempty"`
 }
 
 // ClaudeAuthBundle aggregates authentication data after OAuth flow completion

@@ -42,6 +42,8 @@ type tokenResponse struct {
 	RefreshToken string `json:"refresh_token"`
 	TokenType    string `json:"token_type"`
 	ExpiresIn    int    `json:"expires_in"`
+	// Scope is what the token was granted: Claude Code keeps it beside the token.
+	Scope string `json:"scope"`
 	// RefreshTokenExpiresIn is how long the sign-in lasts from this answer, when it says.
 	RefreshTokenExpiresIn *int64 `json:"refresh_token_expires_in"`
 	Organization          struct {
@@ -64,6 +66,9 @@ type authorizationCodeExchangeRequest struct {
 	ClientID     string `json:"client_id"`
 	CodeVerifier string `json:"code_verifier"`
 	State        string `json:"state"`
+	// ExpiresIn asks for a long-lived token's life (devyre_long_lived.go), last as Claude Code
+	// 2.1.296 appends it to the same body for `claude setup-token`.
+	ExpiresIn int64 `json:"expires_in,omitempty"`
 }
 
 // OAuthProfile is the account identity returned by Anthropic's OAuth profile endpoint.
@@ -231,11 +236,12 @@ func (o *ClaudeAuth) inspectOAuthAccount(ctx context.Context, accessToken string
 //   - string: The state parameter for verification
 //   - error: An error if PKCE codes are missing or URL generation fails
 func (o *ClaudeAuth) GenerateAuthURL(state string, pkceCodes *PKCECodes) (string, string, error) {
-	// devyre: GenerateAuthURLWithRedirect (devyre_redirect.go) passes another loopback redirect.
-	return o.generateAuthURL(state, pkceCodes, RedirectURI)
+	// devyre: GenerateAuthURLWithRedirect (devyre_redirect.go) passes another loopback redirect,
+	// and GenerateLongLivedAuthURL (devyre_long_lived.go) a long-lived token's scope.
+	return o.generateAuthURL(state, pkceCodes, RedirectURI, ClaudeOAuthScope)
 }
 
-func (o *ClaudeAuth) generateAuthURL(state string, pkceCodes *PKCECodes, redirectURI string) (string, string, error) {
+func (o *ClaudeAuth) generateAuthURL(state string, pkceCodes *PKCECodes, redirectURI, scope string) (string, string, error) {
 	if pkceCodes == nil {
 		return "", "", fmt.Errorf("PKCE codes are required")
 	}
@@ -245,7 +251,7 @@ func (o *ClaudeAuth) generateAuthURL(state string, pkceCodes *PKCECodes, redirec
 		"client_id":             {ClientID},
 		"response_type":         {"code"},
 		"redirect_uri":          {redirectURI},
-		"scope":                 {ClaudeOAuthScope},
+		"scope":                 {scope},
 		"code_challenge":        {pkceCodes.CodeChallenge},
 		"code_challenge_method": {"S256"},
 		"state":                 {state},
@@ -287,11 +293,12 @@ func (c *ClaudeAuth) parseCodeAndState(code string) (parsedCode, parsedState str
 //   - *ClaudeAuthBundle: The complete authentication bundle with tokens
 //   - error: An error if token exchange fails
 func (o *ClaudeAuth) ExchangeCodeForTokens(ctx context.Context, code, state string, pkceCodes *PKCECodes) (*ClaudeAuthBundle, error) {
-	// devyre: ExchangeCodeForTokensWithRedirect (devyre_redirect.go) passes the sign-in's redirect.
-	return o.exchangeCodeForTokens(ctx, code, state, pkceCodes, RedirectURI)
+	// devyre: ExchangeCodeForTokensWithRedirect (devyre_redirect.go) passes the sign-in's redirect,
+	// and ExchangeCodeForLongLivedToken (devyre_long_lived.go) asks for a long-lived token.
+	return o.exchangeCodeForTokens(ctx, code, state, pkceCodes, RedirectURI, false)
 }
 
-func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state string, pkceCodes *PKCECodes, redirectURI string) (*ClaudeAuthBundle, error) {
+func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state string, pkceCodes *PKCECodes, redirectURI string, longLived bool) (*ClaudeAuthBundle, error) {
 	if pkceCodes == nil {
 		return nil, fmt.Errorf("PKCE codes are required for token exchange")
 	}
@@ -307,6 +314,9 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 		ClientID:     ClientID,
 		CodeVerifier: pkceCodes.CodeVerifier,
 		State:        state,
+	}
+	if longLived {
+		reqBody.ExpiresIn = LongLivedExpiresIn
 	}
 
 	// A state fragment appended to the callback code takes precedence.
@@ -375,8 +385,17 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 	}
 
 	// Replay the native login companion lookups and let the profile response win
-	// where it carries identity the token response omitted.
-	if profile := o.inspectOAuthAccount(ctx, tokenResp.AccessToken); profile != nil {
+	// where it carries identity the token response omitted. devyre: a long-lived token keeps no
+	// refresh token and ends when it does, and replays `claude setup-token`'s lookup alone
+	// (devyre_long_lived.go).
+	var profile *OAuthProfile
+	if longLived {
+		devyreLongLivedTokenData(&tokenData, tokenResp, answeredAt)
+		profile = o.devyreLongLivedLookup(ctx, tokenResp.AccessToken)
+	} else {
+		profile = o.inspectOAuthAccount(ctx, tokenResp.AccessToken)
+	}
+	if profile != nil {
 		if value := strings.TrimSpace(profile.Account.UUID); value != "" {
 			tokenData.AccountUUID = value
 		}
@@ -473,6 +492,10 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 		Expire:           bundle.TokenData.Expire,
 
 		RefreshTokenExpiresAt: bundle.TokenData.RefreshTokenExpiresAt,
+
+		Scope:           bundle.TokenData.Scope,
+		SetupToken:      bundle.TokenData.LongLived,
+		RevocationToken: bundle.TokenData.RevocationToken,
 	}
 
 	return storage

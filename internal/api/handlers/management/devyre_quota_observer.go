@@ -162,7 +162,10 @@ func (c *usageCache) quotaPollCandidates(auths []*coreauth.Auth, now time.Time) 
 		}
 		provider := strings.ToLower(strings.TrimSpace(auth.Provider))
 		endpoint, ok := pollableUsageEndpoint(provider)
-		if !ok {
+		// A long-lived token is never polled: Claude Code reads the usage only with a token that
+		// reaches the profile (`user:profile`), which an inference-only token does not. Its
+		// readings come from its replies' headers (coreauth.LongLived).
+		if !ok || coreauth.LongLived(auth) {
 			continue
 		}
 		rawURL, target, ok := c.urlFor(endpoint)

@@ -48,6 +48,11 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	} else if manual != "" {
 		redirectURI = manual
 	}
+	// devyre: or a long-lived token, as `claude setup-token` makes (devyre_oauth_redirect.go).
+	longLived, okLongLived := devyreClaudeLongLived(c)
+	if !okLongLived {
+		return
+	}
 
 	fmt.Println("Initializing Claude authentication...")
 
@@ -71,7 +76,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	anthropicAuth := claude.NewClaudeAuth(h.cfg)
 
 	// Generate authorization URL (then override redirect_uri to reuse server port)
-	authURL, state, err := devyreClaudeAuthURL(anthropicAuth, state, pkceCodes, redirectURI)
+	authURL, state, err := devyreClaudeAuthURL(anthropicAuth, state, pkceCodes, redirectURI, longLived)
 	if err != nil {
 		log.Errorf("Failed to generate authorization URL: %v", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
@@ -154,7 +159,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		code := strings.Split(rawCode, "#")[0]
 
 		// Exchange code for tokens using internal auth service
-		bundle, errExchange := devyreClaudeExchange(ctx, anthropicAuth, code, state, pkceCodes, redirectURI)
+		bundle, errExchange := devyreClaudeExchange(ctx, anthropicAuth, code, state, pkceCodes, redirectURI, longLived)
 		if errExchange != nil {
 			authErr := claude.NewAuthenticationError(claude.ErrCodeExchangeFailed, errExchange)
 			log.Errorf("Failed to exchange authorization code for tokens: %v", authErr)
@@ -188,12 +193,16 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		if errGuard := guardOAuthSessionPendingForSave(state, "anthropic"); errGuard != nil {
 			return
 		}
+		// devyre: a long-lived token this sign-in replaces is ended once the new one is saved
+		// (devyre_long_lived.go).
+		replaced := h.devyreLongLivedTokenOf(fileName)
 		savedPath, errSave := h.saveTokenRecord(ctx, record)
 		if errSave != nil {
 			log.Errorf("Failed to save authentication tokens: %v", errSave)
 			SetOAuthSessionError(state, "Failed to save authentication tokens")
 			return
 		}
+		h.devyreEndReplacedLongLivedToken(replaced, tokenStorage.AccessToken)
 
 		fmt.Printf("Authentication successful! Token saved to %s\n", savedPath)
 		if bundle.APIKey != "" {

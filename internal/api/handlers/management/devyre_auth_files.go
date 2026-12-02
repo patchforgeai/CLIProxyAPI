@@ -35,6 +35,8 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //   - `ends_at`: when the provider ends the sign-in, while an answer has said;
 //   - `access_expires_at`: when its access token runs out, and `renews`: whether the router
 //     renews it by itself (coreauth.RenewsAccessToken);
+//   - `long_lived`: a long-lived token (coreauth.LongLived), which nothing renews and whose
+//     sign-in ends when it does: its `ends_at` is its `access_expires_at`;
 //   - `state`: `retrying` (its last refresh failed in passing, or the provider's API refused its
 //     access token, tried again at `next_try_at`), `refusing` (the API refused a just-refreshed
 //     token at two tries in a row, its refreshes fine: tried again at each next try, `next_try_at`
@@ -54,6 +56,9 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if expires, ok := auth.AccessTokenExpirationTime(); ok && !expires.IsZero() {
 		signIn["access_expires_at"] = expires.UTC()
 		signIn["renews"] = coreauth.RenewsAccessToken(auth)
+	}
+	if coreauth.LongLived(auth) {
+		signIn["long_lived"] = true
 	}
 	status := coreauth.SignInListedStatusOf(auth, time.Now())
 	if status.State != coreauth.SignInFine {
