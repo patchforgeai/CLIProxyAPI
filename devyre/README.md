@@ -509,8 +509,9 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   (RFC 7009, where Claude Code's sign-out sends its refresh token; the body in that order:
   `token`, `token_type_hint`, `client_id`) for the kept refresh token and the token itself, five
   seconds at most, and answers `long_lived_token`: `ended` where a revocation answered 200 and the
-  models list asked with the token afterwards was refused (a 200 alone proves nothing: RFC 7009
-  answers it for a token it holds invalid too), `left` otherwise. Claude
+  models list, which took the token just before, refused it afterwards (a 200 alone proves nothing:
+  RFC 7009 answers it for a token it holds invalid too; nor does a refusal from a list that never
+  took the token), `left` otherwise. Claude
   Code never revokes a long-lived token itself (2.1.334 names `claude.ai/settings/claude-code` for
   it), so whether this ends one is known at the first real removal, from its log line
   (`revocation answered`, with each status).

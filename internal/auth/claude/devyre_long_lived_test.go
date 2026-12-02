@@ -122,18 +122,23 @@ func TestDevyreALongLivedAnswerWithoutALifeIsTheYearAsked(t *testing.T) {
 
 // Ending a long-lived token asks Claude's revocation endpoint for its grant and the token, in the
 // shape Claude Code's sign-out sends. A 200 proves nothing (the attack's finding 5): the token is
-// ended only when the models list asked with it afterwards is refused.
+// ended only when the models list took it just before and refuses it afterwards.
 func TestDevyreALongLivedTokenIsRevokedAsClaudeCodeRevokesAndProvedEnded(t *testing.T) {
 	type sent struct{ hint, token, body string }
 	var asked []sent
 	var proofs []string
 	answer := map[string]int{"refresh_token": http.StatusOK, "access_token": http.StatusBadRequest}
-	modelsAnswer := http.StatusUnauthorized
+	// The models list's answer to the token before any revocation of it, and after one.
+	before, after := http.StatusOK, http.StatusUnauthorized
 	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		switch {
 		case req.URL.String() == ModelsURL && req.Method == http.MethodGet:
 			proofs = append(proofs, req.Header.Get("Authorization"))
-			return &http.Response{StatusCode: modelsAnswer, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
+			status := before
+			if len(asked) > 0 {
+				status = after
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
 		case req.URL.String() == RevokeURL && req.Method == http.MethodPost && req.Header.Get("Content-Type") == "application/json":
 			raw, _ := io.ReadAll(req.Body)
 			var request revokeRequest
@@ -144,28 +149,37 @@ func TestDevyreALongLivedTokenIsRevokedAsClaudeCodeRevokesAndProvedEnded(t *test
 		t.Fatalf("unexpected %s %s", req.Method, req.URL)
 		return nil, nil
 	})}}
-	if !auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", "devyre-test-grant") {
-		t.Fatal("a grant revoked, the token refused after it, reads as not ended")
+	revoke := func(grant string) bool {
+		asked, proofs = nil, nil
+		return auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", grant)
+	}
+	if !revoke("devyre-test-grant") {
+		t.Fatal("a token taken before its grant's revocation and refused after it reads as not ended")
 	}
 	want := `{"token":"devyre-test-grant","token_type_hint":"refresh_token","client_id":"` + ClientID + `"}`
 	if len(asked) != 2 || asked[0].body != want || asked[1].hint != "access_token" || asked[1].token != "devyre-test-long-lived" {
 		t.Fatalf("revocations %+v, want the grant's (%s) then the token's", asked, want)
 	}
-	if len(proofs) != 1 || proofs[0] != "Bearer devyre-test-long-lived" {
-		t.Fatalf("proofs %v, want one models list asked with the token", proofs)
+	if len(proofs) != 2 || proofs[0] != "Bearer devyre-test-long-lived" || proofs[1] != proofs[0] {
+		t.Fatalf("proofs %v, want the models list asked with the token before and after", proofs)
 	}
 	// A 200 and a token that still works: left.
-	modelsAnswer = http.StatusOK
-	if auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", "devyre-test-grant") {
+	after = http.StatusOK
+	if revoke("devyre-test-grant") {
 		t.Fatal("a token that still works after its revocation reads as ended")
 	}
-	// No 200 at all: left, and nothing asked with the token.
-	asked, proofs = nil, nil
-	if auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", "") {
+	// A models list that refuses the token while it still works proves nothing: left.
+	before, after = http.StatusForbidden, http.StatusForbidden
+	if revoke("devyre-test-grant") {
+		t.Fatal("a token the models list never took reads as ended")
+	}
+	// No 200 at all: left, and nothing asked with the token after.
+	before, after = http.StatusOK, http.StatusUnauthorized
+	if revoke("") {
 		t.Fatal("a refused revocation reads as ended")
 	}
-	if len(asked) != 1 || asked[0].hint != "access_token" || len(proofs) != 0 {
-		t.Fatalf("revocations %+v, proofs %v; want the token's revocation alone", asked, proofs)
+	if len(asked) != 1 || asked[0].hint != "access_token" || len(proofs) != 1 {
+		t.Fatalf("revocations %+v, proofs %v; want the token's revocation alone, asked with it before", asked, proofs)
 	}
 	offline := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("no network")

@@ -200,11 +200,17 @@ type revokeRequest struct {
 // its grant's refresh token where its answer gave one (what Claude Code's own sign-out sends, which
 // RFC 7009 has end the access tokens of that grant too), and the token itself. A 200 proves
 // nothing (RFC 7009 gives one for a token the server holds invalid, and maybe for one it does not
-// revoke at all), so it reports the token ended only when, after a 200, one models list asked with
-// it is refused (401 or 403). Each answer's status is logged, never a token. Claude Code never
-// revokes a long-lived token itself: it points the person at claude.ai's settings for Claude Code
-// (2.1.326 and later).
+// revoke at all), so it reports the token ended only when the models list, asked with it just
+// before, took it (200), and asked again after a 200 refuses it (401 or 403): a list that refuses
+// such a token while it still works (a scope it does not take) proves nothing either, and the
+// token reads as left. Each answer's status is logged, never a token. Claude Code never revokes a
+// long-lived token itself: it points the person at claude.ai's settings for Claude Code (2.1.326
+// and later).
 func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessToken, revocationToken string) bool {
+	before := 0
+	if accessToken != "" {
+		before = o.tokenAnswer(ctx, accessToken)
+	}
 	answered := false
 	if revocationToken != "" && o.revoke(ctx, account, revocationToken, "refresh_token") == http.StatusOK {
 		answered = true
@@ -216,9 +222,9 @@ func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessTo
 		return false
 	}
 	status := o.tokenAnswer(ctx, accessToken)
-	ended := status == http.StatusUnauthorized || status == http.StatusForbidden
-	log.WithFields(log.Fields{"auth_index": account, "status": status, "ended": ended}).
-		Info("claude long-lived token: asked with the token after its revocation")
+	ended := before == http.StatusOK && (status == http.StatusUnauthorized || status == http.StatusForbidden)
+	log.WithFields(log.Fields{"auth_index": account, "before": before, "status": status, "ended": ended}).
+		Info("claude long-lived token: asked with the token before and after its revocation")
 	return ended
 }
 
