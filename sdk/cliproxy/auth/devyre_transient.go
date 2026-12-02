@@ -61,6 +61,12 @@ type devyreManagerState struct {
 	networkUp func(ctx context.Context) bool
 	// journal holds the refreshes whose answer has not reached the token file (devyre_refresh_journal.go).
 	journal refreshJournal
+	// termsTries are the timers that ask again, at a terms hold's end, whether an account's terms
+	// were accepted, by credential (devyre_terms_try.go). Guarded by the manager's mu.
+	termsTries map[string]*time.Timer
+	// termsAsk sends the request that asks (devyre_terms_try.go); a test hook, nil asks the
+	// provider's executor.
+	termsAsk func(ctx context.Context, auth *Auth, model string) error
 }
 
 // devyreMarkBound tells the conductor that the request's session was already

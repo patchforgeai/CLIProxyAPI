@@ -155,7 +155,7 @@ func TestDevyreALongLivedTokenTheAPISaysEndedIsSignedOut(t *testing.T) {
 		const model = "model-a"
 		m, long := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), model)
 		body := `{"type":"error","error":{"type":"authentication_error","message":"` + c.words + `"}}`
-		m.MarkResult(context.Background(), Result{AuthID: long.ID, Provider: long.Provider, Model: model, Error: &Error{HTTPStatus: c.status, Message: body}})
+		m.MarkResult(context.Background(), Result{AuthID: long.ID, Provider: long.Provider, Model: model, Error: &Error{HTTPStatus: c.status, Message: body}, SentWith: TokenDigest("devyre-test-long-lived")})
 		cur, _ := m.GetByID(long.ID)
 		quotaCooldownDisabled.Store(previous)
 		listed := SignInListedStatusOf(cur, time.Now())
@@ -327,5 +327,138 @@ func TestDevyreAnAPIKeysRefusalIsNeverAReplacedTokens(t *testing.T) {
 	empty := &Auth{Provider: "claude", Metadata: map[string]any{}}
 	if sentWithAnother(empty, Result{SentWith: TokenDigest("x")}) {
 		t.Fatal("a credential with no access token read a refusal as a replaced token's")
+	}
+}
+
+// devyreTermsBack moves a held credential's next try to the past, as if its hold had run out with
+// no request sent since (every account held: Anvil routes none).
+func devyreTermsBack(m *Manager, id string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.auths[id].devyreLongLived.termsNextTry = time.Now().Add(-time.Second)
+}
+
+// The attack's second round, its major (its probe): an account held for its terms, every other one
+// held too, is never sent a request, so the router asks itself at the hold's end. Not accepted yet,
+// it is held again; any other answer leaves it held and asks again at the next end; accepted, it
+// serves again without a restart, and the listing says no more of its terms.
+func TestDevyreAnAccountHeldForItsTermsIsAskedAgainAtTheHoldsEnd(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
+	t.Cleanup(m.devyreStopTermsTries)
+	terms := &Error{HTTPStatus: http.StatusBadRequest, Message: termsRefusal{}.Error()}
+	var asked []string
+	var answer error
+	m.devyre.termsAsk = func(_ context.Context, auth *Auth, model string) error {
+		asked = append(asked, model+" "+authAccessToken(auth))
+		return answer
+	}
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: terms, SentWith: TokenDigest("devyre-test-long-lived")})
+	held, _ := m.GetByID(a.ID)
+	since, next := TermsHeldSince(held)
+	if since.IsZero() || next.Before(time.Now().Add(termsHold-time.Minute)) {
+		t.Fatalf("held since %v, next try %v; want held, asked again in about %v", since, next, termsHold)
+	}
+	m.mu.Lock()
+	armed := m.devyre.termsTries[a.ID] != nil
+	m.mu.Unlock()
+	if !armed {
+		t.Fatal("no try set for the hold's end")
+	}
+
+	// Not accepted yet: held again for another termsHold.
+	devyreTermsBack(m, a.ID)
+	answer = terms
+	m.devyreTryTerms(a.ID)
+	if len(asked) != 1 || asked[0] != "model-a devyre-test-long-lived" {
+		t.Fatalf("asked %v, want one request on the refused model with the account's token", asked)
+	}
+	again, _ := m.GetByID(a.ID)
+	if since2, next2 := TermsHeldSince(again); !since2.Equal(since) || !next2.After(time.Now().Add(termsHold-time.Minute)) {
+		t.Fatalf("after the refusal again: held since %v (was %v), next try %v", since2, since, next2)
+	}
+
+	// Another answer says nothing of the terms: still held, asked again at the next end.
+	devyreTermsBack(m, a.ID)
+	answer = &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "overloaded"}
+	m.devyreTryTerms(a.ID)
+	other, _ := m.GetByID(a.ID)
+	if since3, next3 := TermsHeldSince(other); since3.IsZero() || !next3.After(time.Now().Add(termsHold-time.Minute)) {
+		t.Fatalf("after another answer: held since %v, next try %v; want held, asked again later", since3, next3)
+	}
+	m.mu.Lock()
+	armed = m.devyre.termsTries[a.ID] != nil
+	m.mu.Unlock()
+	if !armed {
+		t.Fatal("no try set after an answer that said nothing of the terms")
+	}
+
+	// Accepted: the request works, the hold is let go, and the account serves.
+	devyreTermsBack(m, a.ID)
+	answer = nil
+	m.devyreTryTerms(a.ID)
+	served, _ := m.GetByID(a.ID)
+	if since4, _ := TermsHeldSince(served); !since4.IsZero() {
+		t.Fatal("still held once a request worked")
+	}
+	if blocked, _, _ := isAuthBlockedForModel(served, "model-a", time.Now()); blocked {
+		t.Fatal("the account does not serve once its terms were accepted")
+	}
+	// Asked nothing more: no hold, no try.
+	m.devyreTryTerms(a.ID)
+	if len(asked) != 3 {
+		t.Fatalf("asked %d times, want 3", len(asked))
+	}
+}
+
+// The second round's minor 3: an inference-only sign-in the router renews (a capped life with a
+// refresh token) is held for its terms as a long-lived token is: nothing else can ask it either.
+func TestDevyreARenewingInferenceOnlySignInIsHeldForItsTerms(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	m, a := newCooldownMonotonicManager(t, "model-a")
+	t.Cleanup(m.devyreStopTermsTries)
+	cur, _ := m.GetByID(a.ID)
+	cur.Metadata = map[string]any{"access_token": "devyre-test-short", "refresh_token": "devyre-test-refresh",
+		"expired": time.Now().Add(8 * time.Hour).UTC().Format(time.RFC3339), "scope": "user:inference"}
+	if _, err := m.Update(WithSkipPersist(context.Background()), cur); err != nil {
+		t.Fatal(err)
+	}
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a",
+		Error: &Error{HTTPStatus: http.StatusBadRequest, Message: termsRefusal{}.Error()}, SentWith: TokenDigest("devyre-test-short")})
+	held, _ := m.GetByID(a.ID)
+	if LongLived(held) || !InferenceOnly(held) {
+		t.Fatalf("long-lived %v, inference-only %v; want a renewing inference-only sign-in", LongLived(held), InferenceOnly(held))
+	}
+	if since, _ := TermsHeldSince(held); since.IsZero() {
+		t.Fatal("a renewing inference-only sign-in was not held for its terms")
+	}
+}
+
+// The attack's second round, its first nit (its probe): a refusal whose request's token is not
+// known (a path that keeps no note of it) ends no long-lived sign-in, nor does a late one for a
+// replaced token: either may be about a token a new sign-in replaced.
+func TestDevyreARefusalWithNoTokenNoteEndsNoSignIn(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	revoked := &Error{HTTPStatus: http.StatusUnauthorized, Message: `{"type":"error","error":{"type":"authentication_error","message":"OAuth token has been revoked."}}`}
+	for _, sentWith := range []string{TokenDigest("devyre-test-OLD"), ""} {
+		m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
+		m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: revoked, SentWith: sentWith})
+		after, _ := m.GetByID(a.ID)
+		if state := SignInListedStatusOf(after, time.Now()).State; state == SignInEnded {
+			t.Fatalf("a refusal sent with %q ended the sign-in", sentWith)
+		}
+	}
+	// With the token it holds, the same refusal ends it.
+	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: revoked, SentWith: TokenDigest("devyre-test-long-lived")})
+	after, _ := m.GetByID(a.ID)
+	if state := SignInListedStatusOf(after, time.Now()).State; state != SignInEnded {
+		t.Fatalf("its own token's revocation listed %q, want ended", state)
 	}
 }

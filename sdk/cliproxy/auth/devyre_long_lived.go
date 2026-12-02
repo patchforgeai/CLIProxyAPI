@@ -128,7 +128,10 @@ func devyreLongLivedRefusal(err *Error) (tokenrefresh.Kind, bool) {
 // token file keeps (MetadataSignInEnded): never tried as a passing refusal again until its tokens
 // change. It reports whether it did.
 func devyreEndLongLivedSignIn(auth *Auth, result Result, now time.Time) bool {
-	if result.Success || !LongLived(auth) || hasEndedSignIn(auth) || sentWithAnother(auth, result) {
+	// An answer that does not say which token its request carried (SentWith empty: a path that
+	// keeps no note of it) may be about a token a new sign-in replaced: it ends nothing, and reads
+	// as a refusal in passing (the attack's second round, its first nit).
+	if result.Success || result.SentWith == "" || !LongLived(auth) || hasEndedSignIn(auth) || sentWithAnother(auth, result) {
 		return false
 	}
 	kind, ended := devyreLongLivedRefusal(result.Error)
@@ -158,19 +161,22 @@ func sentWithAnother(auth *Auth, result Result) bool {
 	return current != "" && result.SentWith != tokenDigest(current)
 }
 
-// longLivedState is what the router keeps in memory of a long-lived token beyond its sign-in: since
-// when Claude has refused its account for terms its owner has not accepted (zero while not), and
-// whether its first reply was logged.
+// longLivedState is what the router keeps in memory of an inference-only token beyond its sign-in:
+// since when Claude has refused its account for terms its owner has not accepted (zero while not),
+// when the router asks again whether they were (devyre_terms_try.go), with the model the refusal
+// came on, and whether its first reply was logged.
 type longLivedState struct {
 	termsSince    time.Time
+	termsNextTry  time.Time
+	termsModel    string
 	headersLogged bool
 }
 
-// termsHold is how long a long-lived token Claude refused for its updated terms is held before a
-// request tries it again. Nothing can ask such a token whether the terms were accepted (it reads no
-// account settings), so the next request is the question: often enough that an account the person
-// put right comes back within minutes, seldom enough that the request it costs (one taken over by
-// another account at once) is no burden.
+// termsHold is how long an inference-only token Claude refused for its updated terms is held
+// before the router asks again whether they were accepted. Nothing can ask such a token about its
+// account's terms (it reads no account settings), so a request is the question, one the router
+// sends itself once the hold ends (devyre_terms_try.go): often enough that an account the person
+// put right comes back within minutes, seldom enough that the request it costs is no burden.
 const termsHold = 10 * time.Minute
 
 // ClaudeTermsRefusal reports whether status and message are Claude's refusal of an account until
@@ -195,12 +201,14 @@ func devyreAccountRefusal(err error) bool {
 }
 
 // TermsHeldSince is since when Claude has refused auth's account for its terms and the router holds
-// it (the listing's `terms_held`), and until when; zero times while it does not.
+// it (the listing's `terms_held`), and when the router asks again whether they were accepted; zero
+// times while it does not. It holds until a request on the account works, the router's own included
+// (devyre_terms_try.go): listed past its next try only while that try is on its way.
 func TermsHeldSince(auth *Auth) (since, until time.Time) {
 	if auth == nil || auth.devyreLongLived.termsSince.IsZero() {
 		return time.Time{}, time.Time{}
 	}
-	return auth.devyreLongLived.termsSince, auth.NextRetryAfter
+	return auth.devyreLongLived.termsSince, auth.devyreLongLived.termsNextTry
 }
 
 // devyreResultForCredential is a request's result as it bears on the credential: a refusal of a
@@ -220,14 +228,17 @@ func devyreResultForCredential(auth *Auth, result Result) Result {
 	return result
 }
 
-// devyreAfterResult applies what a request's result says of a long-lived token's account once the
-// result's own state is applied: Claude's terms refusal holds the whole credential for termsHold
-// (every model: the terms are the account's), listed as such; a request that worked lets go of it.
-// And its first reply in this run is logged with whether it carried the rate-limit headers its
-// readings come from.
-func devyreAfterResult(auth *Auth, result Result, headers http.Header, now time.Time) {
-	if !LongLived(auth) {
-		return
+// devyreAfterResult applies what a request's result says of an inference-only token's account once
+// the result's own state is applied: Claude's terms refusal holds the whole credential for termsHold
+// (every model: the terms are the account's), listed as such, and reports that it did, so the
+// router asks again itself at the hold's end (devyre_terms_try.go); a request that worked lets go
+// of it. And its first reply in this run is logged with whether it carried the rate-limit headers
+// its readings come from. Inference-only decides, not long-lived: a sign-in of that scope the
+// router renews (a capped life, the attack's finding 3) has no other way to ask about its terms
+// either (the second round's minor 3).
+func devyreAfterResult(auth *Auth, result Result, headers http.Header, now time.Time) bool {
+	if !InferenceOnly(auth) {
+		return false
 	}
 	if result.Success {
 		if !auth.devyreLongLived.headersLogged {
@@ -242,14 +253,18 @@ func devyreAfterResult(auth *Auth, result Result, headers http.Header, now time.
 			logLongLivedReply(auth, came)
 		}
 		devyreReleaseTermsHold(auth, now)
-		return
+		return false
 	}
 	if result.Error == nil || sentWithAnother(auth, result) || !ClaudeTermsRefusal(result.Error.StatusCode(), result.Error.Message) {
-		return
+		return false
 	}
 	until := now.Add(termsHold)
 	if auth.devyreLongLived.termsSince.IsZero() {
 		auth.devyreLongLived.termsSince = now
+	}
+	auth.devyreLongLived.termsNextTry = until
+	if model := strings.TrimSpace(result.Model); model != "" {
+		auth.devyreLongLived.termsModel = model
 	}
 	held := cloneError(result.Error)
 	auth.Unavailable = true
@@ -270,6 +285,7 @@ func devyreAfterResult(auth *Auth, result Result, headers http.Header, now time.
 			state.NextRetryAfter = until
 		}
 	}
+	return true
 }
 
 // devyreReleaseTermsHold lets go of a terms hold once a request on the credential worked: the
@@ -279,6 +295,7 @@ func devyreReleaseTermsHold(auth *Auth, now time.Time) {
 		return
 	}
 	auth.devyreLongLived.termsSince = time.Time{}
+	auth.devyreLongLived.termsNextTry = time.Time{}
 	termsHeld := func(err *Error) bool { return err != nil && ClaudeTermsRefusal(err.StatusCode(), err.Message) }
 	for _, state := range auth.ModelStates {
 		if state != nil && termsHeld(state.LastError) {
