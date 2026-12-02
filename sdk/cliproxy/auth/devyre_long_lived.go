@@ -182,8 +182,12 @@ func devyreEndLongLivedSignIn(auth *Auth, result Result, now time.Time) bool {
 	if !ended {
 		return false
 	}
+	before := SignInListedStatusOf(auth, now)
 	markSignInEnded(auth, refreshOutcome{kind: kind, answer: apiAnswer(result.Error)}, now)
 	auth.devyreAPIRefused = apiRefusals{}
+	// Said where it ends, with its step and the API's answer, as a refresh's end is said (round 5
+	// of Anvil's convenience audit, finding 4: this end left no line why).
+	logSignInChange(auth, "request", before, SignInStatusOf(auth))
 	return true
 }
 

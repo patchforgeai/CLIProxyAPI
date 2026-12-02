@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -9,6 +10,8 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 	"unsafe"
 )
 
@@ -704,5 +707,44 @@ func TestDevyreAHoldAfterTheClockSteppedBackArmsOnce(t *testing.T) {
 	}
 	if len(seen) != 1 || asks != 0 {
 		t.Fatalf("%d timers armed and %d asks in 300 ms, want one timer waiting for the wall clock", len(seen), asks)
+	}
+}
+
+// Round 5 of Anvil's convenience audit, finding 4: the API's end of a long-lived token is said
+// where it happens, with its step and the API's answer, once.
+func TestDevyreALongLivedTokensEndSaysWhyInTheLog(t *testing.T) {
+	saved := make(log.LevelHooks)
+	for level, hooks := range log.StandardLogger().Hooks {
+		saved[level] = append([]log.Hook(nil), hooks...)
+	}
+	hook := logtest.NewLocal(log.StandardLogger())
+	level := log.GetLevel()
+	log.SetLevel(log.InfoLevel)
+	t.Cleanup(func() {
+		log.SetLevel(level)
+		log.StandardLogger().ReplaceHooks(saved)
+	})
+	const model = "model-a"
+	m, long := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), model)
+	body := `{"type":"error","error":{"type":"authentication_error","message":"OAuth token has been revoked. Please obtain a new token."}}`
+	for range 2 {
+		m.MarkResult(context.Background(), Result{AuthID: long.ID, Provider: long.Provider, Model: model, Error: &Error{HTTPStatus: http.StatusUnauthorized, Message: body}, SentWith: TokenDigest("devyre-test-long-lived")})
+	}
+	var said []*log.Entry
+	for _, entry := range hook.AllEntries() {
+		if strings.Contains(entry.Message, "the API ended its long-lived token") {
+			said = append(said, entry)
+		}
+	}
+	if len(said) != 1 {
+		t.Fatalf("said %d times, want once", len(said))
+	}
+	fields := said[0].Data
+	if fields["step"] != "request" || fields["reason"] != string(tokenrefresh.KindRevoked) || fields["to"] == nil ||
+		!strings.Contains(fmt.Sprint(fields["answer"]), "OAuth token has been revoked") {
+		t.Fatalf("fields %v, want the step, why and the API's answer", fields)
+	}
+	if strings.Contains(said[0].Message, "devyre-test-long-lived") {
+		t.Fatal("the line names the token")
 	}
 }

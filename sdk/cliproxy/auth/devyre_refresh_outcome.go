@@ -182,6 +182,11 @@ func logSignInChange(auth *Auth, step string, from, to SignInStatus) {
 	case SignInEnded:
 		fields["reason"] = string(to.Reason)
 		fields["answer"] = to.Answer
+		if step == "request" {
+			// A long-lived token the API ended (devyreEndLongLivedSignIn): nothing refreshes it.
+			log.WithFields(fields).Infof("sign-in of %s ended: the API ended its long-lived token (%s: %s), never tried again until it is signed in again", signInName(auth), to.Reason, to.Answer)
+			return
+		}
 		log.WithFields(fields).Infof("sign-in of %s ended: the provider refused its refresh token (%s), never refreshed again until it is signed in again", signInName(auth), to.Answer)
 	case SignInRetrying:
 		fields["reason"] = string(to.Reason)
