@@ -508,7 +508,10 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   any request's. It works: the hold is let go and the account serves again, with no restart. The
   terms refusal again: held for another ten minutes. Any other answer: held, and asked again at
   the next end on the cheapest model the account serves (a Haiku one). A try that finds the account
-  turned off or signed out lets go of the hold: once it serves again, its next request asks. Inference-only decides, not long-lived: a sign-in of that scope the router renews
+  turned off or signed out lets go of the hold: once it serves again, its next request asks. A
+  hold's timer runs on the monotonic clock, which stops while a Mac sleeps, so the quota observer's
+  minute tick also asks each hold due by the wall clock (`DevyreAskDueTerms`): after a wake, within
+  a minute; a hold is never asked twice at once. Inference-only decides, not long-lived: a sign-in of that scope the router renews
   has no other way to ask either. A four-week sign-in's stays the request's: Anvil asks such an
   account about its terms itself.
 - The answer decides the kind: a short life (under 30 days) with a refresh token is an ordinary

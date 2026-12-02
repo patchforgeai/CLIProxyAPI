@@ -586,3 +586,60 @@ func TestDevyreARefusalsStartIsKeptAcrossARestart(t *testing.T) {
 		t.Fatalf("listed %+v once a request worked, want fine", listed)
 	}
 }
+
+// The attack's fourth round, its major: a hold's timer runs on the monotonic clock, which stops while
+// a Mac sleeps, so after a wake it fires late by the sleep's length. The minute tick asks a hold due
+// by the wall clock instead: within a minute of the wake, once, and not before it is due.
+func TestDevyreAHoldDueByTheWallClockIsAskedAtTheTickAfterASleep(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	terms := &Error{HTTPStatus: http.StatusBadRequest, Message: termsRefusal{}.Error()}
+	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
+	t.Cleanup(m.devyreStopTermsTries)
+	asked := make(chan string, 4)
+	m.devyre.termsAsk = func(_ context.Context, _ *Auth, model string) error { asked <- model; return nil }
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: terms, SentWith: TokenDigest("devyre-test-long-lived")})
+	// Before its end by the wall clock: nothing asked.
+	m.DevyreAskDueTerms(time.Now())
+	select {
+	case model := <-asked:
+		t.Fatalf("asked on %q before the hold's end", model)
+	case <-time.After(100 * time.Millisecond):
+	}
+	// A wake after a sleep longer than the hold: the wall clock is past its end, while its timer, on
+	// the monotonic clock that stopped, has yet to fire. The tick asks, once though it ticks twice.
+	woke := time.Now().Add(termsHold + time.Minute).Round(0)
+	m.DevyreAskDueTerms(woke)
+	m.DevyreAskDueTerms(woke)
+	select {
+	case model := <-asked:
+		if model != "model-a" {
+			t.Fatalf("asked on %q, want the refused model", model)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tick after a wake asked nothing")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		served, _ := m.GetByID(a.ID)
+		if since, _ := TermsHeldSince(served); since.IsZero() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the hold was not let go once the ask worked")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case model := <-asked:
+		t.Fatalf("asked twice (%q)", model)
+	case <-time.After(100 * time.Millisecond):
+	}
+	m.mu.Lock()
+	timers := len(m.devyre.termsTries)
+	m.mu.Unlock()
+	if timers != 0 {
+		t.Fatalf("%d timers left once the hold was let go", timers)
+	}
+}

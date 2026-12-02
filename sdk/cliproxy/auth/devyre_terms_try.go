@@ -63,12 +63,46 @@ func (m *Manager) devyreStopTermsTries() {
 	}
 }
 
-// devyreTryTerms asks whether a held credential's terms were accepted, once its hold has ended: one
-// request with its token, its answer marked as any request's (MarkResult). A credential no longer
-// held, removed, turned off or signed out is asked nothing.
-func (m *Manager) devyreTryTerms(authID string) {
-	now := time.Now()
+// DevyreAskDueTerms asks each held credential whose try is due by the wall clock at now, and not on
+// its way already: the management handler's minute tick calls it. A hold's timer runs on the
+// monotonic clock, which stops while a Mac sleeps, so after a wake it fires late by the sleep's
+// length; the tick asks within a minute of the wake instead (the attack's fourth round).
+func (m *Manager) DevyreAskDueTerms(now time.Time) {
+	if m == nil {
+		return
+	}
+	wall := now.Round(0)
+	var due []string
 	m.mu.Lock()
+	for id, auth := range m.auths {
+		if auth == nil || auth.devyreLongLived.termsSince.IsZero() || m.devyre.termsAsking[id] {
+			continue
+		}
+		if next := auth.devyreLongLived.termsNextTry; !next.IsZero() && !next.Round(0).After(wall) {
+			due = append(due, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range due {
+		go m.devyreTryTermsAt(id, now)
+	}
+}
+
+// devyreTryTerms is devyreTryTermsAt now: a hold's timer.
+func (m *Manager) devyreTryTerms(authID string) {
+	m.devyreTryTermsAt(authID, time.Now())
+}
+
+// devyreTryTermsAt asks whether a held credential's terms were accepted, once its hold has ended by
+// the wall clock at now: one request with its token, its answer marked as any request's
+// (MarkResult). A credential no longer held, removed, turned off or signed out is asked nothing,
+// and one whose ask is on its way already is not asked again.
+func (m *Manager) devyreTryTermsAt(authID string, now time.Time) {
+	m.mu.Lock()
+	if m.devyre.termsAsking[authID] {
+		m.mu.Unlock()
+		return
+	}
 	auth := m.auths[authID]
 	if auth == nil || auth.devyreLongLived.termsSince.IsZero() {
 		delete(m.devyre.termsTries, authID)
@@ -83,13 +117,25 @@ func (m *Manager) devyreTryTerms(authID string) {
 		m.mu.Unlock()
 		return
 	}
-	if next := auth.devyreLongLived.termsNextTry; next.After(now) {
+	if next := auth.devyreLongLived.termsNextTry; next.Round(0).After(now.Round(0)) {
 		// A refusal since held it again: its own try is set for then.
 		m.devyreArmTermsTry(authID, next)
 		m.mu.Unlock()
 		return
 	}
+	if timer := m.devyre.termsTries[authID]; timer != nil {
+		timer.Stop()
+	}
 	delete(m.devyre.termsTries, authID)
+	if m.devyre.termsAsking == nil {
+		m.devyre.termsAsking = make(map[string]bool)
+	}
+	m.devyre.termsAsking[authID] = true
+	defer func() {
+		m.mu.Lock()
+		delete(m.devyre.termsAsking, authID)
+		m.mu.Unlock()
+	}()
 	snapshot := auth.Clone()
 	model := auth.devyreLongLived.termsModel
 	ask := m.devyre.termsAsk

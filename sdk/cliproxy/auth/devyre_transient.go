@@ -64,6 +64,9 @@ type devyreManagerState struct {
 	// termsTries are the timers that ask again, at a terms hold's end, whether an account's terms
 	// were accepted, by credential (devyre_terms_try.go). Guarded by the manager's mu.
 	termsTries map[string]*time.Timer
+	// termsAsking are the credentials whose terms ask is on its way (devyre_terms_try.go), asked
+	// by a hold's timer or the minute tick, never both. Guarded by the manager's mu.
+	termsAsking map[string]bool
 	// termsAsk sends the request that asks (devyre_terms_try.go); a test hook, nil asks the
 	// provider's executor.
 	termsAsk func(ctx context.Context, auth *Auth, model string) error

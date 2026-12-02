@@ -82,6 +82,7 @@ func (h *Handler) observeQuotaOnce(ctx context.Context) {
 	forgetRemovedCredentials(cache.store(), stored, auths)
 	forgetRemovedFocus(h.devyreFocusStore(), auths, listedAt)
 	h.devyreSettleReplacedTokens(ctx, time.Now()) // devyre: the replaced long-lived tokens due (devyre_long_lived.go)
+	manager.DevyreAskDueTerms(time.Now())         // devyre: terms holds due by the wall clock, after a sleep too (devyre_terms_try.go)
 
 	routing := h.devyreRoutingConfig()
 	if !routing.QuotaPollerEnabled() {
