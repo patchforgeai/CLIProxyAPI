@@ -782,6 +782,9 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		}
 		now = time.Now()
 		responseHeaders := internallogging.GetResponseHeaders(ctx)
+		if result.SentWith == "" { // devyre: the token the request carried (devyre_long_lived.go)
+			result.SentWith = internallogging.TakeSentWith(ctx)
+		}
 		modelState := existingModelState(auth, modelKey)
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
@@ -794,7 +797,8 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		} else {
 			auth.Failed++
 		}
-		devyreNoteAPIRefusal(auth, result, now) // devyre: an API's refusal of its token (devyre_sign_in.go)
+		devyreNoteAPIRefusal(auth, result, now)          // devyre: an API's refusal of its token (devyre_sign_in.go)
+		result = devyreResultForCredential(auth, result) // devyre: a replaced token's refusal (devyre_long_lived.go)
 		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
 
 		if result.Success {
@@ -1027,7 +1031,8 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			}
 		}
 
-		devyreNoteAPIRefusalHeld(auth, result) // devyre: held whole by the API's refusal (devyre_sign_in.go)
+		devyreNoteAPIRefusalHeld(auth, result)                // devyre: held whole by the API's refusal (devyre_sign_in.go)
+		devyreAfterResult(auth, result, responseHeaders, now) // devyre: a long-lived token's terms and first reply (devyre_long_lived.go)
 		_ = m.persist(ctx, auth)
 		authSnapshot = auth.Clone()
 		if trackCooldownState {
@@ -2224,6 +2229,9 @@ func isRequestInvalidError(err error) bool {
 	}
 	if isRequestScopedError(err) {
 		return true
+	}
+	if devyreAccountRefusal(err) { // devyre: Claude's terms for a long-lived token (devyre_long_lived.go)
+		return false
 	}
 	if isCloudflareChallengeError(err) {
 		return false

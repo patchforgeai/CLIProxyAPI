@@ -32,6 +32,9 @@ type responseStatusHolder struct {
 type responseHeadersHolder struct {
 	mu      sync.RWMutex
 	headers http.Header
+	// sentWith is the digest of the access token the last upstream request carried (devyre:
+	// devyre_sent_with.go).
+	sentWith string
 }
 
 func WithEndpoint(ctx context.Context, endpoint string) context.Context {

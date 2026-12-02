@@ -60,6 +60,10 @@ const (
 	SourceHeader Source = "header"
 	SourceUsage  Source = "usage"
 	SourcePoll   Source = "poll"
+	// SourcePassed is a reading another computer's router took of the same account, which a
+	// supervising app passed here (POST /v8/management/routing/quota-readings): a long-lived token's
+	// replies are read only where they come back.
+	SourcePassed Source = "passed"
 )
 
 // Window is one quota window of one credential at one observation time.

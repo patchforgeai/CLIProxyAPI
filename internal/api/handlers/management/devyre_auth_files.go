@@ -36,7 +36,9 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //   - `access_expires_at`: when its access token runs out, and `renews`: whether the router
 //     renews it by itself (coreauth.RenewsAccessToken);
 //   - `long_lived`: a long-lived token (coreauth.LongLived), which nothing renews and whose
-//     sign-in ends when it does: its `ends_at` is its `access_expires_at`;
+//     sign-in ends when it does: its `ends_at` is its `access_expires_at`; `inference_only`: a
+//     token whose scope reaches inference alone (coreauth.InferenceOnly), whose usage, profile and
+//     settings nothing asks; `profile_plan`: what its one profile lookup said of the plan;
 //   - `state`: `retrying` (its last refresh failed in passing, or the provider's API refused its
 //     access token, tried again at `next_try_at`), `refusing` (the API refused a just-refreshed
 //     token at two tries in a row, its refreshes fine: tried again at each next try, `next_try_at`
@@ -60,6 +62,19 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if coreauth.LongLived(auth) {
 		signIn["long_lived"] = true
 	}
+	if coreauth.InferenceOnly(auth) {
+		signIn["inference_only"] = true
+	}
+	if plan, ok := auth.Metadata["profile_plan"].(map[string]any); ok && len(plan) > 0 {
+		signIn["profile_plan"] = plan
+	}
+	if since, until := coreauth.TermsHeldSince(auth); !since.IsZero() {
+		held := gin.H{"since": since.UTC()}
+		if !until.IsZero() {
+			held["next_try_at"] = until.UTC()
+		}
+		entry["terms_held"] = held
+	}
 	status := coreauth.SignInListedStatusOf(auth, time.Now())
 	if status.State != coreauth.SignInFine {
 		signIn["state"] = string(status.State)
@@ -78,6 +93,8 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 		}
 	}
 	// Listed even with nothing to say: a supervising app then knows this router says it, and
-	// reads an end it does not give as unknown rather than as a router that never would.
+	// reads an end it does not give as unknown rather than as a router that never would. Beside
+	// it, `terms_held`: a long-lived token Claude refused for terms its owner has not accepted,
+	// held since `since` and tried again at `next_try_at` (devyre_long_lived.go).
 	entry["sign_in"] = signIn
 }

@@ -8,11 +8,13 @@ package auth
 // was revoked or has expired, which ends its sign-in (devyreLongLivedRefusal).
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
+	log "github.com/sirupsen/logrus"
 )
 
 const (
@@ -24,11 +26,19 @@ const (
 	MetadataRevocationToken = "revocation_token"
 )
 
-// LongLived reports whether auth is a long-lived token: a Claude OAuth credential marked as a setup
-// token (SetupTokenMarked).
-func LongLived(auth *Auth) bool {
+// InferenceOnly reports whether auth is a Claude OAuth credential whose token reaches inference
+// alone (SetupTokenMarked): Claude Code reads the usage page and the profile only with
+// `user:profile`, so nothing asks them of it.
+func InferenceOnly(auth *Auth) bool {
 	return auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") &&
 		auth.AuthKind() != AuthKindAPIKey && SetupTokenMarked(auth)
+}
+
+// LongLived reports whether auth is a long-lived token: an inference-only credential with nothing
+// to refresh it. One whose answer came with a refresh token and a short life is an ordinary
+// sign-in the router renews, inference-only all the same (the attack's finding 3).
+func LongLived(auth *Auth) bool {
+	return InferenceOnly(auth) && !authHasRefreshCredential(auth)
 }
 
 // SetupTokenMarked reports whether auth's token file or attributes mark it a setup token
@@ -118,7 +128,7 @@ func devyreLongLivedRefusal(err *Error) (tokenrefresh.Kind, bool) {
 // token file keeps (MetadataSignInEnded): never tried as a passing refusal again until its tokens
 // change. It reports whether it did.
 func devyreEndLongLivedSignIn(auth *Auth, result Result, now time.Time) bool {
-	if result.Success || !LongLived(auth) || hasEndedSignIn(auth) {
+	if result.Success || !LongLived(auth) || hasEndedSignIn(auth) || sentWithAnother(auth, result) {
 		return false
 	}
 	kind, ended := devyreLongLivedRefusal(result.Error)
@@ -128,4 +138,162 @@ func devyreEndLongLivedSignIn(auth *Auth, result Result, now time.Time) bool {
 	markSignInEnded(auth, refreshOutcome{kind: kind, answer: apiAnswer(result.Error)}, now)
 	auth.devyreAPIRefused = apiRefusals{}
 	return true
+}
+
+// TokenDigest is how an executor names the access token a request carried (Error.SentWith): the
+// same digest the router keeps of a refused token, never the token.
+func TokenDigest(token string) string {
+	return tokenDigest(token)
+}
+
+// sentWithAnother reports whether result answered a request sent with another access token than
+// the one auth holds now: one a renewal or a new sign-in replaced while the request was in flight,
+// whose answer (revoked, refused) says nothing of the token the credential holds.
+func sentWithAnother(auth *Auth, result Result) bool {
+	return result.SentWith != "" && result.SentWith != tokenDigest(authAccessToken(auth))
+}
+
+// longLivedState is what the router keeps in memory of a long-lived token beyond its sign-in: since
+// when Claude has refused its account for terms its owner has not accepted (zero while not), and
+// whether its first reply was logged.
+type longLivedState struct {
+	termsSince    time.Time
+	headersLogged bool
+}
+
+// termsHold is how long a long-lived token Claude refused for its updated terms is held before a
+// request tries it again. Nothing can ask such a token whether the terms were accepted (it reads no
+// account settings), so the next request is the question: often enough that an account the person
+// put right comes back within minutes, seldom enough that the request it costs (one taken over by
+// another account at once) is no burden.
+const termsHold = 10 * time.Minute
+
+// ClaudeTermsRefusal reports whether status and message are Claude's refusal of an account until
+// its owner accepts the updated Consumer Terms (a 400 or 403, in the words Anvil reads it by).
+func ClaudeTermsRefusal(status int, message string) bool {
+	if status != http.StatusBadRequest && status != http.StatusForbidden {
+		return false
+	}
+	words := strings.ToLower(message)
+	return strings.Contains(words, "updated our consumer terms") ||
+		strings.Contains(words, "accept them in claude.ai") ||
+		strings.Contains(words, "accept the updated terms") ||
+		strings.Contains(words, "accept the updated consumer terms")
+}
+
+// devyreAccountRefusal reports whether err is a refusal of the account that made the request, never
+// the request's own fault (an executor's DevyreAccountRefusal): another credential takes it.
+func devyreAccountRefusal(err error) bool {
+	type accountRefusal interface{ DevyreAccountRefusal() bool }
+	var refused accountRefusal
+	return errors.As(err, &refused) && refused != nil && refused.DevyreAccountRefusal()
+}
+
+// TermsHeldSince is since when Claude has refused auth's account for its terms and the router holds
+// it (the listing's `terms_held`), and until when; zero times while it does not.
+func TermsHeldSince(auth *Auth) (since, until time.Time) {
+	if auth == nil || auth.devyreLongLived.termsSince.IsZero() {
+		return time.Time{}, time.Time{}
+	}
+	return auth.devyreLongLived.termsSince, auth.NextRetryAfter
+}
+
+// devyreResultForCredential is a request's result as it bears on the credential: a refusal of a
+// token the credential no longer holds (a renewal replaced it while the request was in flight)
+// holds nothing of it, as a request's own fault would not.
+func devyreResultForCredential(auth *Auth, result Result) Result {
+	if result.Success || result.Error == nil || !sentWithAnother(auth, result) {
+		return result
+	}
+	status := result.Error.StatusCode()
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return result
+	}
+	spared := cloneError(result.Error)
+	spared.Code = requestScopedErrorCode
+	result.Error = spared
+	return result
+}
+
+// devyreAfterResult applies what a request's result says of a long-lived token's account once the
+// result's own state is applied: Claude's terms refusal holds the whole credential for termsHold
+// (every model: the terms are the account's), listed as such; a request that worked lets go of it.
+// And its first reply in this run is logged with whether it carried the rate-limit headers its
+// readings come from.
+func devyreAfterResult(auth *Auth, result Result, headers http.Header, now time.Time) {
+	if !LongLived(auth) {
+		return
+	}
+	if result.Success {
+		if !auth.devyreLongLived.headersLogged {
+			auth.devyreLongLived.headersLogged = true
+			came := false
+			for name := range headers {
+				if strings.HasPrefix(strings.ToLower(name), "anthropic-ratelimit-unified-") {
+					came = true
+					break
+				}
+			}
+			logLongLivedReply(auth, came)
+		}
+		devyreReleaseTermsHold(auth, now)
+		return
+	}
+	if result.Error == nil || sentWithAnother(auth, result) || !ClaudeTermsRefusal(result.Error.StatusCode(), result.Error.Message) {
+		return
+	}
+	until := now.Add(termsHold)
+	if auth.devyreLongLived.termsSince.IsZero() {
+		auth.devyreLongLived.termsSince = now
+	}
+	held := cloneError(result.Error)
+	auth.Unavailable = true
+	auth.Status = StatusError
+	auth.StatusMessage = "terms not accepted"
+	auth.LastError = held
+	if until.After(auth.NextRetryAfter) {
+		auth.NextRetryAfter = until
+	}
+	for _, state := range auth.ModelStates {
+		if state == nil {
+			continue
+		}
+		state.Unavailable = true
+		state.Status = StatusError
+		state.LastError = cloneError(held)
+		if until.After(state.NextRetryAfter) {
+			state.NextRetryAfter = until
+		}
+	}
+}
+
+// devyreReleaseTermsHold lets go of a terms hold once a request on the credential worked: the
+// person accepted the terms.
+func devyreReleaseTermsHold(auth *Auth, now time.Time) {
+	if auth.devyreLongLived.termsSince.IsZero() {
+		return
+	}
+	auth.devyreLongLived.termsSince = time.Time{}
+	termsHeld := func(err *Error) bool { return err != nil && ClaudeTermsRefusal(err.StatusCode(), err.Message) }
+	for _, state := range auth.ModelStates {
+		if state != nil && termsHeld(state.LastError) {
+			resetModelState(state, now)
+		}
+	}
+	if termsHeld(auth.LastError) {
+		auth.LastError = nil
+		auth.StatusMessage = ""
+		auth.NextRetryAfter = time.Time{}
+	}
+	updateAggregatedAvailability(auth, now)
+	if !auth.Unavailable {
+		auth.Status = StatusActive
+	}
+}
+
+// logLongLivedReply says whether a long-lived token's first reply in this run carried the
+// rate-limit headers its readings come from: the first real one tells whether its usage can show.
+func logLongLivedReply(auth *Auth, headers bool) {
+	log.WithFields(signInLogFields(auth)).WithField("headers", headers).
+		Infof("%s: a long-lived token's first reply here; its rate-limit headers came: %t", signInName(auth), headers)
 }

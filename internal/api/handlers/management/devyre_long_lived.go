@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
 )
 
 // devyreRevocationTimeout bounds what ending one long-lived token takes, both of its revocations.
@@ -79,13 +80,20 @@ var devyreRevokeLongLived = func(ctx context.Context, h *Handler, token *devyreL
 	return service.RevokeLongLivedToken(ctx, token.index, token.accessToken, token.revocationToken)
 }
 
-// devyreEndReplacedLongLivedToken ends, in the background, the long-lived token a new sign-in of
-// the same credential replaced, unless the new sign-in kept that very token.
+// devyreReplacedTokenGrace is how long the token a new sign-in replaced is left before it is ended:
+// requests already sent with it finish first, a long turn's stream among them, and a late answer
+// about it is never the new token's anyway (the request's result names the token it carried).
+var devyreReplacedTokenGrace = 10 * time.Minute
+
+// devyreEndReplacedLongLivedToken ends, once devyreReplacedTokenGrace passed, the long-lived token
+// a new sign-in of the same credential replaced, unless the new sign-in kept that very token. A
+// router that stops before then leaves it to its year, which its log says.
 func (h *Handler) devyreEndReplacedLongLivedToken(replaced *devyreLongLivedToken, newAccessToken string) {
 	if replaced == nil || replaced.accessToken == strings.TrimSpace(newAccessToken) {
 		return
 	}
-	go h.devyreEndLongLivedToken(context.Background(), replaced)
+	log.WithField("auth_index", replaced.index).Infof("claude long-lived token: the token a new sign-in replaced is ended in %s", devyreReplacedTokenGrace)
+	time.AfterFunc(devyreReplacedTokenGrace, func() { h.devyreEndLongLivedToken(context.Background(), replaced) })
 }
 
 // devyreDeleteAuthFileByName is deleteAuthFileByName, which also ends the long-lived token the

@@ -8,12 +8,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/quotareading"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -152,6 +154,9 @@ func TestDevyreASignInEndsTheLongLivedTokenItReplaces(t *testing.T) {
 		return true
 	}
 	t.Cleanup(func() { devyreRevokeLongLived = previous })
+	grace := devyreReplacedTokenGrace
+	devyreReplacedTokenGrace = 300 * time.Millisecond
+	t.Cleanup(func() { devyreReplacedTokenGrace = grace })
 	authDir := t.TempDir()
 	name := "claude-0a1b2c3d-someone@example.com.json"
 	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, devyreLongLivedFile(t, authDir, name, map[string]any{
@@ -160,6 +165,12 @@ func TestDevyreASignInEndsTheLongLivedTokenItReplaces(t *testing.T) {
 	replaced := h.devyreLongLivedTokenOf(name)
 	h.devyreEndReplacedLongLivedToken(replaced, "devyre-test-old")
 	h.devyreEndReplacedLongLivedToken(replaced, "devyre-test-new")
+	// Not at once: requests already sent with it finish first.
+	select {
+	case token := <-asked:
+		t.Fatalf("the replaced token %q was ended at once", token.accessToken)
+	case <-time.After(100 * time.Millisecond):
+	}
 	select {
 	case token := <-asked:
 		if token.accessToken != "devyre-test-old" {
@@ -190,5 +201,59 @@ func TestDevyreTheListingSaysALongLivedToken(t *testing.T) {
 	devyreAddSignIn(entry, &coreauth.Auth{Provider: "claude", Metadata: map[string]any{"access_token": "a", "refresh_token": "r"}})
 	if _, said := entry["sign_in"].(gin.H)["long_lived"]; said {
 		t.Fatal("a four-week sign-in is listed as long-lived")
+	}
+}
+
+// The attack's finding 7: a reading another computer took reaches this computer's routing, as
+// `passed`, the newer reading of each window winning.
+func TestDevyreAPassedReadingReachesRouting(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	gin.SetMode(gin.TestMode)
+	authDir := t.TempDir()
+	name := "claude-0a1b2c3d-passed@example.com.json"
+	manager := devyreLongLivedFile(t, authDir, name, map[string]any{"type": "claude", "access_token": "a", coreauth.MetadataLongLived: true})
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+	auth, _ := manager.GetByID(name)
+	index := auth.EnsureIndex()
+	t.Cleanup(func() { quotareading.Default().Forget(name) })
+	post := func(body string) int {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/v8/management/routing/quota-readings", strings.NewReader(body))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		h.PassRoutingQuotaReading(ctx)
+		return rec.Code
+	}
+	read := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	resets := time.Now().Add(3 * time.Hour).UTC().Format(time.RFC3339)
+	if code := post(`{"auth_index":"` + index + `","windows":[{"id":"5h","used_percent":40,"resets_at":"` + resets + `","observed_at":"` + read + `"},{"id":"7d:fable","used_percent":10,"observed_at":"` + read + `"},{"id":"nope","used_percent":1,"observed_at":"` + read + `"}]}`); code != http.StatusOK {
+		t.Fatalf("pass: %d", code)
+	}
+	got := quotareading.Default().Get(name)
+	if len(got.Windows) != 2 || got.Windows[0].Source != quotareading.SourcePassed {
+		t.Fatalf("stored %+v, want the two known windows, passed", got.Windows)
+	}
+	if code := post(`{"auth_index":"nope","windows":[]}`); code != http.StatusNotFound {
+		t.Fatalf("unknown credential: %d, want 404", code)
+	}
+	if code := post(`not json`); code != http.StatusBadRequest {
+		t.Fatalf("bad body: %d, want 400", code)
+	}
+}
+
+// The listing says what the server reads of a long-lived token: inference-only, the plan its
+// profile lookup gave, and a hold for its terms.
+func TestDevyreTheListingSaysAnInferenceOnlyTokenAndItsPlan(t *testing.T) {
+	entry := gin.H{}
+	devyreAddSignIn(entry, &coreauth.Auth{Provider: "claude", Metadata: map[string]any{
+		"access_token": "a", "refresh_token": "r", "scope": "user:inference",
+		"profile_plan": map[string]any{"account": map[string]any{"has_claude_pro": true}},
+	}})
+	signIn := entry["sign_in"].(gin.H)
+	if signIn["inference_only"] != true || signIn["long_lived"] != nil || signIn["profile_plan"] == nil {
+		t.Fatalf("sign_in %v, want inference-only, renewing, with its plan", signIn)
+	}
+	if _, held := entry["terms_held"]; held {
+		t.Fatal("a token never refused for its terms is listed as held")
 	}
 }

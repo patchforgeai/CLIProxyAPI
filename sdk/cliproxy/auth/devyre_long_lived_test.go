@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
+	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 )
 
 // devyreLongLivedManager registers a long-lived Claude token that ends at ends.
@@ -202,5 +203,115 @@ func TestDevyreANewSignInTakesNoneOfALongLivedTokensKind(t *testing.T) {
 	}
 	if LongLived(target) {
 		t.Error("a four-week sign-in after a long-lived token reads as long-lived")
+	}
+}
+
+// The attack on Anvil's long-lived tokens, finding 1 (its probe): a renewal replaced a long-lived
+// token, and a request sent with the old one is answered "OAuth token has been revoked" after the
+// old one was revoked. The answer names the token the request carried (Result.SentWith, from the
+// request's context): the new token is not signed out, nor held; the same words for the token the
+// credential holds end it.
+func TestDevyreAReplacedTokensLateRefusalNeverEndsTheNewOne(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	const model = "model-a"
+	m, a := newCooldownMonotonicManager(t, model)
+	cur, _ := m.GetByID(a.ID)
+	ends := time.Now().Add(365 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	cur.Metadata = map[string]any{"access_token": "devyre-test-NEW-long-lived", MetadataLongLived: true, "expired": ends, MetadataSignInEndsAt: ends}
+	if _, err := m.Update(WithSkipPersist(context.Background()), cur); err != nil {
+		t.Fatal(err)
+	}
+	revoked := &Error{HTTPStatus: http.StatusUnauthorized, Message: `{"type":"error","error":{"type":"authentication_error","message":"OAuth token has been revoked."}}`}
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: model, Error: revoked,
+		SentWith: TokenDigest("devyre-test-OLD-long-lived")})
+	after, _ := m.GetByID(a.ID)
+	if s := SignInListedStatusOf(after, time.Now()); s.State != SignInFine {
+		t.Fatalf("after the old token's late 401: listed %q reason=%q, want fine (the new token is current)", s.State, s.Reason)
+	}
+	if hasEndedSignIn(after) || after.Unavailable || (after.ModelStates[model] != nil && after.ModelStates[model].Unavailable) {
+		t.Fatal("the old token's late refusal held the new token")
+	}
+	// Through the request's context, as the executor notes it.
+	ctx := internallogging.WithResponseHeadersHolder(context.Background())
+	internallogging.NoteSentWith(ctx, TokenDigest("devyre-test-OLD-long-lived"))
+	m.MarkResult(ctx, Result{AuthID: a.ID, Provider: a.Provider, Model: model, Error: revoked})
+	if after, _ = m.GetByID(a.ID); hasEndedSignIn(after) {
+		t.Fatal("the old token's refusal, noted in the context, ended the new sign-in")
+	}
+	// The same words for the token it holds end it.
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: model, Error: revoked,
+		SentWith: TokenDigest("devyre-test-NEW-long-lived")})
+	if after, _ = m.GetByID(a.ID); SignInListedStatusOf(after, time.Now()).State != SignInEnded {
+		t.Fatal("the current token's revocation did not end its sign-in")
+	}
+}
+
+// termsRefusal is Claude's refusal of an account whose owner has not accepted the updated terms,
+// as the Claude executor gives it for a long-lived token: the account's, never the request's.
+type termsRefusal struct{}
+
+func (termsRefusal) Error() string {
+	return `{"type":"error","error":{"type":"invalid_request_error","message":"We've updated our Consumer Terms and Privacy Policy. Please accept them in claude.ai to continue."}}`
+}
+func (termsRefusal) StatusCode() int            { return http.StatusBadRequest }
+func (termsRefusal) DevyreAccountRefusal() bool { return true }
+
+// The attack's finding 2: a long-lived account whose terms wait took turns and failed each. Now
+// another account takes the request, this one is held and listed so, a new session goes around
+// it, and a request that works lets it go.
+func TestDevyreALongLivedTokenRefusedForItsTermsIsHeldAndTheOthersServe(t *testing.T) {
+	rig := newTransientRig(t, "terms")
+	cur, _ := rig.manager.GetByID(rig.a)
+	ends := time.Now().Add(300 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	cur.Metadata = map[string]any{"access_token": "devyre-test-long-lived", MetadataLongLived: true, "expired": ends, MetadataSignInEndsAt: ends}
+	if _, err := rig.manager.Update(WithSkipPersist(context.Background()), cur); err != nil {
+		t.Fatal(err)
+	}
+	rig.bind("kept")
+	rig.executor.queue(rig.a, transientStep{err: termsRefusal{}})
+	resp, err := rig.execute(context.Background(), "kept")
+	if err != nil || !strings.Contains(string(resp.Payload), rig.b) {
+		t.Fatalf("Execute() = %s, %v; want the other account's answer", resp.Payload, err)
+	}
+	held, _ := rig.manager.GetByID(rig.a)
+	since, until := TermsHeldSince(held)
+	if since.IsZero() || until.Before(time.Now().Add(termsHold-time.Minute)) {
+		t.Fatalf("terms held since %v until %v, want held for about %v", since, until, termsHold)
+	}
+	before := len(strings.Split(rig.executor.servedBy(), ","))
+	if _, err := rig.execute(context.Background(), "new"); err != nil {
+		t.Fatal(err)
+	}
+	if served := strings.Split(rig.executor.servedBy(), ","); len(served) != before+1 || served[len(served)-1] != rig.b {
+		t.Fatalf("a new session was served by %v, want the other account alone", served[before:])
+	}
+	// A request on it that works (the person accepted the terms) lets it go.
+	rig.manager.MarkResult(context.Background(), Result{AuthID: rig.a, Provider: "claude", Model: transientTestModel, Success: true})
+	released, _ := rig.manager.GetByID(rig.a)
+	if since, _ := TermsHeldSince(released); !since.IsZero() || released.Unavailable {
+		t.Fatalf("after a request worked: held since %v, unavailable %v", since, released.Unavailable)
+	}
+}
+
+// A four-week sign-in's terms refusal stays the request's, as before: the server asks such an
+// account about its terms itself.
+func TestDevyreAFourWeekSignInsTermsRefusalHoldsNothing(t *testing.T) {
+	m, renewed := devyreRenewedManager(t, "model-a")
+	m.MarkResult(context.Background(), Result{AuthID: renewed.ID, Provider: renewed.Provider, Model: "model-a",
+		Error: &Error{HTTPStatus: http.StatusBadRequest, Message: termsRefusal{}.Error()}})
+	cur, _ := m.GetByID(renewed.ID)
+	if since, _ := TermsHeldSince(cur); !since.IsZero() {
+		t.Fatal("a four-week sign-in was held for its terms")
+	}
+}
+
+// The attack's finding 3: an inference-only token that came with a refresh token is renewed, not
+// taken for a long-lived one; it still reads no usage or profile.
+func TestDevyreAnInferenceOnlyTokenWithARefreshTokenRenews(t *testing.T) {
+	auth := &Auth{Provider: "claude", Metadata: map[string]any{"access_token": "a", "refresh_token": "r", "scope": "user:inference"}}
+	if LongLived(auth) || !InferenceOnly(auth) || !RenewsAccessToken(auth) {
+		t.Fatalf("long-lived %v, inference-only %v, renewed %v; want renewed, inference-only", LongLived(auth), InferenceOnly(auth), RenewsAccessToken(auth))
 	}
 }

@@ -160,6 +160,11 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 
 		// Exchange code for tokens using internal auth service
 		bundle, errExchange := devyreClaudeExchange(ctx, anthropicAuth, code, state, pkceCodes, redirectURI, longLived)
+		if errors.Is(errExchange, claude.ErrNoIdentity) {
+			// devyre: a long-lived sign-in that named no account saves nothing (devyre_long_lived.go).
+			SetOAuthSessionError(state, "Sign-in named no account")
+			return
+		}
 		if errExchange != nil {
 			authErr := claude.NewAuthenticationError(claude.ErrCodeExchangeFailed, errExchange)
 			log.Errorf("Failed to exchange authorization code for tokens: %v", authErr)

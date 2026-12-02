@@ -67,6 +67,10 @@ type ClaudeTokenStorage struct {
 	// kept only to end the token's grant at Anthropic when its account is removed.
 	RevocationToken string `json:"revocation_token,omitempty"`
 
+	// ProfilePlan is what a long-lived token's one profile lookup at sign-in said of the plan,
+	// where it answered: the only time such a token may read it (devyre: devyre_long_lived.go).
+	ProfilePlan map[string]any `json:"profile_plan,omitempty"`
+
 	// Metadata holds arbitrary key-value pairs injected via hooks.
 	// It is not exported to JSON directly to allow flattening during serialization.
 	Metadata map[string]any `json:"-"`

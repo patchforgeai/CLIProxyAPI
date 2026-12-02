@@ -148,7 +148,9 @@ func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (
 		return auth, nil
 	}
 	svc := claudeauth.NewClaudeAuthWithProxyURL(e.cfg, auth.ProxyURL)
-	td, err := svc.RefreshTokens(ctx, auth.SignInIndex(), refreshToken)
+	// devyre: with the scope the token was granted, where its file keeps it (an inference-only sign-in
+	// that renews: devyre_long_lived.go), never more.
+	td, err := svc.RefreshTokensWithScope(ctx, auth.SignInIndex(), refreshToken, claudeauth.ReadMetadataString(&auth.Metadata, "scope"))
 	if err != nil {
 		return nil, err
 	}

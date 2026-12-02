@@ -35,6 +35,9 @@ type ClaudeTokenData struct {
 	// RevocationToken is the refresh token a long-lived token's answer gave, if any: never spent,
 	// kept to end the token's grant when its account is removed.
 	RevocationToken string `json:"revocation_token,omitempty"`
+	// ProfilePlan is what a long-lived token's one profile lookup said of the plan, where it
+	// answered (devyre_long_lived.go profilePlanOf).
+	ProfilePlan map[string]any `json:"profile_plan,omitempty"`
 }
 
 // ClaudeAuthBundle aggregates authentication data after OAuth flow completion

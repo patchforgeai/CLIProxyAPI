@@ -391,7 +391,7 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 	var profile *OAuthProfile
 	if longLived {
 		devyreLongLivedTokenData(&tokenData, tokenResp, answeredAt)
-		profile = o.devyreLongLivedLookup(ctx, tokenResp.AccessToken)
+		profile, tokenData.ProfilePlan = o.devyreLongLivedLookup(ctx, tokenResp.AccessToken)
 	} else {
 		profile = o.inspectOAuthAccount(ctx, tokenResp.AccessToken)
 	}
@@ -407,6 +407,13 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 		}
 		if value := strings.TrimSpace(profile.Organization.Name); value != "" {
 			tokenData.OrganizationName = value
+		}
+	}
+
+	// devyre: a long-lived sign-in that named no account saves nothing (devyre_long_lived.go).
+	if longLived {
+		if errIdentity := o.devyreRequireIdentity(ctx, tokenData); errIdentity != nil {
+			return nil, errIdentity
 		}
 	}
 
@@ -426,6 +433,11 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 // tokens first (FetchOAuthProfile after), so a lookup that fails or hangs never holds them off
 // disk. account names the credential in logs: its index, which holds no address.
 func (o *ClaudeAuth) RefreshTokens(ctx context.Context, account, refreshToken string) (*ClaudeTokenData, error) {
+	// devyre: RefreshTokensWithScope (devyre_long_lived.go) asks for the scope a token was granted.
+	return o.refreshTokens(ctx, account, refreshToken, ClaudeOAuthScope)
+}
+
+func (o *ClaudeAuth) refreshTokens(ctx context.Context, account, refreshToken, scope string) (*ClaudeTokenData, error) {
 	if refreshToken == "" {
 		return nil, fmt.Errorf("refresh token is required")
 	}
@@ -441,7 +453,7 @@ func (o *ClaudeAuth) RefreshTokens(ctx context.Context, account, refreshToken st
 				"client_id":     ClientID,
 				"grant_type":    "refresh_token",
 				"refresh_token": refreshToken,
-				"scope":         ClaudeOAuthScope,
+				"scope":         scope,
 			})
 			if errMarshal != nil {
 				return nil, fmt.Errorf("failed to marshal request body: %w", errMarshal)
@@ -496,6 +508,7 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 		Scope:           bundle.TokenData.Scope,
 		SetupToken:      bundle.TokenData.LongLived,
 		RevocationToken: bundle.TokenData.RevocationToken,
+		ProfilePlan:     bundle.TokenData.ProfilePlan,
 	}
 
 	return storage

@@ -90,6 +90,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/api/handlers/management/devyre_codex_recovery_test.go` | Through `APICall` and the poller: a fresh usage response lifts a ChatGPT account's usage-limit hold; one that shows a limit reached anywhere, a cached one and a malformed one do not; a per-minute rate limit stands; another account's usage lifts nothing |
 | `internal/api/handlers/management/devyre_oauth_redirect.go` | `redirect_port` on the Claude, Codex and Antigravity OAuth starts: parsing, the refusals, and the redirect-aware authorize URL and exchange; `long_lived` on Claude's |
 | `internal/api/handlers/management/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token ended at Anthropic as the router lets go of it: a deletion (`devyreDeleteAuthFileByName`, answered `long_lived_token`) and a sign-in that replaces it (`devyreEndReplacedLongLivedToken`) |
+| `internal/api/handlers/management/devyre_passed_readings.go` | `POST /v8/management/routing/quota-readings`: a Claude credential's reading another computer took, into the quota store as `passed` |
 | `internal/api/handlers/management/devyre_oauth_redirect_test.go` | Through `StartOAuthV8`: the default redirects unchanged, the moved ones per provider, every refused value and the `is_webui` combination, a Codex exchange that uses the moved redirect, and a service that cannot move it |
 | `internal/api/handlers/management/devyre_quota_observer.go` | Idle-credential usage poller; also forgets the readings and the focus of removed credentials A long-lived Claude token is never polled. |
 | `internal/api/handlers/management/devyre_quota_observer_test.go` | Poller scheduling, min-gap, backoff and pruning tests |
@@ -115,6 +116,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/client/codex/models/devyre_account_models_test.go` | Through `BuildResponseForClient`: OpenAI's entry describes the account's model, the catalog's template wins for a model it has, and the cached templates are never written |
 | `internal/claudeaccountmodels/claudeaccountmodels.go` | The models Anthropic offers each Claude account: the store by credential (`Set`, `Get`, `Retain`), a page of Anthropic's list (`ParsePage`, `Merge`), the registry's description of a learned model (`ModelInfo`: the catalog's when it knows it, else Anthropic's name, limits, image input and effort levels), and the `Learner` hook the request paths call (`Ensure`, `Resolve`) |
 | `internal/claudeaccountmodels/claudeaccountmodels_test.go` | A page keeps only Claude models and its paging, pages merge by id, a model the catalog lacks is described by Anthropic's entry, the store reports changes and forgets removed credentials |
+| `internal/runtime/executor/devyre_claude_long_lived.go`, `devyre_claude_long_lived_test.go` | A Claude refusal notes the token its request carried (`devyreClaudeRefusal`), and a long-lived token's terms refusal is the account's (`claudeTermsRefusal`) |
 | `internal/runtime/executor/devyre_claude_account_models.go` | `ClaudeExecutor.DevyreFetchAccountModels`: one page of `GET <base>/v1/models` with the credential's token (and the OAuth beta for a subscription), proxy and TLS client |
 | `internal/runtime/executor/devyre_claude_account_models_test.go` | The request's path, paging and headers; a refusal reports its status without the body |
 | `internal/codexaccountmodels/codexaccountmodels.go` | The models OpenAI offers each Codex account: the store by credential (`Set`, `Get`, `Retain`, `Templates`), OpenAI's catalog read (`ParseCatalog`), the registry's description of a learned model (`ModelInfo`: the catalog's when it knows it), Codex version order, and the `Learner` hook the request paths call (`Ensure`, `Resolve`) |
@@ -163,7 +165,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/quotareading/helpers_test.go` | Shared test helpers |
 | `internal/quotareading/parse.go` | Shared parsing, `FromUsageBody` and `UsageSnapshot` |
 | `internal/quotareading/parse_test.go` | Parsing tests |
-| `internal/quotareading/reading.go` | Readings model: `Window`, `Kind`, `Reading` |
+| `internal/quotareading/reading.go` | Readings model: `Window`, `Kind`, `Reading`; `SourcePassed`, a reading another computer took |
 | `internal/quotareading/store.go` | Readings store: `Put`, `Replace`, `Reset`, `Effective` |
 | `internal/quotareading/store_test.go` | Store tests |
 | `internal/registry/devyre_catalog_retry.go` | `devyreRefreshLoop`: the remote model catalogs' download at start and then every interval, a failed one tried again after a minute, doubling up to the interval (`devyreCatalogRetry`) |
@@ -211,6 +213,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/auth/devyre_refresh_journal.go` | The journal of the refreshes whose answer has not reached the token file (`.devyre-refreshes`, `SetRefreshJournal`): what an ended sign-in's `cause` `answer_lost` is told by |
 | `sdk/cliproxy/auth/devyre_sign_in_test.go` | A refresh keeps the earlier end and learns none it had not kept; a new sign-in takes nothing of the old one's end |
 | `internal/logging/devyre_redact.go`, `devyre_redact_test.go` | The log's redaction ("The log names no address"): `NameCredential`, `CredentialGone`, `Redact`, `AddressesIn`; tested for each form of a name (a Windows path quoted and with forward slashes, a lower-cased ID, URL-escaped), a shared address naming neither, a credential gone keeping its label until 256 others went, a bare word, a short name and a module's version left as they are |
+| `internal/logging/devyre_sent_with.go` | Which token the last upstream request of a client request carried: `NoteSentWith`, `TakeSentWith`, kept in its response holder (`requestmeta.go` has the field) |
 | `sdk/cliproxy/auth/devyre_log_names.go`, `devyre_log_names_test.go` | The conductor's names of a credential for the log (`nameInLog`, `unnameInLog`, `logNamesOf`); tested by logging every shape of line the attack on round 5 of Anvil's convenience audit found naming a token file (the watcher's, the persist failures run for real with the path in their wrapped error, the session affinity's at debug and info, the conductor's and quota's run as written, the account models', the routing focus', service_auth's, the management auth files', the sealing's, a URL-escaped name) for three credentials named as Claude and Codex name them: no line names an address, each names its label, and a removed one's line keeps it; and an address no credential names (a deleted file's, a new sign-in's, a URL's) marked |
 | `sdk/cliproxy/auth/devyre_refresh_outcome.go` | What a failed refresh does (`applyRefreshFailure`): a sign-in the provider ended, never refreshed again and written to the token file, or one retrying by why it failed (`passingRefreshBackoff`); each change logged at info (`logSignInChange`) |
 | `sdk/cliproxy/auth/devyre_refresh_outcome_test.go` | Claude's time limit ends the sign-in at once and for a restart too; an ended sign-in serves while its access token runs, and a request's 401 sends nothing; passing failures retried in 10, 20, 40 s, 5 min or a 429's wait (the count kept across the file read again), retrying since the first, a refresh not sent changing nothing, fine again after a refresh that works; the same tokens read again keep it, a new sign-in is a new chance; every change logged; a wake holds due refreshes |
@@ -292,7 +295,7 @@ These are all the upstream files the fork edits. Each edit is a small hunk, mark
 | `sdk/cliproxy/auth/conductor_refresh.go` | `refreshAuthForRequestAtEpoch` counts itself in flight (`devyre.refreshes`) for a shutdown to wait for. `shouldRefresh`, `markRefreshPending`, `tryRefreshAfterUnauthorized` and `refreshAuthForRequestAtEpoch` (unless forced) leave an ended sign-in alone (`hasEndedSignIn`). A failed refresh goes to `applyRefreshFailure` in place of upstream's branch (and its invalid-grant backoff, `invalidGrantBackoffDuration`, which is gone); one that worked clears the sign-in state, is saved without its caller's cancellation, logs the change and then runs `followRefresh`; one whose tokens were replaced meanwhile is dropped. `shouldRefresh` never refreshes a long-lived token (`LongLived`). |
 | `sdk/cliproxy/auth/auto_refresh_loop.go` | `nextRefreshCheckAt` never schedules an ended sign-in, and puts a credential's due time its spread into the lead (`spreadLead`); `shouldRefresh` in `conductor_refresh.go` agrees. The loop notes each pass (`notePass`), and `handleDue` lets `waitForNetwork` hold due refreshes after a wake; `resetTimer` records whether the timer is armed. `nextRefreshCheckAt` never schedules a long-lived token. |
 | `sdk/cliproxy/auth/conductor_lifecycle.go` | `updateInternal`, replacing a credential with the same tokens, keeps what their refreshes said (`devyreKeepSignInState`); a refresh's update goes through `rebaseRefreshedAuth` before the registration check; a watcher's replacement holding a spent refresh token keeps the newer ones and is written (`keepUnspentTokens`). `persist` asks `admits` and records `landed` in place of upstream's watermark, which moved for every save asked for, and reports each save to `devyreNoteSave`; `authPersistLock` carries `wrote` and `known`. `Register`, `updateInternal` and `Load` give the log each credential's names (`nameInLog`), and `Remove` and a `Load` without one say it unloaded (`unnameInLog`): the log names no address. |
-| `sdk/cliproxy/auth/types.go` | `Auth` carries `devyreSignIn`, a passing refresh failure in memory. |
+| `sdk/cliproxy/auth/types.go` | `Auth` carries `devyreSignIn`, a passing refresh failure in memory. `devyreLongLived`: a long-lived token's terms hold and first reply, in memory. |
 | `sdk/cliproxy/auth/conductor_refresh_disabled_test.go`, `conductor_scheduler_refresh_test.go` | An invalid grant, or (for another provider's refresh, read by its text) a 401 at the token endpoint, ends the sign-in instead of being retried with a backoff. |
 | `sdk/cliproxy/auth/auto_refresh_loop_test.go` | The due times of a provider's lead include the credential's spread. |
 | `internal/auth/meta/meta.go` | `SaveTokenToFile` reads the old file through `authseal.ReadFile` and writes through `authseal.WriteFile` in place of its own temporary file and rename. |
@@ -300,7 +303,7 @@ These are all the upstream files the fork edits. Each edit is a small hunk, mark
 | `internal/api/handlers/management/handler.go` | Two hunks: `Middleware()` asks `devyreTailnetAuthorize` first and skips the key for a trusted request, and the missing-key branch of `AuthenticateManagementKey` no longer calls `fail()`, so only a wrong key counts toward the ban (RESP's commands before `AUTH`, which ask with an empty key only to learn whether the IP is banned, included). |
 | `internal/api/server.go` | Starts the quota observer once, right after the management handler is created, and the line after it loads the focus (`devyreLoadRoutingFocus`). One line adds `devyreTailnetContext` to the engine, so the proxy API's keyless check reads the live config. One `if`, after the keep-alive setup, registers the lifeline's `/keep-alive` (`devyreEnableKeepAliveProbe`), and the line after it keeps the listen report. The `devyre` field (`devyreServerState`) holds the fork's own server settings. `Start` calls `devyreReportListen` twice: when `net.Listen` fails, and right before the first connection is accepted. |
 | `internal/api/server_management.go` | `serveManagementControlPanel` calls `devyreDenyFraming`, and once the control panel is known to be enabled it answers through `devyreServePanel` and returns, so upstream's file-or-download path after it never runs. |
-| `internal/api/server_management_v8.go` | Three lines register `GET /v8/management/routing/quota-readings`, `/v8/management/routing/focus` (`devyreRegisterRoutingFocus`, its `GET`, `PUT` and `DELETE`) and `GET /v8/management/auth/session`. |
+| `internal/api/server_management_v8.go` | Three lines register `GET /v8/management/routing/quota-readings`, `/v8/management/routing/focus` (`devyreRegisterRoutingFocus`, its `GET`, `PUT` and `DELETE`) and `GET /v8/management/auth/session`. One more registers `POST /routing/quota-readings` (`PassRoutingQuotaReading`, devyre_passed_readings.go). |
 | `internal/api/server_middleware.go` | Two hunks: `accessAuthMiddleware` falls back to `devyreKeylessProxyAccess` after the API keys fail with a 401, and `serveExampleAPIKeyWarningPage` calls `devyreDenyFraming`. |
 | `internal/api/server_options.go` | The `devyreKeepAliveProbe` and `devyreListenReport` fields that `WithDevyreKeepAliveProbe` and `WithDevyreListenReport` set. |
 | `internal/api/server_routes.go` | `AttachWebsocketRoute` uses `devyreKeyOnlyAuthMiddleware`, so `/v1/ws` is never keyless. |
@@ -314,11 +317,11 @@ These are all the upstream files the fork edits. Each edit is a small hunk, mark
 | `internal/managementasset/updater.go` | `defaultManagementReleaseURL` and `defaultManagementFallbackURL` point at the panel fork's releases; never restore `cpamc.router-for.me`. `StartAutoUpdater` returns through `devyreSkipAutoUpdater` (which logs the panel served) and `EnsureLatestManagementHTML` through `devyreRefuseDownload`, so no updater starts and nothing is downloaded, whoever calls them. |
 | `internal/pluginhost/auth_callbacks.go` | The auth-file listing, `authPhysicalJSONByIndex` and `buildAuthFromFileData` read through `authseal.ReadFile`, `saveAuthFile` writes through `authseal.WriteFile`. |
 | `internal/pluginhost/auth_provider.go` | `pluginTokenStorageFileCurrent` reads through `authseal.ReadFile`, and `atomicWriteFile` writes through `authseal.WriteFile`. |
-| `internal/runtime/executor/claude_executor_execute.go` | Passes `e.cfg` to `resolveClaudeMCPAliasOptions`. |
+| `internal/runtime/executor/claude_executor_execute.go` | Passes `e.cfg` to `resolveClaudeMCPAliasOptions`. Each Claude upstream refusal goes through `devyreClaudeRefusal` (devyre_claude_long_lived.go). |
 | `internal/runtime/executor/claude_executor_request.go` | `resolveClaudeMCPAliasOptions` takes the config and returns its `devyreClaudeMCPAliasSecret` first, when one is set. |
-| `internal/runtime/executor/claude_executor_stream.go` | Passes `e.cfg` to `resolveClaudeMCPAliasOptions`. |
+| `internal/runtime/executor/claude_executor_stream.go` | Passes `e.cfg` to `resolveClaudeMCPAliasOptions`. Each Claude upstream refusal goes through `devyreClaudeRefusal` (devyre_claude_long_lived.go). |
 | `internal/runtime/executor/claude_executor_test.go` | `TestResolveClaudeMCPAliasOptions` passes a nil config to `resolveClaudeMCPAliasOptions`. |
-| `internal/runtime/executor/claude_executor_tokens.go` | Passes `e.cfg` to `resolveClaudeMCPAliasOptions`. |
+| `internal/runtime/executor/claude_executor_tokens.go` | Passes `e.cfg` to `resolveClaudeMCPAliasOptions`. Each Claude upstream refusal goes through `devyreClaudeRefusal` (devyre_claude_long_lived.go). |
 | `internal/runtime/executor/antigravity_executor_execute.go`, `antigravity_executor_stream.go`, `antigravity_executor_tokens.go` | `Execute`, `ExecuteStream` and `CountTokens` begin with `devyreAntigravityAccountModel`. |
 | `internal/runtime/executor/helps/claude_diagnostics.go` | `claudeDiagnosticsState` carries `devyrePersistence`, and `BeginClaudeContinuity`, `PinClaudeSessionDate` (when it pins) and `CommitClaudeContinuity` end their change with `devyreContinuityChangedLocked()`, so every change to the continuity schedules a save. |
 | `internal/runtime/executor/helps/claude_ratelimit.go` | `isOverageOrFableOnlyRejection` answers yes, right after its shared-window check, for a rejection `devyreModelAllowanceRejection` reads as the model's own (`devyre_claude_model_allowance.go`): it is then neither credential-wide nor given the allowance's long deadline. |
@@ -339,8 +342,8 @@ These are all the upstream files the fork edits. Each edit is a small hunk, mark
 | `sdk/api/handlers/openai/openai_responses_websocket_forward.go` | `forwardResponsesWebsocket` ends a response on `response.incomplete` as on `response.completed`, so an interrupted response no longer closes the client socket. `shouldExposeResponsesUpstreamError` exposes the router's own unroutable model answer (`handlers.IsUnroutableModel`). |
 | `sdk/auth/filestore.go` | `Save` reads and writes a metadata-only auth through `authseal` (a sealed file it cannot open is replaced like a missing one), and `readAuthFiles` reads through `authseal.ReadFile`. |
 | `sdk/auth/manager.go` | `Login` reads the existing file through `authseal.ReadFile`. |
-| `sdk/cliproxy/auth/conductor.go` | The `devyre` field (`devyreManagerState`) on `Manager`. `RefreshFollower`: an executor's work once a refresh's tokens are saved. |
-| `sdk/cliproxy/auth/conductor_cooldown.go` | `MarkResult` hands each result to `devyreSoftTransient` right after the result policy; when that keeps a transient failure soft, it has recorded the failure and `MarkResult` returns. After it has applied a result, one line hands the credential as it left it to `devyreLogQuotaHold` (`devyre_quota_log.go`). |
+| `sdk/cliproxy/auth/conductor.go` | The `devyre` field (`devyreManagerState`) on `Manager`. `RefreshFollower`: an executor's work once a refresh's tokens are saved. `Result.SentWith`: the digest of the token the request carried. |
+| `sdk/cliproxy/auth/conductor_cooldown.go` | `MarkResult` hands each result to `devyreSoftTransient` right after the result policy; when that keeps a transient failure soft, it has recorded the failure and `MarkResult` returns. After it has applied a result, one line hands the credential as it left it to `devyreLogQuotaHold` (`devyre_quota_log.go`). `MarkResult` takes the request's `SentWith` from its context, spares a replaced token's refusal (`devyreResultForCredential`) and applies a long-lived token's terms hold (`devyreAfterResult`); `isRequestInvalidError` never takes an account's refusal (`devyreAccountRefusal`) for the request's. |
 | `sdk/cliproxy/auth/conductor_execution.go` | `executeMixedOnce` and `executeCountMixedOnce` hand a failed attempt to `devyreRetryTransient` right after the 401 refresh, and return when the request ended during its wait. Where they and `executeStreamMixedOnce` end a request with its last error once no credential is left to try, outside Home's rounds, `devyreLimitOverSignIn` may end it as the limit instead (`devyre_limit_refusal.go`). |
 | `sdk/cliproxy/auth/conductor_selection.go` | `availableAuthsForRouteModelWithPriorityMode` refuses with the model cooldown when `devyreLimitOf` says the candidates are held for a limit beside ones out until someone acts, in place of upstream's "every candidate cools down", which also drops its count of cooling candidates (`devyre_limit_refusal.go`). |
 | `sdk/cliproxy/auth/conductor_stream.go` | `executeStreamWithModelPool` takes a `devyreTransientRetry` budget per attempt and hands a failed start to `retryStart` and a failed bootstrap to `retryBootstrap`, each right after the 401 refresh. |
@@ -481,11 +484,33 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   in the token file as any ended sign-in.
 - The idle poller never reads its usage: Claude Code reads the usage (and the profile) only with
   `user:profile`. Its readings are its replies' headers.
+- A refusal of a token the credential no longer holds (a renewal replaced it while the request was
+  in flight) is never the credential's: the Claude executor notes in the request's context which
+  token each refused request carried (`devyreClaudeRefusal`, `logging.NoteSentWith`), `MarkResult`
+  takes it as `Result.SentWith`, and only the current token's refusal ends, counts or holds
+  anything. The token a new sign-in replaced is revoked ten minutes later, once the requests sent
+  with it are done.
+- Claude's refusal of a long-lived token's account until its owner accepts the updated terms (a
+  400) is the account's, not the request's (`claudeTermsRefusal`): another credential takes the
+  request, and the router holds this one ten minutes at a time (`termsHold`), listed as
+  `terms_held` with since when and its next try, until a request on it works. A four-week
+  sign-in's stays the request's: Anvil asks such an account about its terms itself.
+- The answer decides the kind: a short life (under 30 days) with a refresh token is an ordinary
+  sign-in that renews, asking for its granted scope (`RefreshTokensWithScope`), inference-only all
+  the same (`InferenceOnly`: never polled, listed `inference_only`). An answer and a profile that
+  name no account (its id and address) save nothing and fail the sign-in ("Sign-in named no
+  account"), the token revoked.
+- What the one profile lookup says of the plan is kept (`profile_plan`) and listed.
+- `POST /v8/management/routing/quota-readings` takes a reading another computer took of the same
+  account (`passed`), which the supervising app also passes again after a restart: the newer reading
+  of each window wins, so every computer routes on the account's freshest. The first reply of a
+  long-lived token in a run logs whether its rate-limit headers came.
 - `DELETE /v8/management/credentials?name=` of one asks `platform.claude.com/v1/oauth/token/revoke`
   (RFC 7009, where Claude Code's sign-out sends its refresh token; the body in that order:
   `token`, `token_type_hint`, `client_id`) for the kept refresh token and the token itself, five
-  seconds at most, and answers `long_lived_token`: `ended` where an answer was 200, `left`
-  otherwise. A new sign-in of the same file ends the token it replaces, in the background. Claude
+  seconds at most, and answers `long_lived_token`: `ended` where a revocation answered 200 and the
+  models list asked with the token afterwards was refused (a 200 alone proves nothing: RFC 7009
+  answers it for a token it holds invalid too), `left` otherwise. Claude
   Code never revokes a long-lived token itself (2.1.334 names `claude.ai/settings/claude-code` for
   it), so whether this ends one is known at the first real removal, from its log line
   (`revocation answered`, with each status).

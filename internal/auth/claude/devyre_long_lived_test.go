@@ -120,40 +120,145 @@ func TestDevyreALongLivedAnswerWithoutALifeIsTheYearAsked(t *testing.T) {
 	}
 }
 
-// Ending a long-lived token asks Claude's revocation endpoint for its grant and the token, in
-// the shape Claude Code's sign-out sends, and says whether an answer said one ended.
-func TestDevyreALongLivedTokenIsRevokedAsClaudeCodeRevokes(t *testing.T) {
+// Ending a long-lived token asks Claude's revocation endpoint for its grant and the token, in the
+// shape Claude Code's sign-out sends. A 200 proves nothing (the attack's finding 5): the token is
+// ended only when the models list asked with it afterwards is refused.
+func TestDevyreALongLivedTokenIsRevokedAsClaudeCodeRevokesAndProvedEnded(t *testing.T) {
 	type sent struct{ hint, token, body string }
 	var asked []sent
+	var proofs []string
 	answer := map[string]int{"refresh_token": http.StatusOK, "access_token": http.StatusBadRequest}
+	modelsAnswer := http.StatusUnauthorized
 	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.String() != RevokeURL || req.Method != http.MethodPost || req.Header.Get("Content-Type") != "application/json" {
-			t.Fatalf("unexpected %s %s", req.Method, req.URL)
+		switch {
+		case req.URL.String() == ModelsURL && req.Method == http.MethodGet:
+			proofs = append(proofs, req.Header.Get("Authorization"))
+			return &http.Response{StatusCode: modelsAnswer, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
+		case req.URL.String() == RevokeURL && req.Method == http.MethodPost && req.Header.Get("Content-Type") == "application/json":
+			raw, _ := io.ReadAll(req.Body)
+			var request revokeRequest
+			_ = json.Unmarshal(raw, &request)
+			asked = append(asked, sent{request.TokenTypeHint, request.Token, string(raw)})
+			return &http.Response{StatusCode: answer[request.TokenTypeHint], Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
 		}
-		raw, _ := io.ReadAll(req.Body)
-		var request revokeRequest
-		_ = json.Unmarshal(raw, &request)
-		asked = append(asked, sent{request.TokenTypeHint, request.Token, string(raw)})
-		return &http.Response{StatusCode: answer[request.TokenTypeHint], Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
+		t.Fatalf("unexpected %s %s", req.Method, req.URL)
+		return nil, nil
 	})}}
 	if !auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", "devyre-test-grant") {
-		t.Fatal("a grant revoked reads as not ended")
+		t.Fatal("a grant revoked, the token refused after it, reads as not ended")
 	}
 	want := `{"token":"devyre-test-grant","token_type_hint":"refresh_token","client_id":"` + ClientID + `"}`
 	if len(asked) != 2 || asked[0].body != want || asked[1].hint != "access_token" || asked[1].token != "devyre-test-long-lived" {
 		t.Fatalf("revocations %+v, want the grant's (%s) then the token's", asked, want)
 	}
-	asked = nil
+	if len(proofs) != 1 || proofs[0] != "Bearer devyre-test-long-lived" {
+		t.Fatalf("proofs %v, want one models list asked with the token", proofs)
+	}
+	// A 200 and a token that still works: left.
+	modelsAnswer = http.StatusOK
+	if auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", "devyre-test-grant") {
+		t.Fatal("a token that still works after its revocation reads as ended")
+	}
+	// No 200 at all: left, and nothing asked with the token.
+	asked, proofs = nil, nil
 	if auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", "") {
 		t.Fatal("a refused revocation reads as ended")
 	}
-	if len(asked) != 1 || asked[0].hint != "access_token" {
-		t.Fatalf("revocations %+v, want the token's alone", asked)
+	if len(asked) != 1 || asked[0].hint != "access_token" || len(proofs) != 0 {
+		t.Fatalf("revocations %+v, proofs %v; want the token's revocation alone", asked, proofs)
 	}
 	offline := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("no network")
 	})}}
 	if offline.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", "devyre-test-grant") {
 		t.Fatal("no answer reads as ended")
+	}
+}
+
+// The attack's finding 3 (its probe): an answer that ignored the life asked for, with a refresh
+// token, is a sign-in that renews, with the scope it was granted.
+func TestDevyreAShortLifeAnswerWithARefreshTokenRenews(t *testing.T) {
+	var refreshBody []byte
+	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case TokenURL:
+			body, _ := io.ReadAll(req.Body)
+			if strings.Contains(string(body), `"grant_type":"refresh_token"`) {
+				refreshBody = body
+				return jsonResponse(req, `{"access_token":"devyre-test-short-2","refresh_token":"devyre-test-refresh-2","expires_in":28800}`), nil
+			}
+			return jsonResponse(req, `{"access_token":"devyre-test-short","refresh_token":"devyre-test-refresh","expires_in":28800,
+				"scope":"user:inference","token_type":"Bearer",
+				"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email_address":"user@example.com"},
+				"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Example Org"}}`), nil
+		default:
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
+		}
+	})}}
+	bundle, err := auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := bundle.TokenData
+	expires, _ := time.Parse(time.RFC3339, d.Expire)
+	if d.LongLived || d.RefreshToken != "devyre-test-refresh" || d.RevocationToken != "" || d.Scope != "user:inference" || time.Until(expires) > 9*time.Hour {
+		t.Fatalf("short life: %+v, want a renewing sign-in that keeps its refresh token and scope", d)
+	}
+	saved, _ := json.Marshal(auth.CreateTokenStorage(bundle))
+	if strings.Contains(string(saved), "setup_token") || !strings.Contains(string(saved), `"refresh_token":"devyre-test-refresh"`) {
+		t.Fatalf("token file %s, want no long-lived mark and the refresh token", saved)
+	}
+	tokenrefresh.Reset()
+	if _, err := auth.RefreshTokensWithScope(context.Background(), "idx", d.RefreshToken, d.Scope); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(refreshBody), `"scope":"user:inference"`) {
+		t.Fatalf("refresh body %s, want the scope it was granted", refreshBody)
+	}
+}
+
+// The attack's finding 4 (its probe): an answer that names no account, the profile refused, saves
+// nothing: the sign-in fails, and the token it gave is revoked.
+func TestDevyreALongLivedSignInThatNamesNoAccountSavesNothing(t *testing.T) {
+	var revoked []string
+	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case TokenURL:
+			return jsonResponse(req, `{"access_token":"devyre-test-long","expires_in":31536000,"scope":"user:inference","token_type":"Bearer"}`), nil
+		case RevokeURL:
+			raw, _ := io.ReadAll(req.Body)
+			revoked = append(revoked, string(raw))
+			return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
+		}
+	})}}
+	bundle, err := auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
+	if !errors.Is(err, ErrNoIdentity) || bundle != nil {
+		t.Fatalf("exchange: %v, %v; want ErrNoIdentity and nothing", bundle, err)
+	}
+	if len(revoked) != 1 || !strings.Contains(revoked[0], "devyre-test-long") {
+		t.Fatalf("revoked %v, want the token it gave", revoked)
+	}
+}
+
+// The attack's nit: a plan the one profile lookup answers is kept, in the profile's own shape.
+func TestDevyreAPlanTheProfileAnswersIsKept(t *testing.T) {
+	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == TokenURL {
+			return jsonResponse(req, `{"access_token":"devyre-test-long","expires_in":31536000,"scope":"user:inference",
+				"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email_address":"user@example.com"}}`), nil
+		}
+		return jsonResponse(req, `{"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email":"user@example.com","has_claude_max":true,"display_name":"Someone"},
+			"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x","subscription_status":"active","billing_type":"stripe"}}`), nil
+	})}}
+	bundle, err := auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, _ := json.Marshal(bundle.TokenData.ProfilePlan)
+	want := `{"account":{"has_claude_max":true},"organization":{"organization_type":"claude_max","rate_limit_tier":"default_claude_max_20x","subscription_status":"active"}}`
+	if string(plan) != want {
+		t.Fatalf("plan kept %s, want %s", plan, want)
 	}
 }

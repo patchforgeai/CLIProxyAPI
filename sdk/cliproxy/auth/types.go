@@ -113,6 +113,8 @@ type Auth struct {
 	// devyre: the tries in a row whose access token the provider's API refused (devyre_sign_in.go
 	// apiRefusals), in memory.
 	devyreAPIRefused apiRefusals
+	// devyre: a long-lived token's terms hold and first reply (devyre_long_lived.go), in memory.
+	devyreLongLived longLivedState
 }
 
 const (

@@ -211,9 +211,12 @@ func devyreNoteAPIRefusal(auth *Auth, result Result, now time.Time) {
 	}
 	if result.Success {
 		auth.devyreAPIRefused = apiRefusals{}
+		auth.devyreLongLived.termsSince = time.Time{}
 		return
 	}
-	if devyreEndLongLivedSignIn(auth, result, now) || !apiRefused(result.Error) {
+	// A refusal of a token the credential no longer holds (a renewal replaced it while the request
+	// was in flight) is no refusal of the one it holds.
+	if devyreEndLongLivedSignIn(auth, result, now) || !apiRefused(result.Error) || sentWithAnother(auth, result) {
 		return
 	}
 	token := tokenDigest(authAccessToken(auth))
@@ -422,6 +425,9 @@ func devyreKeepSignInState(existing, replacement *Auth) {
 	}
 	if replacement.devyreAPIRefused.count == 0 {
 		replacement.devyreAPIRefused = existing.devyreAPIRefused
+	}
+	if replacement.devyreLongLived == (longLivedState{}) {
+		replacement.devyreLongLived = existing.devyreLongLived
 	}
 	if hasUnauthorizedAuthFailure(existing) && !hasUnauthorizedAuthFailure(replacement) {
 		replacement.Unavailable = existing.Unavailable

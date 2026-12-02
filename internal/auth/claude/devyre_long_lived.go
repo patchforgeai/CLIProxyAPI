@@ -19,6 +19,7 @@ package claude
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -37,8 +38,22 @@ const (
 	// sends its refresh token.
 	RevokeURL = "https://platform.claude.com/v1/oauth/token/revoke"
 
+	// ModelsURL is what proves a revoked token ended: the cheapest request a token can make, the
+	// models list, which Claude refuses (401) for a token it no longer takes.
+	ModelsURL = "https://api.anthropic.com/v1/models?limit=1"
+
 	revokeTimeout = 5 * time.Second
+
+	// longLivedAtLeast is the shortest life a long-lived token's answer may give and still be kept
+	// as one: an answer with a shorter life and a refresh token is an ordinary sign-in, renewed by
+	// its refresh token as any other (Anthropic ignored or capped the life asked for).
+	longLivedAtLeast = 30 * 24 * time.Hour
 )
+
+// ErrNoIdentity is a long-lived sign-in whose answer, and the profile lookup after it, named no
+// account: nothing is saved (a credential with no identity would be filed as `claude-.json`, and
+// the next such sign-in would take it for itself).
+var ErrNoIdentity = errors.New("the sign-in named no account")
 
 // GenerateLongLivedAuthURL is GenerateAuthURL for a long-lived token: its scope alone, and the
 // redirect the caller answers on (RedirectURI when empty). The token exchange is
@@ -62,9 +77,22 @@ func (o *ClaudeAuth) ExchangeCodeForLongLivedToken(ctx context.Context, code, st
 // devyreLongLivedTokenData makes the token data of an exchange a long-lived token's: the token
 // ends when its answer says (the life asked for where it says none, as Claude Code shows it), and
 // that is the sign-in's end too; a refresh token the answer gave is kept for revoking alone. The
-// router logs what the answer gave, never a token.
+// answer decides the kind: one whose life is shorter than longLivedAtLeast and which carries a
+// refresh token stays an ordinary sign-in, renewed with its granted scope. The router logs what the
+// answer gave, never a token.
 func devyreLongLivedTokenData(data *ClaudeTokenData, answer tokenResponse, answeredAt time.Time) {
 	life := int64(answer.ExpiresIn)
+	data.Scope = strings.TrimSpace(answer.Scope)
+	if data.Scope == "" {
+		data.Scope = LongLivedScope
+	}
+	if life > 0 && time.Duration(life)*time.Second < longLivedAtLeast && data.RefreshToken != "" {
+		log.WithFields(log.Fields{
+			"life_hours": life / 3600,
+			"scope":      data.Scope,
+		}).Info("claude long-lived token not given: the answer's life is short and it carries a refresh token; kept as a sign-in that renews")
+		return
+	}
 	if life <= 0 {
 		life = LongLivedExpiresIn
 	}
@@ -74,10 +102,6 @@ func devyreLongLivedTokenData(data *ClaudeTokenData, answer tokenResponse, answe
 	data.RefreshTokenExpiresAt = tokenrefresh.FormatEnd(ends)
 	data.RevocationToken = data.RefreshToken
 	data.RefreshToken = ""
-	data.Scope = strings.TrimSpace(answer.Scope)
-	if data.Scope == "" {
-		data.Scope = LongLivedScope
-	}
 	log.WithFields(log.Fields{
 		"ends_at":               tokenrefresh.FormatEnd(ends),
 		"life_days":             life / 86400,
@@ -93,16 +117,76 @@ func devyreLongLivedTokenData(data *ClaudeTokenData, answer tokenResponse, answe
 // devyreLongLivedLookup replays what Claude Code's setup-token does after its exchange: one
 // profile lookup with the new token, which an inference-only token may be refused (its own reads
 // of the profile and the usage ask for `user:profile` first). Its identity wins where it answers,
-// as a login's does; a refusal costs nothing, the identity being the token answer's. Whether it
+// as a login's does, and what it says of the plan is kept (profilePlanOf): the only time such a
+// token may read it. A refusal costs nothing, the identity being the token answer's. Whether it
 // answered is logged, which the first real sign-in tells.
-func (o *ClaudeAuth) devyreLongLivedLookup(ctx context.Context, accessToken string) *OAuthProfile {
-	profile, errProfile := o.FetchOAuthProfile(ctx, accessToken)
-	if errProfile != nil {
-		log.Infof("claude long-lived token: the profile lookup was not answered: %v", errProfile)
-		return nil
+func (o *ClaudeAuth) devyreLongLivedLookup(ctx context.Context, accessToken string) (*OAuthProfile, map[string]any) {
+	body, errFetch := o.fetchOAuthControlPlaneJSON(ctx, ProfileURL, accessToken, "profile")
+	var profile OAuthProfile
+	if errFetch == nil {
+		errFetch = json.Unmarshal(body, &profile)
+	}
+	if errFetch != nil {
+		log.Infof("claude long-lived token: the profile lookup was not answered: %v", errFetch)
+		return nil, nil
 	}
 	log.Info("claude long-lived token: the profile lookup answered")
-	return profile
+	return &profile, profilePlanOf(body)
+}
+
+// profilePlanOf is what a profile body says of the plan, in its own shape (what Anvil reads a plan
+// from: the organization's type, subscription status, rate-limit tier and plan name, and whether
+// the account has Max or Pro); nil when it says none of it.
+func profilePlanOf(body []byte) map[string]any {
+	var raw struct {
+		Organization map[string]any `json:"organization"`
+		Account      map[string]any `json:"account"`
+	}
+	if json.Unmarshal(body, &raw) != nil {
+		return nil
+	}
+	pick := func(from map[string]any, keys ...string) map[string]any {
+		kept := map[string]any{}
+		for _, key := range keys {
+			if value, ok := from[key]; ok && value != nil {
+				kept[key] = value
+			}
+		}
+		return kept
+	}
+	organization := pick(raw.Organization, "organization_type", "subscription_status", "rate_limit_tier", "plan_display_name")
+	account := pick(raw.Account, "has_claude_max", "has_claude_pro")
+	if len(organization) == 0 && len(account) == 0 {
+		return nil
+	}
+	return map[string]any{"organization": organization, "account": account}
+}
+
+// devyreRequireIdentity refuses a long-lived sign-in that named no account: its account's id and
+// address, from the answer or the profile. The token it gave is revoked, never kept.
+func (o *ClaudeAuth) devyreRequireIdentity(ctx context.Context, data ClaudeTokenData) error {
+	if strings.TrimSpace(data.AccountUUID) != "" && strings.TrimSpace(data.Email) != "" {
+		return nil
+	}
+	log.WithFields(log.Fields{
+		"account_answered": strings.TrimSpace(data.AccountUUID) != "",
+		"address_answered": strings.TrimSpace(data.Email) != "",
+	}).Warn("claude long-lived token: the sign-in named no account; nothing is kept")
+	grant := data.RevocationToken
+	if grant == "" {
+		grant = data.RefreshToken
+	}
+	o.RevokeLongLivedToken(ctx, "", data.AccessToken, grant)
+	return ErrNoIdentity
+}
+
+// RefreshTokensWithScope is RefreshTokens asking for the scope the token was granted: an
+// inference-only sign-in that renews (a short life's answer) asks for that scope, never more.
+func (o *ClaudeAuth) RefreshTokensWithScope(ctx context.Context, account, refreshToken, scope string) (*ClaudeTokenData, error) {
+	if strings.TrimSpace(scope) == "" {
+		scope = ClaudeOAuthScope
+	}
+	return o.refreshTokens(ctx, account, refreshToken, scope)
 }
 
 // revokeRequest is a revocation's body, in the key order Claude Code's sign-out sends.
@@ -114,19 +198,54 @@ type revokeRequest struct {
 
 // RevokeLongLivedToken asks Claude to end a long-lived token, as a removal of its account does:
 // its grant's refresh token where its answer gave one (what Claude Code's own sign-out sends, which
-// RFC 7009 has end the access tokens of that grant too), and the token itself. It reports whether
-// an answer said one ended (200, which RFC 7009 gives a token it revoked, and one it holds invalid
-// already). Each answer's status is logged, never a token. Claude Code never revokes a long-lived
-// token itself: it points the person at claude.ai's settings for Claude Code (2.1.326 and later).
+// RFC 7009 has end the access tokens of that grant too), and the token itself. A 200 proves
+// nothing (RFC 7009 gives one for a token the server holds invalid, and maybe for one it does not
+// revoke at all), so it reports the token ended only when, after a 200, one models list asked with
+// it is refused (401 or 403). Each answer's status is logged, never a token. Claude Code never
+// revokes a long-lived token itself: it points the person at claude.ai's settings for Claude Code
+// (2.1.326 and later).
 func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessToken, revocationToken string) bool {
-	ended := false
+	answered := false
 	if revocationToken != "" && o.revoke(ctx, account, revocationToken, "refresh_token") == http.StatusOK {
-		ended = true
+		answered = true
 	}
 	if accessToken != "" && o.revoke(ctx, account, accessToken, "access_token") == http.StatusOK {
-		ended = true
+		answered = true
 	}
+	if !answered || accessToken == "" {
+		return false
+	}
+	status := o.tokenAnswer(ctx, accessToken)
+	ended := status == http.StatusUnauthorized || status == http.StatusForbidden
+	log.WithFields(log.Fields{"auth_index": account, "status": status, "ended": ended}).
+		Info("claude long-lived token: asked with the token after its revocation")
 	return ended
+}
+
+// tokenAnswer asks for the models list with token and returns the answer's status, 0 when none
+// came.
+func (o *ClaudeAuth) tokenAnswer(ctx context.Context, token string) int {
+	if o == nil || o.httpClient == nil {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(ctx, revokeTimeout)
+	defer cancel()
+	req, errRequest := http.NewRequestWithContext(ctx, http.MethodGet, ModelsURL, nil)
+	if errRequest != nil {
+		return 0
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Anthropic-Version", "2023-06-01")
+	req.Header.Set("Anthropic-Beta", "oauth-2025-04-20")
+	req.Header.Set("Accept", "application/json")
+	resp, errDo := o.httpClient.Do(req)
+	if errDo != nil {
+		return 0
+	}
+	if errClose := resp.Body.Close(); errClose != nil {
+		log.Errorf("failed to close the models list's answer: %v", errClose)
+	}
+	return resp.StatusCode
 }
 
 // revoke sends one revocation and returns its answer's status, 0 when none came.

@@ -79,6 +79,10 @@ type Result struct {
 	// observed watermark. Count-tokens requests reuse the credential but are not
 	// generation traffic; their response headers are not a generation snapshot.
 	SkipQuotaObservation bool
+	// SentWith is the digest of the access token the request carried (devyre: devyre_long_lived.go),
+	// where the executor noted it in the request's context: an answer about a token the credential
+	// no longer holds is not the credential's. MarkResult takes it from the context when unset.
+	SentWith string
 }
 
 // Selector chooses an auth candidate for execution.
