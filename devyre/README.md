@@ -478,7 +478,11 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   `nextRefreshCheckAt`, a wake's routes); past its end it is listed `ended` at its time limit.
 - Its 401 is read as a refreshed token's: a passing refusal (`keepsSignIn`), retrying while held,
   refusing once the API refused it at two tries in a row at least ten minutes apart (the same
-  token), cleared by a request that works. Only the API's words that it ended or was revoked end
+  token), cleared by a request that works. Since when the API has refused it is kept in its file
+  (`api_refused_since`, `devyreNoteAPIRefusal`), so after a restart, which forgets the tries
+  counted in memory, the listing still says refusing since then
+  (`SignInListedStatusAcrossRestarts`) and its next refusal counts from then; routing tries it as
+  before, and a request that works clears it. Only the API's words that it ended or was revoked end
   it (`devyreLongLivedRefusal`, a 401 or a 403, as Claude Code classes its server's denials:
   "OAuth token has been revoked", "OAuth access token has been revoked", "OAuth token has
   expired", an organization's or workspace's access revoked, the application deactivated), kept

@@ -32,6 +32,11 @@ const (
 	// MetadataReplacedTokenLeft is when a replaced token's revocation could not be proved, so it
 	// works until it is ended on claude.ai: listed for 30 days (`replaced_token_left`).
 	MetadataReplacedTokenLeft = "replaced_token_left"
+	// MetadataAPIRefusedSince is since when the provider's API has refused the credential's token,
+	// kept in its file (devyre_sign_in.go, devyreNoteAPIRefusal) so a restart, which forgets the
+	// refusals counted in memory, still lists it refused since then; cleared by a request that
+	// works. A sign-in's own: never merged into the next one.
+	MetadataAPIRefusedSince = "api_refused_since"
 )
 
 // InferenceOnly reports whether auth is a Claude OAuth credential whose token reaches inference

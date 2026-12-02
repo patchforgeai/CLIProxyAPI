@@ -190,7 +190,8 @@ const (
 // apiRefusals is a credential's tries in a row whose access token the provider's API refused: the
 // digest of the last token refused, when, how many tries, since when, the API's answer, and whether
 // the last refusal held the credential as a whole (not one model of it). In memory: a restart
-// tries the credential afresh.
+// tries the credential afresh, though since when it was refused is kept in its file
+// (MetadataAPIRefusedSince) for the listing (SignInListedStatusAcrossRestarts).
 type apiRefusals struct {
 	token  string
 	at     time.Time
@@ -212,6 +213,7 @@ func devyreNoteAPIRefusal(auth *Auth, result Result, now time.Time) {
 	if result.Success {
 		auth.devyreAPIRefused = apiRefusals{}
 		auth.devyreLongLived.termsSince = time.Time{}
+		delete(auth.Metadata, MetadataAPIRefusedSince)
 		return
 	}
 	// A refusal of a token the credential no longer holds (a renewal replaced it while the request
@@ -227,9 +229,31 @@ func devyreNoteAPIRefusal(auth *Auth, result Result, now time.Time) {
 	}
 	since := last.since
 	if last.count == 0 {
+		// The first refusal in this run: since the one the file kept, where a run before it was
+		// refused and nothing has worked since.
 		since = now
+		if kept, ok := APIRefusedSince(auth); ok && kept.Before(now) {
+			since = kept
+		}
 	}
 	auth.devyreAPIRefused = apiRefusals{token: token, at: now, since: since, count: last.count + 1, answer: apiAnswer(result.Error)}
+	if _, ok := APIRefusedSince(auth); !ok {
+		if auth.Metadata == nil {
+			auth.Metadata = make(map[string]any)
+		}
+		auth.Metadata[MetadataAPIRefusedSince] = since.UTC().Format(time.RFC3339)
+	}
+}
+
+// APIRefusedSince is since when the provider's API has refused auth's token as its file keeps it
+// (MetadataAPIRefusedSince), across restarts, until a request works.
+func APIRefusedSince(auth *Auth) (time.Time, bool) {
+	if auth == nil || auth.Metadata == nil {
+		return time.Time{}, false
+	}
+	text, _ := auth.Metadata[MetadataAPIRefusedSince].(string)
+	at, err := time.Parse(time.RFC3339, strings.TrimSpace(text))
+	return at, err == nil
 }
 
 // devyreNoteAPIRefusalHeld notes, once a request's result is applied, whether the API's refusal
@@ -287,6 +311,23 @@ func SignInListedStatusOf(auth *Auth, now time.Time) SignInStatus {
 		return status
 	}
 	return SignInStatus{State: SignInRetrying, Reason: SignInReasonUnauthorized, Answer: apiAnswer(refused), Since: refusals.since, NextTryAt: next}
+}
+
+// SignInListedStatusAcrossRestarts is SignInListedStatusOf as a supervising app is told it: where
+// that says the sign-in is fine only because a restart forgot the refusals it counted, while the
+// token file still keeps since when the API has refused its token (MetadataAPIRefusedSince: nothing
+// has worked since), it is listed refusing since then, so the hours a supervising app counts before
+// it offers a new sign-in go on across restarts (the attack's third round). Routing reads
+// SignInListedStatusOf: the router tries such a credential as before, and its next request answers.
+func SignInListedStatusAcrossRestarts(auth *Auth, now time.Time) SignInStatus {
+	status := SignInListedStatusOf(auth, now)
+	if status.State != SignInFine || !keepsSignIn(auth, now) {
+		return status
+	}
+	if since, ok := APIRefusedSince(auth); ok {
+		return SignInStatus{State: SignInRefusing, Reason: SignInReasonUnauthorized, Since: since}
+	}
+	return status
 }
 
 // devyreAPIRefusalHold reports whether auth is held for model only because the provider's API

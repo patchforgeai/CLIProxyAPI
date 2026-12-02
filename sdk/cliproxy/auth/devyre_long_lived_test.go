@@ -540,3 +540,49 @@ func TestDevyreAnAskThatMeetsAnotherAnswerAsksOnTheCheapestModel(t *testing.T) {
 		t.Fatalf("held since %v with %d timers once the cheapest model served", since, timers)
 	}
 }
+
+// The attack's third round, its restart probe: since when the API has refused a long-lived token is
+// kept in its file, so after a restart (which forgets the refusals counted in memory) it is still
+// listed refused since then, and its next refusal counts from then; a request that works clears it.
+func TestDevyreARefusalsStartIsKeptAcrossARestart(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	refused := &Error{HTTPStatus: http.StatusUnauthorized, Message: `{"type":"error","error":{"type":"authentication_error","message":"OAuth access token is invalid."}}`}
+	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: refused, SentWith: TokenDigest("devyre-test-long-lived")})
+	first, _ := m.GetByID(a.ID)
+	kept, ok := APIRefusedSince(first)
+	if !ok {
+		t.Fatal("the refusal's start was not kept in the file")
+	}
+	// A restart: the file's metadata, nothing in memory.
+	again, b := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
+	cur, _ := again.GetByID(b.ID)
+	cur.Metadata[MetadataAPIRefusedSince] = first.Metadata[MetadataAPIRefusedSince]
+	if _, err := again.Update(WithSkipPersist(context.Background()), cur); err != nil {
+		t.Fatal(err)
+	}
+	restarted, _ := again.GetByID(b.ID)
+	if listed := SignInListedStatusAcrossRestarts(restarted, time.Now()); listed.State != SignInRefusing || !listed.Since.Equal(kept) {
+		t.Fatalf("listed after a restart %+v, want refusing since %v", listed, kept)
+	}
+	if routed := SignInListedStatusOf(restarted, time.Now()); routed.State != SignInFine {
+		t.Fatalf("routing reads %+v after a restart, want it tried as before", routed)
+	}
+	// Its next refusal counts from the kept start.
+	again.MarkResult(context.Background(), Result{AuthID: b.ID, Provider: b.Provider, Model: "model-a", Error: refused, SentWith: TokenDigest("devyre-test-long-lived")})
+	after, _ := again.GetByID(b.ID)
+	if after.devyreAPIRefused.since != kept {
+		t.Fatalf("refused since %v after a restart, want the kept %v", after.devyreAPIRefused.since, kept)
+	}
+	// A request that works clears it.
+	again.MarkResult(context.Background(), Result{AuthID: b.ID, Provider: b.Provider, Model: "model-a", Success: true})
+	served, _ := again.GetByID(b.ID)
+	if _, still := APIRefusedSince(served); still {
+		t.Fatal("still kept once a request worked")
+	}
+	if listed := SignInListedStatusAcrossRestarts(served, time.Now()); listed.State != SignInFine {
+		t.Fatalf("listed %+v once a request worked, want fine", listed)
+	}
+}

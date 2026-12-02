@@ -78,7 +78,7 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 		}
 		entry["terms_held"] = held
 	}
-	status := coreauth.SignInListedStatusOf(auth, time.Now())
+	status := coreauth.SignInListedStatusAcrossRestarts(auth, time.Now())
 	if status.State != coreauth.SignInFine {
 		signIn["state"] = string(status.State)
 		signIn["reason"] = string(status.Reason)

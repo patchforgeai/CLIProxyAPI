@@ -18,7 +18,8 @@ func IsAuthTokenPayloadKey(key string) bool {
 		// So are its kind and what it was granted: a long-lived token's mark, scope and revocation
 		// token, which a four-week sign-in after it must not take.
 		MetadataSignInEndsAt, MetadataSignInEnded, MetadataSignInEndAnswered,
-		MetadataLongLived, MetadataRevocationToken, MetadataReplacedTokens, "scope", "scopes", "profile_plan":
+		MetadataLongLived, MetadataRevocationToken, MetadataReplacedTokens, MetadataAPIRefusedSince,
+		"scope", "scopes", "profile_plan":
 		return true
 	default:
 		return false
