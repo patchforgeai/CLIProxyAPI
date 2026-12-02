@@ -154,7 +154,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 				files = append(files, entry)
 			}
 		}
-		c.JSON(200, authFilesListResponse(observedAt, files, pagination, total, end))
+		c.JSON(200, devyreFolderSaid(authFilesListResponse(observedAt, files, pagination, total, end), signIns))
 		return
 	}
 	files := make([]gin.H, 0, len(auths))
@@ -178,7 +178,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 		nameJ, _ := files[j]["name"].(string)
 		return strings.ToLower(nameI) < strings.ToLower(nameJ)
 	})
-	c.JSON(200, gin.H{"observed_at": observedAt, "files": files})
+	c.JSON(200, devyreFolderSaid(gin.H{"observed_at": observedAt, "files": files}, signIns))
 }
 
 func parseAuthFilesPagination(c *gin.Context) (authFilesPagination, error) {

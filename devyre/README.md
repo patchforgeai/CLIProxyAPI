@@ -734,7 +734,9 @@ the only ones left. So:
   `.router.lock` in its auth folder while it runs (`internal/authdir`), and a second one waits up to
   15 s for it, then does not start and exits 1, so its supervisor sees a failure. Where the
   folder's filesystem takes no lock (`ENOTSUP`, `EOPNOTSUPP`, `ENOSYS`, `ENOLCK`, Windows'
-  `ERROR_NOT_SUPPORTED` and its kin) it says so and runs without one, as before. The hold lasts
+  `ERROR_NOT_SUPPORTED` and its kin) it says so and runs without one, as before; its `/v8`
+  credentials listing then says `auth_folder_unlocked: true`, which Anvil says where the accounts
+  are (its round 5 audit, A4: the log alone said it). The hold lasts
   until the process has stopped writing token files: the API server's stop, which waits for the
   requests still streaming, saves their results, so a router that let go earlier could write a
   spent token over its successor's. Anvil's supervisor restarts a router on a moved port while the

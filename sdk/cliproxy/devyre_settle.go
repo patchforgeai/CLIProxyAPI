@@ -52,6 +52,8 @@ func (s *Service) devyreHoldAuthDir() error {
 	lock, err := acquireAuthDir(s.cfg.AuthDir, authDirHoldWait)
 	if errors.Is(err, authdir.ErrUnsupported) {
 		log.Warnf("running without a hold on the auth folder: %v; a second router on it could refresh beside this one", err)
+		// Listed too (`auth_folder_unlocked`), for the person to see where the accounts are.
+		authdir.SetUnheld(true)
 		return nil
 	}
 	if err != nil {

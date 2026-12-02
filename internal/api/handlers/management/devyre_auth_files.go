@@ -5,8 +5,20 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/authdir"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
+
+// devyreFolderSaid adds to a /v8 credentials listing (`v8`) that the router runs without a hold on
+// its auth folder (`auth_folder_unlocked`: its filesystem takes no lock, so a second router on it
+// could refresh beside this one; authdir.Unheld), for a supervising app to say where the person
+// sees the accounts. Absent while it holds the folder, and from the deprecated /v0 listing.
+func devyreFolderSaid(answer gin.H, v8 bool) gin.H {
+	if v8 && authdir.Unheld() {
+		answer["auth_folder_unlocked"] = true
+	}
+	return answer
+}
 
 // devyreAddAccountIdentity lists a credential's account_uuid and organization_uuid (a Claude
 // account's, from its OAuth profile, which the executor keeps in the credential's metadata at

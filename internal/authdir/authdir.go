@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,6 +30,17 @@ var ErrHeld = errors.New("another router holds the auth folder")
 // ErrUnsupported: the folder's filesystem takes no lock (some network and FUSE ones). A router
 // then runs without one, as before there was any.
 var ErrUnsupported = errors.New("the auth folder's filesystem takes no lock")
+
+// unheld is set while the router runs without a hold on its auth folder, its filesystem taking
+// no lock (SetUnheld): what its credentials listing says, so a supervising app says it where the
+// person sees the accounts (Anvil's round 5 convenience audit, A4: a log line alone said it).
+var unheld atomic.Bool
+
+// SetUnheld says whether the router runs without a hold on its auth folder (ErrUnsupported).
+func SetUnheld(without bool) { unheld.Store(without) }
+
+// Unheld reports whether the router runs without a hold on its auth folder.
+func Unheld() bool { return unheld.Load() }
 
 // Lock is a held auth folder.
 type Lock struct {

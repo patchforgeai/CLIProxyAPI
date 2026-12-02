@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/authdir"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/quotareading"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -368,5 +369,20 @@ func TestDevyreASignInAfterAWholeRefusalAsksForFourWeeks(t *testing.T) {
 	}
 	if !coreauth.IsAuthTokenPayloadKey(coreauth.MetadataLongLivedRefused) {
 		t.Fatal("a four-week sign-in's refusal would be merged into the next sign-in, which asks for a long-lived token again")
+	}
+}
+
+// Anvil's round 5 audit, A4: the /v8 listing says a router runs without a hold on its auth folder.
+func TestDevyreTheListingSaysAFolderWithoutAHold(t *testing.T) {
+	t.Cleanup(func() { authdir.SetUnheld(false) })
+	if said := devyreFolderSaid(gin.H{}, true); said["auth_folder_unlocked"] != nil {
+		t.Fatalf("listed %v while the folder is held", said)
+	}
+	authdir.SetUnheld(true)
+	if said := devyreFolderSaid(gin.H{}, true); said["auth_folder_unlocked"] != true {
+		t.Fatalf("listed %v, want the folder unlocked", said)
+	}
+	if said := devyreFolderSaid(gin.H{}, false); said["auth_folder_unlocked"] != nil {
+		t.Fatalf("the /v0 listing says it: %v", said)
 	}
 }

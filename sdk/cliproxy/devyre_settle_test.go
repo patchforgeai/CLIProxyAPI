@@ -38,12 +38,19 @@ func TestDevyreAFolderThatTakesNoLockRunsWithoutOne(t *testing.T) {
 	acquireAuthDir = func(string, time.Duration) (*authdir.Lock, error) {
 		return nil, fmt.Errorf("authdir: lock: %w", authdir.ErrUnsupported)
 	}
-	t.Cleanup(func() { acquireAuthDir = acquire })
+	t.Cleanup(func() {
+		acquireAuthDir = acquire
+		authdir.SetUnheld(false)
+	})
 	service := &Service{cfg: &config.Config{AuthDir: t.TempDir()}}
 	if err := service.devyreHoldAuthDir(); err != nil {
 		t.Fatalf("a folder without locks: %v, want to run without one", err)
 	}
 	if service.devyreAuthDir != nil {
 		t.Fatal("a hold was kept where none was taken")
+	}
+	// Said for the person too, by the credentials listing (Anvil's round 5 audit, A4).
+	if !authdir.Unheld() {
+		t.Fatal("running without a hold is not said")
 	}
 }
