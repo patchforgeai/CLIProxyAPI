@@ -237,7 +237,9 @@ func devyreNoteAPIRefusal(auth *Auth, result Result, now time.Time) {
 		}
 	}
 	auth.devyreAPIRefused = apiRefusals{token: token, at: now, since: since, count: last.count + 1, answer: apiAnswer(result.Error)}
-	if _, ok := APIRefusedSince(auth); !ok {
+	// Kept in the file only once it is refusing (apiRefusalsKept tries): one refusal alone is a
+	// passing one, which a restart need not list (the attack's fourth round).
+	if _, ok := APIRefusedSince(auth); !ok && last.count+1 >= apiRefusalsKept {
 		if auth.Metadata == nil {
 			auth.Metadata = make(map[string]any)
 		}

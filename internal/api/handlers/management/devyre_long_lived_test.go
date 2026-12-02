@@ -252,6 +252,19 @@ func TestDevyreTheListingSaysALongLivedToken(t *testing.T) {
 	if signIn["long_lived"] != true || signIn["renews"] != false || signIn["ends_at"] == nil {
 		t.Fatalf("sign_in %v, want long_lived, not renewed, with its end", signIn)
 	}
+	if _, said := signIn["refused_since"]; said {
+		t.Fatal("a token the API never kept refusing is listed with a refusal's start")
+	}
+	// The file keeps since when the API has refused it: listed, so a supervising app reads its
+	// absence as a request having worked since (the attack's fourth round).
+	entry = gin.H{}
+	devyreAddSignIn(entry, &coreauth.Auth{Provider: "claude", Metadata: map[string]any{
+		"access_token": "a", coreauth.MetadataLongLived: true, "expired": "2027-12-01T10:00:00Z",
+		coreauth.MetadataAPIRefusedSince: "2026-12-02T08:00:00Z",
+	}})
+	if since, ok := entry["sign_in"].(gin.H)["refused_since"].(time.Time); !ok || !since.Equal(time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)) {
+		t.Fatalf("listed refused_since %v, want the file's", entry["sign_in"].(gin.H)["refused_since"])
+	}
 	entry = gin.H{}
 	devyreAddSignIn(entry, &coreauth.Auth{Provider: "claude", Metadata: map[string]any{"access_token": "a", "refresh_token": "r"}})
 	if _, said := entry["sign_in"].(gin.H)["long_lived"]; said {

@@ -550,11 +550,25 @@ func TestDevyreARefusalsStartIsKeptAcrossARestart(t *testing.T) {
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 	refused := &Error{HTTPStatus: http.StatusUnauthorized, Message: `{"type":"error","error":{"type":"authentication_error","message":"OAuth access token is invalid."}}`}
 	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
-	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: refused, SentWith: TokenDigest("devyre-test-long-lived")})
+	refuse := func() {
+		m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: refused, SentWith: TokenDigest("devyre-test-long-lived")})
+	}
+	// One refusal is a passing one: nothing is kept (the attack's fourth round, its scenario B: one
+	// 401, the app closed overnight, listed "still refuses" at once in the morning).
+	refuse()
+	once, _ := m.GetByID(a.ID)
+	if _, kept := APIRefusedSince(once); kept {
+		t.Fatal("one refusal was kept in the file")
+	}
+	// The second try, ten minutes on: refusing, its start kept.
+	m.mu.Lock()
+	m.auths[a.ID].devyreAPIRefused.at = time.Now().Add(-apiRefusalTryGap - time.Second)
+	m.mu.Unlock()
+	refuse()
 	first, _ := m.GetByID(a.ID)
 	kept, ok := APIRefusedSince(first)
-	if !ok {
-		t.Fatal("the refusal's start was not kept in the file")
+	if !ok || !kept.Equal(once.devyreAPIRefused.since.UTC().Truncate(time.Second)) {
+		t.Fatalf("kept %v (%v), want the first refusal's start", kept, ok)
 	}
 	// A restart: the file's metadata, nothing in memory.
 	again, b := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")

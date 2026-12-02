@@ -79,6 +79,11 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 		entry["terms_held"] = held
 	}
 	status := coreauth.SignInListedStatusAcrossRestarts(auth, time.Now())
+	// Since when the token file keeps the API refusing the token: none means a request on it worked
+	// since (or it never kept refusing), which a supervising app reads so (the attack's fourth round).
+	if since, ok := coreauth.APIRefusedSince(auth); ok {
+		signIn["refused_since"] = since.UTC()
+	}
 	if status.State != coreauth.SignInFine {
 		signIn["state"] = string(status.State)
 		signIn["reason"] = string(status.Reason)
