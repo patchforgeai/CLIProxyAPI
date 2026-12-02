@@ -49,6 +49,9 @@ type devyreLimitSummary struct {
 	cooling      int
 	outForGood   int
 	reconnecting int
+	// Of the reconnecting ones, those the provider's API refuses (devyreAPIRefusalHold), not out
+	// of an access token: what the refusal names as its cause.
+	refused int
 	// When the first hold of a cooling candidate ends.
 	firstHoldEnds time.Time
 	// When the router next tries to renew a reconnecting candidate's access token.
@@ -66,6 +69,7 @@ func (s *devyreLimitSummary) add(auth *Auth, model string, blocked bool, reason 
 	default:
 		if try, ok := devyreAPIRefusalHold(auth, model, now); ok {
 			s.reconnecting++
+			s.refused++
 			s.firstTry = earlierTime(s.firstTry, try)
 		} else if try, ok := devyreReconnecting(auth, now); ok {
 			s.reconnecting++
@@ -82,6 +86,7 @@ func (s *devyreLimitSummary) merge(other devyreLimitSummary) {
 	s.cooling += other.cooling
 	s.outForGood += other.outForGood
 	s.reconnecting += other.reconnecting
+	s.refused += other.refused
 	s.firstHoldEnds = earlierTime(s.firstHoldEnds, other.firstHoldEnds)
 	s.firstTry = earlierTime(s.firstTry, other.firstTry)
 }
@@ -123,7 +128,7 @@ func (s devyreLimitSummary) devyreRefusal(model, provider string, now time.Time,
 		return newModelCooldownErrorWithCause(model, provider, max(s.firstHoldEnds.Sub(now), 0), cause)
 	}
 	if s.refusedAsReconnecting() {
-		return &accountsReconnectingError{model: model, provider: provider, retryIn: s.backIn(now), cause: cause}
+		return &accountsReconnectingError{model: model, provider: provider, retryIn: s.backIn(now), refused: s.refused == s.reconnecting, cause: cause}
 	}
 	return nil
 }
@@ -156,7 +161,11 @@ type accountsReconnectingError struct {
 	model    string
 	provider string
 	retryIn  time.Duration
-	cause    error
+	// Every reconnecting candidate is one the provider's API refuses (`accounts_refused`): said as
+	// that, never as an access token run out, which a turn the refusal ended said in its words (the
+	// attack on round 4's next fixes).
+	refused bool
+	cause   error
 }
 
 func (e *accountsReconnectingError) retrySeconds() int {
@@ -164,11 +173,18 @@ func (e *accountsReconnectingError) retrySeconds() int {
 }
 
 func (e *accountsReconnectingError) Error() string {
-	message := fmt.Sprintf("accounts_reconnecting: every account for this request is reconnecting (its access token ran out and the router renews it); the next try is in %ds", e.retrySeconds())
+	why := "its access token ran out and the router renews it"
+	if e.refused {
+		why = "the provider refuses its requests, accounts_refused"
+	}
+	message := fmt.Sprintf("accounts_reconnecting: every account for this request is reconnecting (%s); the next try is in %ds", why, e.retrySeconds())
 	body := map[string]any{
 		"code":          "accounts_reconnecting",
 		"message":       message,
 		"retry_seconds": e.retrySeconds(),
+	}
+	if e.refused {
+		body["reason"] = "accounts_refused"
 	}
 	if e.model != "" {
 		body["model"] = e.model

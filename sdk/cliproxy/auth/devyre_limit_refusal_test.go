@@ -614,3 +614,30 @@ func TestDevyreAKeptRefusalStaysThroughARefresh(t *testing.T) {
 		t.Fatalf("one model's refusal: listed %q, want nothing", state)
 	}
 }
+
+// The attack on round 4's next fixes: a long refusal's turn, past the app's waits, ended on this
+// refusal's words, which said every access token ran out. It names the cause the router knows:
+// the provider refusing the accounts' requests, or a token it renews.
+func TestDevyreAReconnectingRefusalNamesItsCause(t *testing.T) {
+	const model = "model-a"
+	m := NewManager(nil, nil, nil)
+	refused := devyreRefusalAPIRefused(model, time.Now().Add(5*time.Minute))
+	refused.Metadata["refresh_token"] = "devyre-test-refresh"
+	_, err := m.availableAuthsForRouteModel([]*Auth{refused}, "claude", model, time.Now())
+	devyreWantReconnecting(t, err, 5*time.Minute)
+	if text := err.Error(); !strings.Contains(text, "the provider refuses its requests, accounts_refused") ||
+		!strings.Contains(text, `"reason":"accounts_refused"`) || strings.Contains(text, "access token ran out") {
+		t.Fatalf("a refusal says %s, want its cause", text)
+	}
+	renewing := devyreRefusalReconnecting("devyre-cause-renewing", time.Now().Add(time.Minute))
+	_, err = m.availableAuthsForRouteModel([]*Auth{renewing}, "claude", model, time.Now())
+	devyreWantReconnecting(t, err, time.Minute)
+	if text := err.Error(); !strings.Contains(text, "its access token ran out and the router renews it") || strings.Contains(text, "accounts_refused") {
+		t.Fatalf("a token renewed says %s, want its cause", text)
+	}
+	// One of each: the refusal is no longer the cause of all of them.
+	_, err = m.availableAuthsForRouteModel([]*Auth{refused, renewing}, "claude", model, time.Now())
+	if text := err.Error(); strings.Contains(text, "accounts_refused") {
+		t.Fatalf("a refusal and a token renewed say %s, want the token's", text)
+	}
+}

@@ -776,7 +776,11 @@ last try (`devyreLimitOverSignIn`). Upstream answered 503 "no auth available", w
 read as a server error: the turn ended "Claude's API returned a server error" and Anvil had nothing
 to take the session up by. Anvil reads the code as passing ("This computer’s Claude accounts are
 reconnecting") and takes the session up as an account serves again. Beside one that comes back by
-itself for another reason, the refusal stays upstream's 503.
+itself for another reason, the refusal stays upstream's 503. Where every reconnecting candidate is
+one the provider's API refuses (`devyreAPIRefusalHold`), the refusal names that cause instead of a
+token run out: "the provider refuses its requests, accounts_refused" in its message, `reason`
+`accounts_refused` in its body (the attack on round 4's next fixes: a long refusal's turn ended on
+words that said every access token ran out).
 
 ### A cooldown reset forgets the readings before it
 
