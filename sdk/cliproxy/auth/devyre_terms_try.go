@@ -9,14 +9,20 @@ package auth
 // sends one request of its own with the account's token, the smallest that meets the terms (one
 // token of the model the refusal came on, as Claude Code would send it), and takes its answer as
 // any request's: one that works lets go of the hold, the terms refusal holds it again, and any
-// other answer (a limit, an outage) leaves it held and asks again at the next end.
+// other answer (a limit, an outage) leaves it held and asks again at the next end, on the cheapest
+// model the account serves, so a refusal of the first model alone never holds it for good. A hold
+// whose try finds the account turned off or signed out is let go: once it serves again, its next
+// request is the question, as after a restart (the attack's third round: an account turned off and
+// on while held kept its hold with no try, and every turn was refused until a restart).
 
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	log "github.com/sirupsen/logrus"
@@ -64,9 +70,16 @@ func (m *Manager) devyreTryTerms(authID string) {
 	now := time.Now()
 	m.mu.Lock()
 	auth := m.auths[authID]
-	if auth == nil || auth.devyreLongLived.termsSince.IsZero() || auth.Disabled ||
-		auth.Status == StatusDisabled || hasEndedSignIn(auth) {
+	if auth == nil || auth.devyreLongLived.termsSince.IsZero() {
 		delete(m.devyre.termsTries, authID)
+		m.mu.Unlock()
+		return
+	}
+	if auth.Disabled || auth.Status == StatusDisabled || hasEndedSignIn(auth) {
+		// Off or signed out: nothing to ask now, and a hold kept with no try would outlive it.
+		delete(m.devyre.termsTries, authID)
+		devyreDropTermsHold(auth, now)
+		log.WithFields(signInLogFields(auth)).Infof("%s: its terms hold let go: it is turned off or signed out; its next request asks", signInName(auth))
 		m.mu.Unlock()
 		return
 	}
@@ -117,9 +130,12 @@ func (m *Manager) devyreTryTerms(authID string) {
 		log.WithFields(fields).Infof("%s: asked whether its account's terms were accepted: not yet", signInName(snapshot))
 		return
 	}
-	// Another answer says nothing of the terms: held, and asked again at the next end.
+	// Another answer says nothing of the terms: held, and asked again at the next end, on the
+	// cheapest model the account serves (a refusal of the first model alone is no answer about the
+	// account).
 	next := time.Now().Add(termsHold)
 	auth.devyreLongLived.termsNextTry = next
+	auth.devyreLongLived.termsModel = cheapestModelOf(authID)
 	m.devyreArmTermsTry(authID, next)
 	status := 0
 	if result.Error != nil {
@@ -127,6 +143,33 @@ func (m *Manager) devyreTryTerms(authID string) {
 	}
 	log.WithFields(fields).WithField("status", status).
 		Infof("%s: asked whether its account's terms were accepted: no answer about them; asked again at %s", signInName(snapshot), next.UTC().Format(time.RFC3339))
+}
+
+// devyreDropTermsHold lets go of a terms hold with no answer about the terms (the account turned off
+// or signed out): its state as the hold left it is taken back, its own (turned off) kept.
+func devyreDropTermsHold(auth *Auth, now time.Time) {
+	disabled := auth.Disabled || auth.Status == StatusDisabled
+	devyreReleaseTermsHold(auth, now)
+	if disabled {
+		auth.Status = StatusDisabled
+	}
+}
+
+// cheapestModelOf is the cheapest model the credential serves to ask about its terms with: a Haiku
+// one it lists, else termsTryModel.
+func cheapestModelOf(authID string) string {
+	models := registry.GetGlobalRegistry().GetModelsForClient(authID)
+	ids := make([]string, 0, len(models))
+	for _, model := range models {
+		if model != nil && strings.Contains(strings.ToLower(model.ID), "haiku") {
+			ids = append(ids, model.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return termsTryModel
+	}
+	sort.Strings(ids)
+	return ids[len(ids)-1]
 }
 
 // devyreAskTerms sends the request that asks through the credential's executor, as Claude Code
