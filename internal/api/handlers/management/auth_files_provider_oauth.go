@@ -198,16 +198,15 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		if errGuard := guardOAuthSessionPendingForSave(state, "anthropic"); errGuard != nil {
 			return
 		}
-		// devyre: a long-lived token this sign-in replaces is ended once the new one is saved
+		// devyre: a long-lived token this sign-in replaces is kept in its file and ended once due
 		// (devyre_long_lived.go).
-		replaced := h.devyreLongLivedTokenOf(fileName)
+		h.devyreKeepReplacedTokens(record, fileName, tokenStorage.AccessToken, time.Now())
 		savedPath, errSave := h.saveTokenRecord(ctx, record)
 		if errSave != nil {
 			log.Errorf("Failed to save authentication tokens: %v", errSave)
 			SetOAuthSessionError(state, "Failed to save authentication tokens")
 			return
 		}
-		h.devyreEndReplacedLongLivedToken(replaced, tokenStorage.AccessToken)
 
 		fmt.Printf("Authentication successful! Token saved to %s\n", savedPath)
 		if bundle.APIKey != "" {

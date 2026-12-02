@@ -66,11 +66,18 @@ func TestDevyreAClaudeSignInAsksForALongLivedTokenWhenTold(t *testing.T) {
 // devyreLongLivedFile registers a credential of a file in authDir with metadata.
 func devyreLongLivedFile(t *testing.T, authDir, name string, metadata map[string]any) *coreauth.Manager {
 	t.Helper()
+	manager := coreauth.NewManager(nil, nil, nil)
+	devyreLongLivedFileIn(t, manager, authDir, name, metadata)
+	return manager
+}
+
+// devyreLongLivedFileIn registers one more credential, its file written, in manager.
+func devyreLongLivedFileIn(t *testing.T, manager *coreauth.Manager, authDir, name string, metadata map[string]any) {
+	t.Helper()
 	path := filepath.Join(authDir, name)
 	if err := os.WriteFile(path, []byte(`{"type":"claude"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manager := coreauth.NewManager(nil, nil, nil)
 	if _, err := manager.Register(context.Background(), &coreauth.Auth{
 		ID: name, FileName: name, Provider: "claude",
 		Attributes: map[string]string{"path": path},
@@ -78,7 +85,6 @@ func devyreLongLivedFile(t *testing.T, authDir, name string, metadata map[string
 	}); err != nil {
 		t.Fatal(err)
 	}
-	return manager
 }
 
 func devyreDelete(t *testing.T, h *Handler, name string) map[string]any {
@@ -145,44 +151,72 @@ func TestDevyreRemovingALongLivedTokenEndsIt(t *testing.T) {
 	}
 }
 
-// A new sign-in that replaces a long-lived token ends the old one, never the one it keeps.
+// A new sign-in that replaces a long-lived token ends the old one once it is due, never the one it
+// keeps. The replaced token is kept in the new sign-in's file until then, so a router stopped
+// before it was due ends it at its next start (the attack's second round, a nit); one whose end
+// could not be proved is listed as left for 30 days.
 func TestDevyreASignInEndsTheLongLivedTokenItReplaces(t *testing.T) {
-	asked := make(chan *devyreLongLivedToken, 2)
+	var asked []string
+	said := true
 	previous := devyreRevokeLongLived
 	devyreRevokeLongLived = func(_ context.Context, _ *Handler, token *devyreLongLivedToken) bool {
-		asked <- token
-		return true
+		asked = append(asked, token.accessToken+" "+token.revocationToken)
+		return said
 	}
 	t.Cleanup(func() { devyreRevokeLongLived = previous })
-	grace := devyreReplacedTokenGrace
-	devyreReplacedTokenGrace = 300 * time.Millisecond
-	t.Cleanup(func() { devyreReplacedTokenGrace = grace })
 	authDir := t.TempDir()
 	name := "claude-0a1b2c3d-someone@example.com.json"
-	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, devyreLongLivedFile(t, authDir, name, map[string]any{
+	manager := devyreLongLivedFile(t, authDir, name, map[string]any{
 		"type": "claude", "access_token": "devyre-test-old", coreauth.MetadataLongLived: true,
-	}))
-	replaced := h.devyreLongLivedTokenOf(name)
-	h.devyreEndReplacedLongLivedToken(replaced, "devyre-test-old")
-	h.devyreEndReplacedLongLivedToken(replaced, "devyre-test-new")
-	// Not at once: requests already sent with it finish first.
-	select {
-	case token := <-asked:
-		t.Fatalf("the replaced token %q was ended at once", token.accessToken)
-	case <-time.After(100 * time.Millisecond):
+		coreauth.MetadataRevocationToken: "devyre-test-grant",
+	})
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+	now := time.Now()
+	signIn := func(token string) *coreauth.Auth {
+		record := &coreauth.Auth{ID: name, Provider: "claude", FileName: name, Metadata: map[string]any{
+			"type": "claude", "access_token": token, coreauth.MetadataLongLived: true,
+		}}
+		h.devyreKeepReplacedTokens(record, name, token, now)
+		return record
 	}
-	select {
-	case token := <-asked:
-		if token.accessToken != "devyre-test-old" {
-			t.Fatalf("ended %q, want the replaced token", token.accessToken)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("the replaced token was never ended")
+	// The sign-in kept the very token: nothing to end.
+	if kept := signIn("devyre-test-old"); kept.Metadata[coreauth.MetadataReplacedTokens] != nil {
+		t.Fatalf("a sign-in that kept its token keeps %v to end", kept.Metadata[coreauth.MetadataReplacedTokens])
 	}
-	select {
-	case token := <-asked:
-		t.Fatalf("a second revocation for %q: the token kept was ended", token.accessToken)
-	case <-time.After(100 * time.Millisecond):
+	record := signIn("devyre-test-new")
+	if _, err := manager.Update(context.Background(), record); err != nil {
+		t.Fatal(err)
+	}
+	// Not before it is due: requests already sent with it finish first.
+	h.devyreSettleReplacedTokens(context.Background(), now.Add(devyreReplacedTokenGrace-time.Minute))
+	if len(asked) != 0 {
+		t.Fatalf("ended %v before it was due", asked)
+	}
+	// Due (a router stopped meanwhile and started again: the file kept it), its answer unproved.
+	said = false
+	settled := now.Add(devyreReplacedTokenGrace + time.Minute)
+	h.devyreSettleReplacedTokens(context.Background(), settled)
+	if len(asked) != 1 || asked[0] != "devyre-test-old devyre-test-grant" {
+		t.Fatalf("ended %v, want the replaced token and its grant once", asked)
+	}
+	cur, _ := manager.GetByID(name)
+	if cur.Metadata[coreauth.MetadataReplacedTokens] != nil {
+		t.Fatalf("still keeps %v once asked", cur.Metadata[coreauth.MetadataReplacedTokens])
+	}
+	entry := gin.H{}
+	devyreAddSignIn(entry, cur)
+	if left, ok := entry["replaced_token_left"].(time.Time); !ok || !left.Equal(settled.UTC().Truncate(time.Second)) {
+		t.Fatalf("listed %v, want the replaced token left since it was asked", entry["replaced_token_left"])
+	}
+	// Asked once only; 30 days on the note goes.
+	h.devyreSettleReplacedTokens(context.Background(), settled.Add(time.Hour))
+	if len(asked) != 1 {
+		t.Fatalf("asked again: %v", asked)
+	}
+	h.devyreSettleReplacedTokens(context.Background(), settled.Add(devyreReplacedTokenLeftFor+time.Hour))
+	cur, _ = manager.GetByID(name)
+	if _, still := cur.Metadata[coreauth.MetadataReplacedTokenLeft]; still {
+		t.Fatal("a replaced token's note outlived its 30 days")
 	}
 }
 
@@ -238,6 +272,22 @@ func TestDevyreAPassedReadingReachesRouting(t *testing.T) {
 	}
 	if code := post(`not json`); code != http.StatusBadRequest {
 		t.Fatalf("bad body: %d, want 400", code)
+	}
+	// Read no later than it arrived: a clock ahead never outranks a reading taken here after it.
+	ahead := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	if code := post(`{"auth_index":"` + index + `","windows":[{"id":"5h","used_percent":50,"observed_at":"` + ahead + `"}]}`); code != http.StatusOK {
+		t.Fatalf("pass ahead: %d", code)
+	}
+	if got := quotareading.Default().Get(name); got.Windows[0].ObservedAt.After(time.Now()) {
+		t.Fatalf("a window read ahead kept %v", got.Windows[0].ObservedAt)
+	}
+	// Only an inference-only token's reading: a four-week sign-in's usage the router reads itself.
+	other := "claude-0a1b2c3d-renewed@example.com.json"
+	devyreLongLivedFileIn(t, manager, authDir, other, map[string]any{"type": "claude", "access_token": "b", "refresh_token": "r"})
+	renewed, _ := manager.GetByID(other)
+	t.Cleanup(func() { quotareading.Default().Forget(other) })
+	if code := post(`{"auth_index":"` + renewed.EnsureIndex() + `","windows":[{"id":"5h","used_percent":1,"observed_at":"` + read + `"}]}`); code != http.StatusBadRequest {
+		t.Fatalf("a four-week sign-in's reading: %d, want 400", code)
 	}
 }
 

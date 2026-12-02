@@ -68,6 +68,9 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if plan, ok := auth.Metadata["profile_plan"].(map[string]any); ok && len(plan) > 0 {
 		signIn["profile_plan"] = plan
 	}
+	if left, ok := devyreReplacedTokenLeftAt(auth); ok && time.Since(left) < devyreReplacedTokenLeftFor {
+		entry["replaced_token_left"] = left.UTC()
+	}
 	if since, until := coreauth.TermsHeldSince(auth); !since.IsZero() {
 		held := gin.H{"since": since.UTC()}
 		if !until.IsZero() {
@@ -94,7 +97,9 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	}
 	// Listed even with nothing to say: a supervising app then knows this router says it, and
 	// reads an end it does not give as unknown rather than as a router that never would. Beside
-	// it, `terms_held`: a long-lived token Claude refused for terms its owner has not accepted,
-	// held since `since` and tried again at `next_try_at` (devyre_long_lived.go).
+	// it, `terms_held`: an inference-only token Claude refused for terms its owner has not
+	// accepted, held since `since` and asked again at `next_try_at` (devyre_terms_try.go); and
+	// `replaced_token_left`: when a long-lived token a new sign-in replaced could not be proved
+	// ended, for 30 days (devyre_long_lived.go).
 	entry["sign_in"] = signIn
 }

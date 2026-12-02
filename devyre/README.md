@@ -89,8 +89,8 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/api/handlers/management/devyre_auth_files_test.go` | The listing's account and organization from a credential's metadata, trimmed, neither where none is known |
 | `internal/api/handlers/management/devyre_codex_recovery_test.go` | Through `APICall` and the poller: a fresh usage response lifts a ChatGPT account's usage-limit hold; one that shows a limit reached anywhere, a cached one and a malformed one do not; a per-minute rate limit stands; another account's usage lifts nothing |
 | `internal/api/handlers/management/devyre_oauth_redirect.go` | `redirect_port` on the Claude, Codex and Antigravity OAuth starts: parsing, the refusals, and the redirect-aware authorize URL and exchange; `long_lived` on Claude's |
-| `internal/api/handlers/management/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token ended at Anthropic as the router lets go of it: a deletion (`devyreDeleteAuthFileByName`, answered `long_lived_token`) and a sign-in that replaces it (`devyreEndReplacedLongLivedToken`) |
-| `internal/api/handlers/management/devyre_passed_readings.go` | `POST /v8/management/routing/quota-readings`: a Claude credential's reading another computer took, into the quota store as `passed` |
+| `internal/api/handlers/management/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token ended at Anthropic as the router lets go of it: a deletion (`devyreDeleteAuthFileByName`, answered `long_lived_token`) and a sign-in that replaces it (`devyreKeepReplacedTokens`, kept in the file until due, `devyreSettleReplacedTokens`) |
+| `internal/api/handlers/management/devyre_passed_readings.go` | `POST /v8/management/routing/quota-readings`: an inference-only Claude credential's reading another computer took, into the quota store as `passed` |
 | `internal/api/handlers/management/devyre_oauth_redirect_test.go` | Through `StartOAuthV8`: the default redirects unchanged, the moved ones per provider, every refused value and the `is_webui` combination, a Codex exchange that uses the moved redirect, and a service that cannot move it |
 | `internal/api/handlers/management/devyre_quota_observer.go` | Idle-credential usage poller; also forgets the readings and the focus of removed credentials A long-lived Claude token is never polled. |
 | `internal/api/handlers/management/devyre_quota_observer_test.go` | Poller scheduling, min-gap, backoff and pruning tests |
@@ -491,7 +491,10 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   request's too; `logging.NoteSentWith`), `MarkResult` takes it as `Result.SentWith`, and only the
   current token's refusal ends, counts or holds anything; a refusal that does not say which token
   it answers ends no sign-in. The token a new sign-in replaced is revoked ten minutes later, once
-  the requests sent with it are done.
+  the requests sent with it are done: kept in the new sign-in's file until then
+  (`replaced_tokens`), so a router stopped meanwhile revokes it within a minute of its next start
+  (the quota observer's tick, `devyreSettleReplacedTokens`). One whose end the revocation could not
+  prove is listed as `replaced_token_left` (when) for 30 days, and Anvil says where to end it.
 - Claude's refusal of an inference-only token's account until its owner accepts the updated terms
   (a 400) is the account's, not the request's (`claudeTermsRefusal`): another credential takes the
   request, and the router holds this one ten minutes at a time (`termsHold`), listed as
@@ -510,8 +513,9 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   account"), the token revoked.
 - What the one profile lookup says of the plan is kept (`profile_plan`) and listed.
 - `POST /v8/management/routing/quota-readings` takes a reading another computer took of the same
-  account (`passed`), which the supervising app also passes again after a restart: the newer reading
-  of each window wins, so every computer routes on the account's freshest. The first reply of a
+  inference-only account (`passed`; any other credential's the router reads itself), which the
+  supervising app also passes again after a restart: the newer reading of each window wins, so every
+  computer routes on the account's freshest, a window taken as read no later than it arrived. The first reply of a
   long-lived token in a run logs whether its rate-limit headers came.
 - `DELETE /v8/management/credentials?name=` of one asks `platform.claude.com/v1/oauth/token/revoke`
   (RFC 7009, where Claude Code's sign-out sends its refresh token; the body in that order:

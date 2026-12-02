@@ -7,7 +7,8 @@ package management
 // `passed`, where the newer reading of each window wins (quotareading.Effective), so every
 // computer routes on the account's freshest reading (the attack on Anvil's long-lived tokens,
 // finding 7). The supervising app also keeps the last reading of each such account and passes it
-// here again after a restart, so the readings survive one.
+// here again after a restart, so the readings survive one. Only an inference-only token's: the
+// router reads any other credential's usage itself.
 
 import (
 	"net/http"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/quotareading"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // passedReadingRequest is the body of POST /v8/management/routing/quota-readings.
@@ -35,9 +37,10 @@ type passedReadingWindow struct {
 // maxPassedWindows bounds one passed reading.
 const maxPassedWindows = 16
 
-// PassRoutingQuotaReading handles POST /v8/management/routing/quota-readings: the windows of a
-// Claude credential's reading another computer took. A window read in the future is taken as read
-// now; one with an unknown window id, or without a usage, is left out.
+// PassRoutingQuotaReading handles POST /v8/management/routing/quota-readings: the windows of an
+// inference-only Claude credential's reading another computer took. A window is taken as read no
+// later than it arrived, so a computer whose clock runs ahead never outranks a reading taken here
+// after it; one with an unknown window id, or without a usage, is left out.
 func (h *Handler) PassRoutingQuotaReading(c *gin.Context) {
 	var body passedReadingRequest
 	if errBind := c.ShouldBindJSON(&body); errBind != nil || strings.TrimSpace(body.AuthIndex) == "" || len(body.Windows) > maxPassedWindows {
@@ -49,8 +52,10 @@ func (h *Handler) PassRoutingQuotaReading(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "auth credential not found for auth_index"})
 		return
 	}
-	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "only a Claude credential's reading is passed"})
+	// Only an inference-only token's: any other credential's usage the router reads itself, and a
+	// passed reading must never stand in for that (the attack's second round, a nit).
+	if !coreauth.InferenceOnly(auth) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "only an inference-only Claude credential's reading is passed"})
 		return
 	}
 	now := time.Now()

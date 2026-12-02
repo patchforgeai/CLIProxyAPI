@@ -9,6 +9,7 @@ package management
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"time"
 
@@ -51,18 +52,6 @@ func devyreLongLivedTokenFrom(auth *coreauth.Auth) *devyreLongLivedToken {
 	return token
 }
 
-// devyreLongLivedTokenOf reads the long-lived token the router holds under name, if any.
-func (h *Handler) devyreLongLivedTokenOf(name string) *devyreLongLivedToken {
-	if h == nil || h.authManager == nil {
-		return nil
-	}
-	auth, ok := h.authManager.GetByID(name)
-	if !ok {
-		return nil
-	}
-	return devyreLongLivedTokenFrom(auth)
-}
-
 // devyreEndLongLivedToken asks Anthropic to end token, and reports whether an answer said it did.
 func (h *Handler) devyreEndLongLivedToken(ctx context.Context, token *devyreLongLivedToken) bool {
 	if token == nil {
@@ -85,15 +74,162 @@ var devyreRevokeLongLived = func(ctx context.Context, h *Handler, token *devyreL
 // about it is never the new token's anyway (the request's result names the token it carried).
 var devyreReplacedTokenGrace = 10 * time.Minute
 
-// devyreEndReplacedLongLivedToken ends, once devyreReplacedTokenGrace passed, the long-lived token
-// a new sign-in of the same credential replaced, unless the new sign-in kept that very token. A
-// router that stops before then leaves it to its year, which its log says.
-func (h *Handler) devyreEndReplacedLongLivedToken(replaced *devyreLongLivedToken, newAccessToken string) {
-	if replaced == nil || replaced.accessToken == strings.TrimSpace(newAccessToken) {
+// devyreReplacedTokenLeftFor is how long a replaced token whose revocation could not be proved is
+// listed (`replaced_token_left`), as Anvil keeps a removal's.
+const devyreReplacedTokenLeftFor = 30 * 24 * time.Hour
+
+// devyreReplacedToken is one token a new sign-in replaced, kept in the new sign-in's file until the
+// router ends it (coreauth.MetadataReplacedTokens).
+type devyreReplacedToken struct {
+	AccessToken     string `json:"access_token"`
+	RevocationToken string `json:"revocation_token,omitempty"`
+	DueAt           string `json:"due_at"`
+}
+
+// devyreReplacedTokensOf reads the replaced tokens auth's file keeps.
+func devyreReplacedTokensOf(auth *coreauth.Auth) []devyreReplacedToken {
+	if auth == nil || auth.Metadata == nil {
+		return nil
+	}
+	raw, errMarshal := json.Marshal(auth.Metadata[coreauth.MetadataReplacedTokens])
+	if errMarshal != nil {
+		return nil
+	}
+	var tokens []devyreReplacedToken
+	if json.Unmarshal(raw, &tokens) != nil {
+		return nil
+	}
+	kept := tokens[:0]
+	for _, token := range tokens {
+		if strings.TrimSpace(token.AccessToken) != "" || strings.TrimSpace(token.RevocationToken) != "" {
+			kept = append(kept, token)
+		}
+	}
+	return kept
+}
+
+// devyreSetReplacedTokens writes tokens into metadata, or takes the key out where none is left.
+func devyreSetReplacedTokens(metadata map[string]any, tokens []devyreReplacedToken) {
+	if len(tokens) == 0 {
+		delete(metadata, coreauth.MetadataReplacedTokens)
 		return
 	}
-	log.WithField("auth_index", replaced.index).Infof("claude long-lived token: the token a new sign-in replaced is ended in %s", devyreReplacedTokenGrace)
-	time.AfterFunc(devyreReplacedTokenGrace, func() { h.devyreEndLongLivedToken(context.Background(), replaced) })
+	entries := make([]any, 0, len(tokens))
+	for _, token := range tokens {
+		entry := map[string]any{"access_token": token.AccessToken, "due_at": token.DueAt}
+		if token.RevocationToken != "" {
+			entry["revocation_token"] = token.RevocationToken
+		}
+		entries = append(entries, entry)
+	}
+	metadata[coreauth.MetadataReplacedTokens] = entries
+}
+
+// devyreKeepReplacedTokens writes into record, a new sign-in of the credential named name, the
+// long-lived token it replaces, due devyreReplacedTokenGrace from now, unless it kept that very
+// token, with those the sign-in before had yet to end: saved with the new sign-in, so a router
+// that stops before they are due ends them at its next start (devyreSettleReplacedTokens), where
+// until 2026-12-02 a timer in memory alone ended them and a stop left them to their year.
+func (h *Handler) devyreKeepReplacedTokens(record *coreauth.Auth, name, newAccessToken string, now time.Time) {
+	if h == nil || h.authManager == nil || record == nil {
+		return
+	}
+	existing, ok := h.authManager.GetByID(name)
+	if !ok {
+		return
+	}
+	tokens := devyreReplacedTokensOf(existing)
+	if replaced := devyreLongLivedTokenFrom(existing); replaced != nil && replaced.accessToken != strings.TrimSpace(newAccessToken) {
+		tokens = append(tokens, devyreReplacedToken{
+			AccessToken:     replaced.accessToken,
+			RevocationToken: replaced.revocationToken,
+			DueAt:           now.Add(devyreReplacedTokenGrace).UTC().Format(time.RFC3339),
+		})
+		log.WithField("auth_index", replaced.index).Infof("claude long-lived token: the token a new sign-in replaced is ended in %s", devyreReplacedTokenGrace)
+	}
+	if len(tokens) == 0 {
+		return
+	}
+	if record.Metadata == nil {
+		record.Metadata = make(map[string]any)
+	}
+	devyreSetReplacedTokens(record.Metadata, tokens)
+	if setter, okSetter := record.Storage.(interface{ SetMetadata(map[string]any) }); okSetter {
+		setter.SetMetadata(record.Metadata)
+	}
+}
+
+// devyreSettleReplacedTokens ends the replaced tokens each credential keeps that are due at now
+// (the quota observer's tick, every minute, the first after a start included): each one an answer
+// did not prove ended is noted as left (coreauth.MetadataReplacedTokenLeft), which the listing says
+// for devyreReplacedTokenLeftFor, so Anvil tells the person where to end it, as it does a removal's.
+// A note older than that is taken out.
+func (h *Handler) devyreSettleReplacedTokens(ctx context.Context, now time.Time) {
+	if h == nil || h.authManager == nil {
+		return
+	}
+	for _, auth := range h.authManager.List() {
+		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") {
+			continue
+		}
+		tokens := devyreReplacedTokensOf(auth)
+		leftAt, hasLeft := devyreReplacedTokenLeftAt(auth)
+		stale := hasLeft && now.Sub(leftAt) >= devyreReplacedTokenLeftFor
+		var due, later []devyreReplacedToken
+		for _, token := range tokens {
+			at, errParse := time.Parse(time.RFC3339, token.DueAt)
+			if errParse == nil && at.After(now) {
+				later = append(later, token)
+			} else {
+				due = append(due, token)
+			}
+		}
+		if len(due) == 0 && !stale {
+			continue
+		}
+		left := false
+		for _, token := range due {
+			ended := h.devyreEndLongLivedToken(ctx, &devyreLongLivedToken{
+				index:           auth.SignInIndex(),
+				proxyURL:        auth.ProxyURL,
+				accessToken:     token.AccessToken,
+				revocationToken: token.RevocationToken,
+			})
+			log.WithFields(log.Fields{"auth_index": auth.SignInIndex(), "ended": ended}).
+				Info("claude long-lived token: the token a new sign-in replaced was asked to end")
+			left = left || !ended
+		}
+		current, ok := h.authManager.GetByID(auth.ID)
+		if !ok || current == nil {
+			continue
+		}
+		updated := current.Clone()
+		metadata := make(map[string]any, len(updated.Metadata))
+		for key, value := range updated.Metadata {
+			metadata[key] = value
+		}
+		devyreSetReplacedTokens(metadata, later)
+		if stale {
+			delete(metadata, coreauth.MetadataReplacedTokenLeft)
+		}
+		if left {
+			metadata[coreauth.MetadataReplacedTokenLeft] = now.UTC().Format(time.RFC3339)
+		}
+		updated.Metadata = metadata
+		if _, errUpdate := h.authManager.Update(ctx, updated); errUpdate != nil {
+			log.WithField("auth_index", auth.SignInIndex()).Warnf("claude long-lived token: could not keep what became of a replaced token: %v", errUpdate)
+		}
+	}
+}
+
+// devyreReplacedTokenLeftAt is when a replaced token of auth's was left (MetadataReplacedTokenLeft).
+func devyreReplacedTokenLeftAt(auth *coreauth.Auth) (time.Time, bool) {
+	if auth == nil {
+		return time.Time{}, false
+	}
+	text, _ := auth.Metadata[coreauth.MetadataReplacedTokenLeft].(string)
+	at, errParse := time.Parse(time.RFC3339, strings.TrimSpace(text))
+	return at, errParse == nil
 }
 
 // devyreDeleteAuthFileByName is deleteAuthFileByName, which also ends the long-lived token the

@@ -24,6 +24,14 @@ const (
 	// MetadataRevocationToken is the token file's key for the refresh token a long-lived token's
 	// answer gave, if any: never spent, kept to end the grant when its account is removed.
 	MetadataRevocationToken = "revocation_token"
+	// MetadataReplacedTokens is the token file's key for the long-lived tokens a new sign-in of the
+	// account replaced and the router has yet to end, each with when it is due (the management
+	// handler's devyre_long_lived.go): kept in the file, so a router stopped before then ends them at
+	// its next start. A sign-in's own: never merged into the next one, which carries them itself.
+	MetadataReplacedTokens = "replaced_tokens"
+	// MetadataReplacedTokenLeft is when a replaced token's revocation could not be proved, so it
+	// works until it is ended on claude.ai: listed for 30 days (`replaced_token_left`).
+	MetadataReplacedTokenLeft = "replaced_token_left"
 )
 
 // InferenceOnly reports whether auth is a Claude OAuth credential whose token reaches inference
