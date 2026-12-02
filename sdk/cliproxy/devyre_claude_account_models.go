@@ -2,6 +2,8 @@ package cliproxy
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"net/url"
 	"strings"
 	"sync"
@@ -9,6 +11,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/claudeaccountmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -76,15 +79,34 @@ type devyreClaudeModelLearner struct {
 	failedAt map[string]time.Time
 	// forbidden follows the credentials whose list has been forbidden from their first lookup on.
 	forbidden *devyreForbiddenLookups
+	// refusedLists holds the credentials whose last lookup was refused for good, with its status:
+	// their registration stands on the catalog alone, and a model no list names goes to them on
+	// trial (devyre_claude_model_trials.go).
+	refusedLists map[string]int
+	// said holds the credentials whose refusal for good was warned of in this launch: a lookup
+	// refused so again is said at debug (round 5 of Anvil's convenience audit: one account's 403
+	// warned at every lookup, about 380 times a day).
+	said map[string]bool
+	// looked holds the inference-only credentials whose first lookup in this launch was logged.
+	looked map[string]bool
+	// trials are the models sent on trial (devyreTrials; tests replace it).
+	trials *devyreClaudeTrials
+	// served reports whether a registration serves model (tests replace it).
+	served func(model string) bool
 }
 
 func newDevyreClaudeModelLearner(s *Service) *devyreClaudeModelLearner {
 	l := &devyreClaudeModelLearner{
-		s:         s,
-		store:     claudeaccountmodels.Default(),
-		now:       time.Now,
-		failedAt:  make(map[string]time.Time),
-		forbidden: newDevyreForbiddenLookups(),
+		s:            s,
+		store:        claudeaccountmodels.Default(),
+		now:          time.Now,
+		failedAt:     make(map[string]time.Time),
+		forbidden:    newDevyreForbiddenLookups(),
+		refusedLists: make(map[string]int),
+		said:         make(map[string]bool),
+		looked:       make(map[string]bool),
+		trials:       devyreTrials,
+		served:       func(model string) bool { return len(util.GetProviderName(model)) > 0 },
 	}
 	l.fetch = l.executorFetch
 	l.credentials = l.serviceCredentials
@@ -104,6 +126,8 @@ func (s *Service) devyreStartClaudeAccountModels() {
 	}
 	learner := newDevyreClaudeModelLearner(s)
 	claudeaccountmodels.SetLearner(learner)
+	// Anthropic's answers to the models sent on trial (devyre_claude_model_trials.go).
+	s.coreManager.SetResultPolicy(devyreChainResultPolicy(s.coreManager.ResultPolicy(), learner.devyreTrialResult))
 	go learner.Ensure(context.Background())
 }
 
@@ -114,17 +138,19 @@ func (s *Service) devyreStartClaudeAccountModels() {
 // differently, so the list only adds. Before Anthropic has answered, the
 // catalog stands alone.
 func devyreWithAccountClaudeModels(authID string, models []*ModelInfo) []*ModelInfo {
-	learned, ok := claudeaccountmodels.Default().Get(authID)
-	if !ok || len(learned.Entries) == 0 {
+	learned, _ := claudeaccountmodels.Default().Get(authID)
+	// And the models no list names that are sent to it on trial (devyre_claude_model_trials.go).
+	adding := append(claudeaccountmodels.ModelInfos(learned), devyreTrials.infos(authID)...)
+	if len(adding) == 0 {
 		return models
 	}
-	have := make(map[string]struct{}, len(models)+len(learned.Entries))
+	have := make(map[string]struct{}, len(models)+len(adding))
 	for _, model := range models {
 		if model != nil {
 			have[strings.ToLower(model.ID)] = struct{}{}
 		}
 	}
-	for _, info := range claudeaccountmodels.ModelInfos(learned) {
+	for _, info := range adding {
 		key := strings.ToLower(info.ID)
 		if _, dup := have[key]; dup {
 			continue
@@ -177,13 +203,19 @@ func (l *devyreClaudeModelLearner) Resolve(ctx context.Context, model string) bo
 	done := l.running
 	recent := !l.lastEnded.IsZero() && l.now().Sub(l.lastEnded) < gap
 	l.mu.Unlock()
-	if done == nil {
-		if recent {
-			return false
+	ended := false
+	if done != nil || !recent {
+		if done == nil {
+			done = l.start()
 		}
-		done = l.start()
+		ended = l.wait(ctx, done)
 	}
-	return l.wait(ctx, done)
+	// A Claude model no list names goes on trial to the accounts whose list Anthropic forbids
+	// (devyre_claude_model_trials.go).
+	if l.devyreTryUnlisted(model) {
+		return true
+	}
+	return ended
 }
 
 func (l *devyreClaudeModelLearner) recentlyFailed(authID string, now time.Time, gap time.Duration) bool {
@@ -265,6 +297,7 @@ func (l *devyreClaudeModelLearner) run() {
 		keep[auth.ID] = struct{}{}
 	}
 	l.store.Retain(keep)
+	l.trials.retain(keep)
 	if len(credentials) == 0 {
 		return
 	}
@@ -291,29 +324,87 @@ func (l *devyreClaudeModelLearner) learn(auth *coreauth.Auth) {
 	ctx, cancel := context.WithTimeout(context.Background(), devyreClaudeModelsFetchTimeout)
 	defer cancel()
 	entries, errFetch := l.fetchAll(ctx, auth)
+	l.logFirstLongLivedLookup(auth, entries, errFetch)
 	acrossBackstop := l.forbidden.note(auth.ID, devyreListForbidden(errFetch), l.now())
-	if _, had := l.store.Get(auth.ID); !had && errFetch != nil && devyreDefinitiveRefusal(errFetch, auth, acrossBackstop) {
+	definitive := errFetch != nil && devyreDefinitiveRefusal(errFetch, auth, acrossBackstop)
+	if definitive {
+		l.mu.Lock()
+		l.refusedLists[auth.ID] = devyreListStatus(errFetch)
+		first := !l.said[auth.ID]
+		l.said[auth.ID] = true
+		l.mu.Unlock()
+		// Said once a launch: asked again, it answers the same (about 380 times a day for one
+		// account before).
+		entry := log.WithError(errFetch).WithField("auth_index", auth.Index)
+		if first {
+			entry.Warn("claude account models: Anthropic refused the lookup for a credential; its catalog stands, and a model no list names is sent to it on trial")
+		} else {
+			entry.Debug("claude account models: Anthropic refused the lookup for a credential again")
+		}
+	}
+	if _, had := l.store.Get(auth.ID); !had && definitive {
 		// Asking again soon cannot change it: answered, with no models of its own, so the
 		// account's list is known (Pending). One that answered before keeps that answer.
-		log.WithError(errFetch).Warnf("claude account models: Anthropic refused the lookup for a credential (index=%s); its catalog stands", auth.Index)
 		entries, errFetch = nil, nil
 	}
 	if errFetch != nil {
 		l.mu.Lock()
 		l.failedAt[auth.ID] = l.now()
 		l.mu.Unlock()
-		log.WithError(errFetch).Warnf("claude account models: could not ask Anthropic for auth=%s; keeping what it had", auth.ID)
+		if !definitive {
+			log.WithError(errFetch).WithField("auth_index", auth.Index).Warn("claude account models: could not ask Anthropic for a credential; keeping what it had")
+		}
 		return
 	}
 	l.mu.Lock()
 	delete(l.failedAt, auth.ID)
+	if len(entries) > 0 {
+		delete(l.refusedLists, auth.ID)
+		delete(l.said, auth.ID)
+	}
 	l.mu.Unlock()
 	learned := claudeaccountmodels.Learned{At: l.now(), Entries: entries}
 	if !l.store.Set(auth.ID, learned) {
 		return
 	}
-	log.Infof("claude account models: auth=%s models=%s", auth.ID, strings.Join(learned.IDs(), ","))
+	log.WithField("auth_index", auth.Index).Infof("claude account models: models=%s", strings.Join(learned.IDs(), ","))
 	l.register(auth)
+}
+
+// logFirstLongLivedLookup says, once a launch for each inference-only credential (a long-lived
+// token's scope), what its first models lookup answered: its status and how many models it named,
+// never a token. Whether such a token may read its account's list is what the first real one
+// tells (round 5 of Anvil's convenience audit, finding 3).
+func (l *devyreClaudeModelLearner) logFirstLongLivedLookup(auth *coreauth.Auth, entries []claudeaccountmodels.Entry, errFetch error) {
+	if !coreauth.InferenceOnly(auth) {
+		return
+	}
+	l.mu.Lock()
+	first := !l.looked[auth.ID]
+	l.looked[auth.ID] = true
+	l.mu.Unlock()
+	if !first {
+		return
+	}
+	status := http.StatusOK
+	if errFetch != nil {
+		status = devyreListStatus(errFetch)
+	}
+	fields := log.Fields{"auth_index": auth.Index, "status": status, "models": len(entries)}
+	if errFetch != nil && status == 0 {
+		fields["error"] = errFetch.Error()
+	}
+	log.WithFields(fields).Info("claude account models: a long-lived token's first lookup here")
+}
+
+// devyreListStatus is the status a refused lookup was answered with (executor.DevyreModelListRefused),
+// 0 for one that got no answer.
+func devyreListStatus(err error) int {
+	var refused interface{ ListStatus() int }
+	if errors.As(err, &refused) {
+		return refused.ListStatus()
+	}
+	return 0
 }
 
 // fetchAll reads every page of one credential's list.

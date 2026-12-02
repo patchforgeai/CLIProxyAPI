@@ -16,6 +16,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 // fakeClaudeModels is a learner's world: credentials, a clock, and Anthropic.
@@ -573,5 +575,161 @@ func TestDevyreClaudeModels_ResolveLooksAgainSoonWhileACredentialIsPending(t *te
 	}
 	if fetched, _ := f.snapshot(); len(fetched) != 2 {
 		t.Fatalf("fetched = %v", fetched)
+	}
+}
+
+// devyreForbiddenWorld is two Claude accounts, the second's list forbidden for good (it served a
+// request, so its 403 is its answer), with trials of their own.
+func devyreForbiddenWorld(t *testing.T) (*fakeClaudeModels, *devyreClaudeModelLearner, map[string]bool) {
+	t.Helper()
+	f := newFakeClaudeModels("claude-a.json", "claude-b.json")
+	f.credentials[1].Success = 1
+	f.fail["claude-b.json"] = fmt.Errorf("claude account models: %w", &executor.DevyreModelListRefused{What: "claude account models: the list", Status: 403})
+	l := f.learner()
+	l.trials = newDevyreClaudeTrials()
+	served := map[string]bool{"claude-fable-5-2": true, "claude-opus-5-5": true}
+	l.served = func(model string) bool { return served[model] }
+	l.Ensure(context.Background())
+	idleClaude(t, l)
+	if pending, _ := l.Pending(); pending {
+		t.Fatal("both accounts answered")
+	}
+	return f, l, served
+}
+
+func devyreOnTrial(l *devyreClaudeModelLearner, authID string) []string {
+	var ids []string
+	for _, info := range l.trials.infos(authID) {
+		ids = append(ids, info.ID)
+	}
+	return ids
+}
+
+// Round 5 of Anvil's convenience audit, finding 3: a Claude model no list names is sent, on trial,
+// to the accounts whose list Anthropic forbids, and Anthropic's answer decides; never to one whose
+// list it shows, nor while a list is pending, nor for another provider's model.
+func TestDevyreClaudeModels_AModelNoListNamesGoesOnTrialWhereTheListIsForbidden(t *testing.T) {
+	f, l, served := devyreForbiddenWorld(t)
+	if !l.Resolve(context.Background(), "claude-fable-6-0") {
+		t.Fatal("a Claude model no list names is not sent to the account whose list is forbidden")
+	}
+	if got := devyreOnTrial(l, "claude-b.json"); len(got) != 1 || got[0] != "claude-fable-6-0" {
+		t.Fatalf("on trial for the forbidden account: %v", got)
+	}
+	if got := devyreOnTrial(l, "claude-a.json"); len(got) != 0 {
+		t.Fatalf("on trial for the account whose list Anthropic shows: %v", got)
+	}
+	if _, registered := f.snapshot(); registered[len(registered)-1] != "claude-b.json" {
+		t.Fatalf("registered %v, want the forbidden account's models again", registered)
+	}
+	// Another provider's model, and one a registration serves, are not.
+	if l.Resolve(context.Background(), "gpt-devyre-not-listed") || l.Resolve(context.Background(), "claude-opus-5-5") {
+		t.Fatal("a model not Claude's, or one served, went on trial")
+	}
+	_ = served
+	// Anthropic serves it: kept. Anthropic answers 404 for another: taken back, the request's own
+	// answer, and not sent on trial again for the lists' life.
+	result := l.devyreTrialResult(context.Background(), coreauth.Result{AuthID: "claude-b.json", Provider: "claude", RouteModel: "claude-fable-6-0", Success: true})
+	if !result.Success || len(devyreOnTrial(l, "claude-b.json")) != 1 {
+		t.Fatal("a model Anthropic served on trial was taken back")
+	}
+	l.Resolve(context.Background(), "claude-nobody-serves")
+	refused := l.devyreTrialResult(context.Background(), coreauth.Result{AuthID: "claude-b.json", Provider: "claude", RouteModel: "claude-nobody-serves(high)",
+		Error: &coreauth.Error{HTTPStatus: 404, Message: `{"type":"error","error":{"type":"not_found_error","message":"model: claude-nobody-serves"}}`}})
+	if refused.Error == nil || !refused.Error.IsRequestScoped() {
+		t.Fatalf("a 404 on trial: %+v, want the request's own answer", refused.Error)
+	}
+	if got := devyreOnTrial(l, "claude-b.json"); len(got) != 1 || got[0] != "claude-fable-6-0" {
+		t.Fatalf("on trial after the 404: %v, want the refused model taken back", got)
+	}
+	if l.Resolve(context.Background(), "claude-nobody-serves") {
+		t.Fatal("a model Anthropic refused everywhere it was sent went on trial again within the lists' life")
+	}
+	f.advance(devyreClaudeModelsTTL)
+	if !l.Resolve(context.Background(), "claude-nobody-serves") {
+		t.Fatal("past the lists' life it is not sent on trial again")
+	}
+	// Another credential's 404, or another model's, takes nothing back.
+	if other := l.devyreTrialResult(context.Background(), coreauth.Result{AuthID: "claude-a.json", Provider: "claude", RouteModel: "claude-fable-6-0",
+		Error: &coreauth.Error{HTTPStatus: 404}}); other.Error.IsRequestScoped() {
+		t.Fatal("a 404 of a credential the model is not on trial for is spared")
+	}
+}
+
+// No list forbidden, a Claude model no list names is refused as unknown, as before; and while a
+// list is pending, the passing refusal waits for it.
+func TestDevyreClaudeModels_NoForbiddenListSendsNothingOnTrial(t *testing.T) {
+	f := newFakeClaudeModels("claude-a.json")
+	l := f.learner()
+	l.trials = newDevyreClaudeTrials()
+	l.served = func(string) bool { return false }
+	l.Resolve(context.Background(), "claude-fable-6-0")
+	if len(devyreOnTrial(l, "claude-a.json")) != 0 {
+		t.Fatal("a model went on trial to an account whose list Anthropic shows")
+	}
+	pending := newFakeClaudeModels("claude-a.json", "claude-b.json")
+	pending.credentials[1].Success = 1
+	pending.fail["claude-b.json"] = fmt.Errorf("claude account models: %w", &executor.DevyreModelListRefused{What: "claude account models: the list", Status: 403})
+	pending.fail["claude-a.json"] = errors.New("no network yet")
+	lp := pending.learner()
+	lp.trials = newDevyreClaudeTrials()
+	lp.served = func(string) bool { return false }
+	lp.Resolve(context.Background(), "claude-fable-6-0")
+	if got := devyreOnTrial(lp, "claude-b.json"); len(got) != 0 {
+		t.Fatalf("on trial while a list is pending: %v", got)
+	}
+}
+
+// A model on trial is registered for its credential beside the catalog and the learned list.
+func TestDevyreWithAccountClaudeModelsAddsTheModelsOnTrial(t *testing.T) {
+	t.Cleanup(func() { devyreTrials.retain(map[string]struct{}{}) })
+	devyreTrials.send("claude-fable-6-0", []*coreauth.Auth{{ID: "claude-trial.json"}}, time.Now())
+	models := devyreWithAccountClaudeModels("claude-trial.json", []*ModelInfo{{ID: "claude-opus-5-5"}})
+	if len(models) != 2 || models[1].ID != "claude-fable-6-0" || models[1].Type != "claude" {
+		t.Fatalf("models %+v, want the catalog's and the one on trial", models)
+	}
+	if others := devyreWithAccountClaudeModels("claude-other.json", nil); len(others) != 0 {
+		t.Fatalf("another credential's models %+v", others)
+	}
+}
+
+// Round 5 of Anvil's convenience audit, nit: a lookup refused for good is warned of once a launch,
+// then said at debug (one account's 403 warned about 380 times a day); a long-lived token's first
+// lookup says its status once.
+func TestDevyreClaudeModels_ARefusalForGoodIsWarnedOfOnce(t *testing.T) {
+	saved := make(log.LevelHooks)
+	for level, hooks := range log.StandardLogger().Hooks {
+		saved[level] = append([]log.Hook(nil), hooks...)
+	}
+	hook := logtest.NewLocal(log.StandardLogger())
+	level := log.GetLevel()
+	log.SetLevel(log.InfoLevel)
+	t.Cleanup(func() {
+		log.SetLevel(level)
+		log.StandardLogger().ReplaceHooks(saved)
+	})
+	f, l, _ := devyreForbiddenWorld(t)
+	f.mu.Lock()
+	f.credentials[1].Metadata = map[string]any{"setup_token": true}
+	f.mu.Unlock()
+	for range 3 {
+		f.advance(devyreClaudeModelsTTL)
+		l.Ensure(context.Background())
+		idleClaude(t, l)
+	}
+	warned, first := 0, 0
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == log.WarnLevel && strings.Contains(entry.Message, "claude account models") {
+			warned++
+		}
+		if strings.Contains(entry.Message, "a long-lived token's first lookup here") {
+			first++
+			if entry.Data["status"] != 403 {
+				t.Fatalf("first lookup's status %v, want 403", entry.Data["status"])
+			}
+		}
+	}
+	if warned != 1 || first != 1 {
+		t.Fatalf("warned %d times and said the first lookup %d times, want once each", warned, first)
 	}
 }

@@ -41,3 +41,8 @@ func (e *DevyreModelListRefused) SignInRefused() bool {
 func (e *DevyreModelListRefused) ListForbidden() bool {
 	return e.Status == 403
 }
+
+// ListStatus is the provider's HTTP status, for the lines that say what a lookup answered.
+func (e *DevyreModelListRefused) ListStatus() int {
+	return e.Status
+}
