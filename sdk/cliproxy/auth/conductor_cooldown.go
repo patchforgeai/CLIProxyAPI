@@ -1027,6 +1027,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			}
 		}
 
+		devyreNoteAPIRefusalHeld(auth, result) // devyre: held whole by the API's refusal (devyre_sign_in.go)
 		_ = m.persist(ctx, auth)
 		authSnapshot = auth.Clone()
 		if trackCooldownState {

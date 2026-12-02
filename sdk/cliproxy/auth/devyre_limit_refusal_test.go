@@ -554,3 +554,63 @@ func TestDevyreAnIncidentPastTheHoldSignsNothingOut(t *testing.T) {
 		t.Fatalf("after a request that worked: listed %q, want fine", state)
 	}
 }
+
+// The attack on round 4's next fixes (round3/probes/zz_attack_r3_test.go): a refresh while the API
+// kept refusing (the loop's, every few hours) cleared the refusal, so the row read signed in, the
+// waiting sessions woke, and the next 401 put it back. It stays refusing through the refresh, which
+// still lifts the hold for the next try; only a request that works clears it.
+func TestDevyreAKeptRefusalStaysThroughARefresh(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	const model = "model-a"
+	m, a := devyreRenewedManager(t, model)
+	refusal := &Error{HTTPStatus: http.StatusUnauthorized, Message: "authentication_error: Invalid bearer token"}
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: model, Success: false, Error: refusal})
+	cur, _ := m.GetByID(a.ID)
+	// The second try, 31 minutes on, on a refreshed token, as MarkResult notes it.
+	cur.Metadata["access_token"] = "devyre-test-access-refreshed"
+	devyreNoteAPIRefusal(cur, Result{Error: refusal}, cur.devyreAPIRefused.at.Add(31*time.Minute))
+	devyreNoteAPIRefusalHeld(cur, Result{Error: refusal})
+	m.mu.Lock()
+	m.auths[cur.ID] = cur
+	m.mu.Unlock()
+	if state := SignInListedStatusOf(cur, time.Now()).State; state != SignInRefusing {
+		t.Fatalf("before the refresh: listed %q, want refusing", state)
+	}
+	// A refresh: new tokens, the hold lifted for the next try.
+	refreshed := cur.Clone()
+	refreshed.Metadata["access_token"] = "devyre-test-access-after-refresh"
+	refreshed.Metadata["refresh_token"] = "devyre-test-refresh-2"
+	if _, err := m.Update(WithSkipPersist(context.Background()), refreshed); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := m.GetByID(cur.ID)
+	if after.Unavailable {
+		t.Fatal("the refresh left the credential held: no next try could be made")
+	}
+	if listed := SignInListedStatusOf(after, time.Now()); listed.State != SignInRefusing || !listed.NextTryAt.IsZero() {
+		t.Fatalf("after the refresh: listed %+v, want refusing with no hold", listed)
+	}
+	if DevyreSignedOut(after) {
+		t.Fatal("after the refresh, a model lookup reads it as signed out")
+	}
+	// A request that works clears it.
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: model, Success: true})
+	cleared, _ := m.GetByID(a.ID)
+	if state := SignInListedStatusOf(cleared, time.Now()).State; state != SignInFine {
+		t.Fatalf("after a request that worked: listed %q, want fine", state)
+	}
+	// A refusal of one model alone, at two tries, is listed for no account once its hold lifts.
+	one := devyreRefusalAPIRefused(model, time.Now().Add(30*time.Minute))
+	one.Unavailable, one.LastError = false, nil
+	at := time.Now()
+	devyreNoteAPIRefusal(one, Result{Error: refusal}, at)
+	devyreNoteAPIRefusalHeld(one, Result{Error: refusal})
+	one.Metadata["access_token"] = "devyre-test-access-2"
+	devyreNoteAPIRefusal(one, Result{Error: refusal}, at.Add(31*time.Minute))
+	devyreNoteAPIRefusalHeld(one, Result{Error: refusal})
+	if state := SignInListedStatusOf(one, at.Add(31*time.Minute)).State; state != SignInFine {
+		t.Fatalf("one model's refusal: listed %q, want nothing", state)
+	}
+}

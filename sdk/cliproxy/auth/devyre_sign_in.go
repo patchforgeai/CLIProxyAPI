@@ -179,14 +179,16 @@ const (
 )
 
 // apiRefusals is a credential's tries in a row whose access token the provider's API refused: the
-// digest of the last token refused, when, how many tries, since when, and the API's answer. In
-// memory: a restart tries the credential afresh.
+// digest of the last token refused, when, how many tries, since when, the API's answer, and whether
+// the last refusal held the credential as a whole (not one model of it). In memory: a restart
+// tries the credential afresh.
 type apiRefusals struct {
 	token  string
 	at     time.Time
 	since  time.Time
 	count  int
 	answer string
+	whole  bool
 }
 
 // devyreNoteAPIRefusal counts a request's result toward the credential's API refusals: one that
@@ -215,6 +217,18 @@ func devyreNoteAPIRefusal(auth *Auth, result Result, now time.Time) {
 	auth.devyreAPIRefused = apiRefusals{token: token, at: now, since: since, count: last.count + 1, answer: apiAnswer(result.Error)}
 }
 
+// devyreNoteAPIRefusalHeld notes, once a request's result is applied, whether the API's refusal
+// it met holds the credential as a whole: what a refusal the router keeps meeting stays listed by
+// through a refresh, which lifts the hold so the next try can be made (Manager.Update) but leaves
+// the API refusing (the attack on round 4's fixes: each refresh flipped the row to signed in and
+// woke the waiting sessions until the next 401). Only a request that works clears it.
+func devyreNoteAPIRefusalHeld(auth *Auth, result Result) {
+	if auth == nil || result.Success || !apiRefused(result.Error) || auth.devyreAPIRefused.count == 0 {
+		return
+	}
+	auth.devyreAPIRefused.whole = auth.Unavailable && apiRefused(auth.LastError)
+}
+
 // apiRefused reports whether err is the API refusing an access token: a 401, never an invalid grant.
 func apiRefused(err *Error) bool {
 	return err != nil && !isInvalidGrantResultError(err) &&
@@ -236,26 +250,24 @@ func apiAnswer(err *Error) string {
 // holds it for that model alone, and is not listed), where the router renews that token
 // (RenewsAccessToken). Such a refusal is retrying (SignInReasonUnauthorized) while upstream holds
 // the credential back until its next try, and refusing (SignInRefusing) once the API refused a
-// just-refreshed token at apiRefusalsKept tries in a row, with since when, held or not, until a
-// request works: never ended.
+// just-refreshed token at apiRefusalsKept tries in a row, with since when, held or not, a refresh
+// between included, until a request works: never ended.
 func SignInListedStatusOf(auth *Auth, now time.Time) SignInStatus {
 	status := SignInStatusOf(auth)
-	if status.State != SignInFine || auth == nil {
+	if status.State != SignInFine || auth == nil || !RenewsAccessToken(auth) {
 		return status
 	}
 	refused := auth.LastError
-	if !apiRefused(refused) || !auth.Unavailable || !RenewsAccessToken(auth) {
-		return status
-	}
+	held := apiRefused(refused) && auth.Unavailable
 	next := time.Time{}
-	if auth.NextRetryAfter.After(now) {
+	if held && auth.NextRetryAfter.After(now) {
 		next = auth.NextRetryAfter
 	}
 	refusals := auth.devyreAPIRefused
-	if refusals.count >= apiRefusalsKept {
+	if refusals.count >= apiRefusalsKept && (held || refusals.whole) {
 		return SignInStatus{State: SignInRefusing, Reason: SignInReasonUnauthorized, Answer: refusals.answer, Since: refusals.since, NextTryAt: next}
 	}
-	if next.IsZero() {
+	if !held || next.IsZero() {
 		return status
 	}
 	return SignInStatus{State: SignInRetrying, Reason: SignInReasonUnauthorized, Answer: apiAnswer(refused), Since: refusals.since, NextTryAt: next}

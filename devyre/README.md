@@ -506,7 +506,12 @@ One the router keeps meeting has a state of its own: once the API refused a just
 two tries in a row (`apiRefusals`, tries at least 10 minutes apart, each on a token other than the
 last one refused), it is listed as `refusing` (reason `unauthorized`, the API's answer at most 200
 bytes cut between characters, `since` its first refusal, `next_try_at` while it is held), held or
-not, until a request on it works (in memory: a restart tries it afresh). It stays a passing refusal
+not, a refresh between included, until a request on it works (in memory: a restart tries it
+afresh). A refresh lifts the hold so the next try can be made, and once listed it the refusal
+stayed listed only while held: each refresh, every few hours, read as signed in again and woke the
+waiting sessions until the next 401 (the attack on round 4's next fixes). What the refusal held is
+noted as each result is applied (`devyreNoteAPIRefusalHeld`): the credential as a whole, never one
+model of it beside others that serve. It stays a passing refusal
 in every decision above, tried again at each next try, its token refreshed first. It never ends the
 sign-in: the round that listed it as ended after two tries (`api_refused`, never released) made a
 provider's incident that outlasts the 30-minute hold a sign-out of every account, with nothing to
