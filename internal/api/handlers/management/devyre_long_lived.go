@@ -233,18 +233,37 @@ func devyreReplacedTokenLeftAt(auth *coreauth.Auth) (time.Time, bool) {
 }
 
 // devyreDeleteAuthFileByName is deleteAuthFileByName, which also ends the long-lived token the
-// file held once it is gone: ended is nil for a file that held none, else whether an answer said
-// the token ended.
+// file held once it is gone, and the replaced ones it kept to end: ended is nil for a file that
+// held none, else whether an answer said every one of them ended.
 func (h *Handler) devyreDeleteAuthFileByName(ctx context.Context, name string) (deleted string, status int, ended *bool, err error) {
-	var token *devyreLongLivedToken
+	var tokens []*devyreLongLivedToken
 	if target := h.findAuthForDelete(name); target != nil {
-		token = devyreLongLivedTokenFrom(target)
+		if token := devyreLongLivedTokenFrom(target); token != nil {
+			tokens = append(tokens, token)
+		}
+		// The tokens a new sign-in replaced that it had yet to end (a removal within ten minutes of
+		// a renewal): the file that kept them goes, so they are ended with it (the attack's third
+		// round: they went with the file, still working, with no word).
+		for _, replaced := range devyreReplacedTokensOf(target) {
+			tokens = append(tokens, &devyreLongLivedToken{
+				index:           target.SignInIndex(),
+				proxyURL:        target.ProxyURL,
+				accessToken:     replaced.AccessToken,
+				revocationToken: replaced.RevocationToken,
+			})
+		}
 	}
 	deleted, status, err = h.deleteAuthFileByName(ctx, name)
-	if err != nil || token == nil {
+	if err != nil || len(tokens) == 0 {
 		return deleted, status, nil, err
 	}
-	said := h.devyreEndLongLivedToken(ctx, token)
+	// Ended only where every one of them was: any left makes the answer "left".
+	said := true
+	for _, token := range tokens {
+		if !h.devyreEndLongLivedToken(ctx, token) {
+			said = false
+		}
+	}
 	return deleted, status, &said, nil
 }
 

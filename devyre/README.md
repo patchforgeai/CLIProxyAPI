@@ -524,8 +524,9 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   long-lived token in a run logs whether its rate-limit headers came.
 - `DELETE /v8/management/credentials?name=` of one asks `platform.claude.com/v1/oauth/token/revoke`
   (RFC 7009, where Claude Code's sign-out sends its refresh token; the body in that order:
-  `token`, `token_type_hint`, `client_id`) for the kept refresh token and the token itself, five
-  seconds at most, and answers `long_lived_token`: `ended` where a revocation answered 200 and a
+  `token`, `token_type_hint`, `client_id`) for the kept refresh token and the token itself, and for
+  each replaced token the file kept to end (a removal within ten minutes of a renewal), five
+  seconds at most each, and answers `long_lived_token`: `ended` where, for every one of them, a revocation answered 200 and a
   count of a message's tokens (`/v1/messages/count_tokens`, the cheapest inference request, which
   this scope must be taken for and Claude Code asks with OAuth; it spends no usage), which took the
   token just before, refused it afterwards (a 200 alone proves nothing: RFC 7009 answers it for a

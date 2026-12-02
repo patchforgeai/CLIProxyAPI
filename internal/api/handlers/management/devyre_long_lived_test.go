@@ -138,6 +138,27 @@ func TestDevyreRemovingALongLivedTokenEndsIt(t *testing.T) {
 		}
 	}
 
+	// A removal within ten minutes of a renewal: the replaced token the file kept to end is ended
+	// with it, and the answer says "left" unless every one of them was (the attack's third round).
+	for _, ended := range []bool{true, false} {
+		said = ended
+		asked = nil
+		authDir := t.TempDir()
+		name := "claude-0a1b2c3d-renewed@example.com.json"
+		kept := map[string]any{}
+		for key, value := range long {
+			kept[key] = value
+		}
+		kept[coreauth.MetadataReplacedTokens] = []any{map[string]any{"access_token": "devyre-test-replaced", "due_at": time.Now().Add(5 * time.Minute).UTC().Format(time.RFC3339)}}
+		h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, devyreLongLivedFile(t, authDir, name, kept))
+		h.tokenStore = &memoryAuthStore{}
+		answer := devyreDelete(t, h, name)
+		want := map[bool]string{true: "ended", false: "left"}[ended]
+		if answer["long_lived_token"] != want || len(asked) != 2 || asked[1].accessToken != "devyre-test-replaced" {
+			t.Fatalf("answer %v after %d revocations, want %q and the replaced token ended too", answer, len(asked), want)
+		}
+	}
+
 	asked = nil
 	authDir := t.TempDir()
 	name := "claude-0a1b2c3d-other@example.com.json"
