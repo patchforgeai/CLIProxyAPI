@@ -148,9 +148,14 @@ func TokenDigest(token string) string {
 
 // sentWithAnother reports whether result answered a request sent with another access token than
 // the one auth holds now: one a renewal or a new sign-in replaced while the request was in flight,
-// whose answer (revoked, refused) says nothing of the token the credential holds.
+// whose answer (revoked, refused) says nothing of the token the credential holds. Never for an API
+// key, nor a credential that holds no access token: nothing replaces theirs.
 func sentWithAnother(auth *Auth, result Result) bool {
-	return result.SentWith != "" && result.SentWith != tokenDigest(authAccessToken(auth))
+	if result.SentWith == "" || auth == nil || auth.AuthKind() == AuthKindAPIKey {
+		return false
+	}
+	current := authAccessToken(auth)
+	return current != "" && result.SentWith != tokenDigest(current)
 }
 
 // longLivedState is what the router keeps in memory of a long-lived token beyond its sign-in: since

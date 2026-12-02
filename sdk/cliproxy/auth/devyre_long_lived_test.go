@@ -315,3 +315,17 @@ func TestDevyreAnInferenceOnlyTokenWithARefreshTokenRenews(t *testing.T) {
 		t.Fatalf("long-lived %v, inference-only %v, renewed %v; want renewed, inference-only", LongLived(auth), InferenceOnly(auth), RenewsAccessToken(auth))
 	}
 }
+
+// An API key's refusal is never taken for a replaced token's: nothing replaces a key, and the key
+// the request carried is no access token the credential holds (the live router's limit test met
+// a signed-out key's 401 spared so).
+func TestDevyreAnAPIKeysRefusalIsNeverAReplacedTokens(t *testing.T) {
+	key := &Auth{Provider: "claude", Attributes: map[string]string{"api_key": "sk-test"}}
+	if sentWithAnother(key, Result{SentWith: TokenDigest("sk-test")}) {
+		t.Fatal("an API key's refusal read as a replaced token's")
+	}
+	empty := &Auth{Provider: "claude", Metadata: map[string]any{}}
+	if sentWithAnother(empty, Result{SentWith: TokenDigest("x")}) {
+		t.Fatal("a credential with no access token read a refusal as a replaced token's")
+	}
+}
