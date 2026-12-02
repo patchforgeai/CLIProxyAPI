@@ -79,8 +79,13 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 		entry["terms_held"] = held
 	}
 	status := coreauth.SignInListedStatusAcrossRestarts(auth, time.Now())
-	// Since when the token file keeps the API refusing the token: none means a request on it worked
-	// since (or it never kept refusing), which a supervising app reads so (the attack's fourth round).
+	// Since when the token file keeps the API refusing the token, null for none: a request on it
+	// worked since (or it never kept refusing), which a supervising app reads so (the attack's
+	// fourth round). Listed for every sign-in with an access token, so a supervising app tells this
+	// router's null from an older router that says nothing of it (the fifth round).
+	if _, ok := signIn["access_expires_at"]; ok {
+		signIn["refused_since"] = nil
+	}
 	if since, ok := coreauth.APIRefusedSince(auth); ok {
 		signIn["refused_since"] = since.UTC()
 	}

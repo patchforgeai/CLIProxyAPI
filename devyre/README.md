@@ -480,7 +480,8 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   refusing once the API refused it at two tries in a row at least ten minutes apart (the same
   token), cleared by a request that works. Since when the API has refused it is kept in its file
   once it is refusing (`api_refused_since`, `devyreNoteAPIRefusal`; one refusal alone is not kept)
-  and listed (`sign_in.refused_since`: none means a request worked since), so after a restart,
+  and listed (`sign_in.refused_since`, null for none, for every sign-in with an access token: null
+  means a request worked since, where an older router lists no such field), so after a restart,
   which forgets the tries counted in memory, the listing still says refusing since then
   (`SignInListedStatusAcrossRestarts`) and its next refusal counts from then; routing tries it as
   before, and a request that works clears it. Only the API's words that it ended or was revoked end

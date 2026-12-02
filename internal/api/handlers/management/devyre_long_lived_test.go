@@ -252,8 +252,8 @@ func TestDevyreTheListingSaysALongLivedToken(t *testing.T) {
 	if signIn["long_lived"] != true || signIn["renews"] != false || signIn["ends_at"] == nil {
 		t.Fatalf("sign_in %v, want long_lived, not renewed, with its end", signIn)
 	}
-	if _, said := signIn["refused_since"]; said {
-		t.Fatal("a token the API never kept refusing is listed with a refusal's start")
+	if since, said := signIn["refused_since"]; !said || since != nil {
+		t.Fatalf("refused_since %v (listed %v), want null: a router that keeps none says so", since, said)
 	}
 	// The file keeps since when the API has refused it: listed, so a supervising app reads its
 	// absence as a request having worked since (the attack's fourth round).
