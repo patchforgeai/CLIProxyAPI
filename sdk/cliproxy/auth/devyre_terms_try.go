@@ -35,8 +35,8 @@ const (
 	termsTryModel = "claude-haiku-4-5"
 )
 
-// devyreArmTermsTry sets the credential's try for at, replacing one set before. The caller holds
-// m.mu.
+// devyreArmTermsTry sets the credential's try for at by the wall clock, replacing one set before.
+// The caller holds m.mu.
 func (m *Manager) devyreArmTermsTry(authID string, at time.Time) {
 	if m == nil || authID == "" || at.IsZero() {
 		return
@@ -47,7 +47,10 @@ func (m *Manager) devyreArmTermsTry(authID string, at time.Time) {
 	if timer := m.devyre.termsTries[authID]; timer != nil {
 		timer.Stop()
 	}
-	m.devyre.termsTries[authID] = time.AfterFunc(time.Until(at), func() { m.devyreTryTerms(authID) })
+	// The wall-clock remainder, as the try checks it: a wall clock stepped back while the hold
+	// waits leaves the monotonic remainder spent, and a timer armed by it would fire and re-arm
+	// at once, over and over, each time taking the manager's lock (the attack's fifth round).
+	m.devyre.termsTries[authID] = time.AfterFunc(time.Until(at.Round(0)), func() { m.devyreTryTerms(authID) })
 }
 
 // devyreStopTermsTries stops every try set (the manager's stop).

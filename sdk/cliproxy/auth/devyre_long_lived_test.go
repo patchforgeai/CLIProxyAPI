@@ -9,6 +9,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"unsafe"
 )
 
 // devyreLongLivedManager registers a long-lived Claude token that ends at ends.
@@ -655,5 +656,53 @@ func TestDevyreAHoldDueByTheWallClockIsAskedAtTheTickAfterASleep(t *testing.T) {
 	m.mu.Unlock()
 	if timers != 0 {
 		t.Fatalf("%d timers left once the hold was let go", timers)
+	}
+}
+
+// The attack's fifth round (its probe): the wall clock stepped back an hour while a hold waits, its
+// next try an hour ahead by the wall clock and already past by the monotonic one. The try finds it
+// not due and arms itself again by the wall-clock remainder, as it checks it: once, not over and
+// over (it re-armed 47,549 times in a second before, each time taking the manager's lock).
+func TestDevyreAHoldAfterTheClockSteppedBackArmsOnce(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	terms := &Error{HTTPStatus: http.StatusBadRequest, Message: termsRefusal{}.Error()}
+	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
+	t.Cleanup(m.devyreStopTermsTries)
+	asks := 0
+	m.devyre.termsAsk = func(context.Context, *Auth, string) error { asks++; return nil }
+	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: terms, SentWith: TokenDigest("devyre-test-long-lived")})
+
+	// A time an hour ahead by the wall clock and a second behind by the monotonic one, as a step
+	// back leaves the hold's next try (Go's Time keeps both readings; set here as the step would).
+	type timeLayout struct {
+		wall uint64
+		ext  int64
+		loc  unsafe.Pointer
+	}
+	now := time.Now()
+	next := now.Add(time.Hour)
+	(*timeLayout)(unsafe.Pointer(&next)).ext = (*timeLayout)(unsafe.Pointer(&now)).ext - int64(time.Second)
+	if !next.Round(0).After(time.Now().Round(0)) || time.Until(next) > 0 {
+		t.Fatalf("could not build the stepped time: wall ahead %v, monotonic remainder %v", next.Round(0).After(time.Now().Round(0)), time.Until(next))
+	}
+	m.mu.Lock()
+	m.auths[a.ID].devyreLongLived.termsNextTry = next
+	m.mu.Unlock()
+
+	m.devyreTryTerms(a.ID) // the hold's timer firing at its monotonic end
+	seen := map[*time.Timer]bool{}
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		m.mu.Lock()
+		if timer := m.devyre.termsTries[a.ID]; timer != nil {
+			seen[timer] = true
+		}
+		m.mu.Unlock()
+		time.Sleep(time.Millisecond)
+	}
+	if len(seen) != 1 || asks != 0 {
+		t.Fatalf("%d timers armed and %d asks in 300 ms, want one timer waiting for the wall clock", len(seen), asks)
 	}
 }
