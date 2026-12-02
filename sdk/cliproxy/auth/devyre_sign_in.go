@@ -456,13 +456,18 @@ func signInRetryingMessage(kind tokenrefresh.Kind) string {
 }
 
 // devyreKeepSignInState carries what existing's refreshes said over to its replacement with the
-// same tokens (a file the watcher read again, the router's own write of it): a passing failure,
-// and a sign-in the provider refused for good, which the file alone does not say in full. New
-// tokens (a new sign-in) are a new chance, and take none of it.
+// same tokens (a file the watcher read again, the router's own write of it, a config reload's API
+// key): a passing failure, and a sign-in the provider refused for good, which the file alone does
+// not say in full; and what its last replies said of its limits (its quota snapshot, which a
+// replacement starts without: the watcher's first load, just after the port opens, dropped the
+// headers of a start's first replies, and with them a long-lived account's only readings; round 5
+// of Anvil's convenience audit, finding 1). New tokens (a new sign-in) are a new chance, and take
+// none of it.
 func devyreKeepSignInState(existing, replacement *Auth) {
 	if existing == nil || replacement == nil {
 		return
 	}
+	replacement.Quota = mergeQuotaObservation(replacement.Quota, existing.Quota)
 	if !replacement.devyreSignIn.active() {
 		replacement.devyreSignIn = existing.devyreSignIn
 	}

@@ -186,3 +186,32 @@ func TestDevyreAnAPIKeysRefusalIsNoPassingOne(t *testing.T) {
 		t.Fatalf("an API key's 401 is listed %+v", status)
 	}
 }
+
+// Round 5 of Anvil's convenience audit, finding 1: a credential replaced by one with the same
+// tokens (the watcher's first load just after the port opens, a config reload of an API key, a
+// file read again) keeps what its last replies said of its limits, its readings' header windows;
+// one with another key starts without them.
+func TestDevyreAReplacementWithTheSameTokensKeepsItsQuotaSnapshot(t *testing.T) {
+	ctx := WithSkipPersist(context.Background())
+	m := NewManager(nil, nil, nil)
+	observed := time.Now().Add(-time.Minute).Truncate(time.Second)
+	signals := map[string]string{"Anthropic-Ratelimit-Unified-7d_oi-Status": "rejected"}
+	auth := &Auth{ID: "claude:apikey:devyre", Provider: "claude", Attributes: map[string]string{AttributeAPIKey: "key-a"},
+		Quota: QuotaState{Signals: signals, ObservedAt: observed}}
+	if _, errRegister := m.Register(ctx, auth); errRegister != nil {
+		t.Fatal(errRegister)
+	}
+	if _, errUpdate := m.Update(ctx, &Auth{ID: auth.ID, Provider: "claude", Attributes: map[string]string{AttributeAPIKey: "key-a"}}); errUpdate != nil {
+		t.Fatal(errUpdate)
+	}
+	current, _ := m.GetByID(auth.ID)
+	if !current.Quota.ObservedAt.Equal(observed) || current.Quota.Signals["Anthropic-Ratelimit-Unified-7d_oi-Status"] != "rejected" {
+		t.Fatalf("quota after a replacement with the same key: %+v, want the snapshot kept", current.Quota)
+	}
+	if _, errUpdate := m.Update(ctx, &Auth{ID: auth.ID, Provider: "claude", Attributes: map[string]string{AttributeAPIKey: "key-b"}}); errUpdate != nil {
+		t.Fatal(errUpdate)
+	}
+	if current, _ = m.GetByID(auth.ID); len(current.Quota.Signals) != 0 {
+		t.Fatalf("quota after another key: %+v, want none of the other key's", current.Quota)
+	}
+}
