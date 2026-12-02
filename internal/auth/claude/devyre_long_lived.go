@@ -38,9 +38,13 @@ const (
 	// sends its refresh token.
 	RevokeURL = "https://platform.claude.com/v1/oauth/token/revoke"
 
-	// ModelsURL is what proves a revoked token ended: the cheapest request a token can make, the
-	// models list, which Claude refuses (401) for a token it no longer takes.
-	ModelsURL = "https://api.anthropic.com/v1/models?limit=1"
+	// CountTokensURL is what proves a revoked token ended: the cheapest inference request, which a
+	// token of `user:inference` must be taken for (Claude Code's own `countTokens` asks it so, with
+	// OAuth, where it never asks the models list), and which Claude refuses (401) for a token it no
+	// longer takes. It counts a message's tokens and spends none of the plan's usage.
+	CountTokensURL = "https://api.anthropic.com/v1/messages/count_tokens?beta=true"
+	// countTokensModel is the model the count is asked on: one every plan serves.
+	countTokensModel = "claude-haiku-4-5"
 
 	revokeTimeout = 5 * time.Second
 
@@ -200,10 +204,9 @@ type revokeRequest struct {
 // its grant's refresh token where its answer gave one (what Claude Code's own sign-out sends, which
 // RFC 7009 has end the access tokens of that grant too), and the token itself. A 200 proves
 // nothing (RFC 7009 gives one for a token the server holds invalid, and maybe for one it does not
-// revoke at all), so it reports the token ended only when the models list, asked with it just
-// before, took it (200), and asked again after a 200 refuses it (401 or 403): a list that refuses
-// such a token while it still works (a scope it does not take) proves nothing either, and the
-// token reads as left. Each answer's status is logged, never a token. Claude Code never revokes a
+// revoke at all), so it reports the token ended only when a count of a message's tokens, asked with
+// it just before, took it (200), and asked again after a 200 refuses it (401 or 403): one refused
+// while the token still works proves nothing either, and the token reads as left. Each answer's status is logged, never a token. Claude Code never revokes a
 // long-lived token itself: it points the person at claude.ai's settings for Claude Code (2.1.326
 // and later).
 func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessToken, revocationToken string) bool {
@@ -228,28 +231,30 @@ func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessTo
 	return ended
 }
 
-// tokenAnswer asks for the models list with token and returns the answer's status, 0 when none
-// came.
+// tokenAnswer asks for a count of a message's tokens with token, as Claude Code asks it, and
+// returns the answer's status, 0 when none came.
 func (o *ClaudeAuth) tokenAnswer(ctx context.Context, token string) int {
 	if o == nil || o.httpClient == nil {
 		return 0
 	}
 	ctx, cancel := context.WithTimeout(ctx, revokeTimeout)
 	defer cancel()
-	req, errRequest := http.NewRequestWithContext(ctx, http.MethodGet, ModelsURL, nil)
+	body := `{"model":"` + countTokensModel + `","messages":[{"role":"user","content":"foo"}]}`
+	req, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, CountTokensURL, strings.NewReader(body))
 	if errRequest != nil {
 		return 0
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Anthropic-Version", "2023-06-01")
-	req.Header.Set("Anthropic-Beta", "oauth-2025-04-20")
+	req.Header.Set("Anthropic-Beta", "oauth-2025-04-20,token-counting-2024-11-01")
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	resp, errDo := o.httpClient.Do(req)
 	if errDo != nil {
 		return 0
 	}
 	if errClose := resp.Body.Close(); errClose != nil {
-		log.Errorf("failed to close the models list's answer: %v", errClose)
+		log.Errorf("failed to close the token count's answer: %v", errClose)
 	}
 	return resp.StatusCode
 }

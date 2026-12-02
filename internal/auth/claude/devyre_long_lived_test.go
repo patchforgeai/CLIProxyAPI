@@ -122,17 +122,23 @@ func TestDevyreALongLivedAnswerWithoutALifeIsTheYearAsked(t *testing.T) {
 
 // Ending a long-lived token asks Claude's revocation endpoint for its grant and the token, in the
 // shape Claude Code's sign-out sends. A 200 proves nothing (the attack's finding 5): the token is
-// ended only when the models list took it just before and refuses it afterwards.
+// ended only when a count of a message's tokens took it just before and refuses it afterwards
+// (the second round's minor 5: a count, which this scope must be taken for, never the models list,
+// which Claude Code never asks with OAuth).
 func TestDevyreALongLivedTokenIsRevokedAsClaudeCodeRevokesAndProvedEnded(t *testing.T) {
 	type sent struct{ hint, token, body string }
 	var asked []sent
 	var proofs []string
 	answer := map[string]int{"refresh_token": http.StatusOK, "access_token": http.StatusBadRequest}
-	// The models list's answer to the token before any revocation of it, and after one.
+	// The count's answer to the token before any revocation of it, and after one.
 	before, after := http.StatusOK, http.StatusUnauthorized
 	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		switch {
-		case req.URL.String() == ModelsURL && req.Method == http.MethodGet:
+		case req.URL.String() == CountTokensURL && req.Method == http.MethodPost:
+			raw, _ := io.ReadAll(req.Body)
+			if !strings.Contains(string(raw), `"messages"`) || !strings.Contains(req.Header.Get("Anthropic-Beta"), "token-counting") {
+				t.Fatalf("a count asked as %s with betas %q", raw, req.Header.Get("Anthropic-Beta"))
+			}
 			proofs = append(proofs, req.Header.Get("Authorization"))
 			status := before
 			if len(asked) > 0 {
@@ -161,17 +167,17 @@ func TestDevyreALongLivedTokenIsRevokedAsClaudeCodeRevokesAndProvedEnded(t *test
 		t.Fatalf("revocations %+v, want the grant's (%s) then the token's", asked, want)
 	}
 	if len(proofs) != 2 || proofs[0] != "Bearer devyre-test-long-lived" || proofs[1] != proofs[0] {
-		t.Fatalf("proofs %v, want the models list asked with the token before and after", proofs)
+		t.Fatalf("proofs %v, want a count asked with the token before and after", proofs)
 	}
 	// A 200 and a token that still works: left.
 	after = http.StatusOK
 	if revoke("devyre-test-grant") {
 		t.Fatal("a token that still works after its revocation reads as ended")
 	}
-	// A models list that refuses the token while it still works proves nothing: left.
+	// A count refused while the token still works proves nothing: left.
 	before, after = http.StatusForbidden, http.StatusForbidden
 	if revoke("devyre-test-grant") {
-		t.Fatal("a token the models list never took reads as ended")
+		t.Fatal("a token the count never took reads as ended")
 	}
 	// No 200 at all: left, and nothing asked with the token after.
 	before, after = http.StatusOK, http.StatusUnauthorized
