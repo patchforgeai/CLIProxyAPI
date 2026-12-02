@@ -282,3 +282,131 @@ func TestDevyreAPlanTheProfileAnswersIsKept(t *testing.T) {
 		t.Fatalf("plan kept %s, want %s", plan, want)
 	}
 }
+
+// devyreRefusedExchanges answers the long-lived exchange (the one with `expires_in`) with
+// refusal, and the four-week one with fourWeeks (a refusal too where it starts with a status),
+// recording each exchange's body.
+func devyreRefusedExchanges(t *testing.T, refusal string, fourWeeks string, bodies *[]string) *ClaudeAuth {
+	t.Helper()
+	answer := func(req *http.Request, text string) *http.Response {
+		if status, body, refused := strings.Cut(text, " "); refused && (status == "400" || status == "403" || status == "500") {
+			code := map[string]int{"400": http.StatusBadRequest, "403": http.StatusForbidden, "500": http.StatusInternalServerError}[status]
+			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}
+		}
+		return jsonResponse(req, text)
+	}
+	return &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case TokenURL:
+			raw, _ := io.ReadAll(req.Body)
+			*bodies = append(*bodies, string(raw))
+			if strings.Contains(string(raw), `"expires_in"`) {
+				return answer(req, refusal), nil
+			}
+			return answer(req, fourWeeks), nil
+		case ProfileURL:
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
+		default:
+			t.Fatalf("unexpected request %s", req.URL)
+			return nil, nil
+		}
+	})}}
+}
+
+const devyreFourWeekAnswer = `{"access_token":"devyre-test-four-weeks","refresh_token":"devyre-test-refresh","expires_in":28800,
+	"refresh_token_expires_in":2419200,"scope":"user:inference","token_type":"Bearer",
+	"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email_address":"user@example.com"},
+	"organization":{"uuid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","name":"Example Org"}}`
+
+// Round 5 of the audit, finding 2 (the brief's first item): a long-lived exchange Claude refuses,
+// whatever it answers but a token, goes on as a four-week sign-in with the same code (the login's
+// body, without the year), renewed with the scope it was granted, its refusal kept as why with
+// Claude's words, so its row and the listing say it.
+func TestDevyreARefusedLongLivedExchangeGoesOnForFourWeeks(t *testing.T) {
+	for name, refusal := range map[string]string{
+		"a 400 with an OAuth error": `400 {"error":"invalid_request","error_description":"expires_in is not allowed"}`,
+		"a 403 page":                `403 <html><body>Forbidden</body></html>`,
+		"a 500":                     `500 {"error":{"type":"api_error","message":"Internal server error"}}`,
+		"a 200 without a token":     `{"token_type":"Bearer"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var bodies []string
+			auth := devyreRefusedExchanges(t, refusal, devyreFourWeekAnswer, &bodies)
+			bundle, err := auth.ExchangeCodeForLongLivedToken(context.Background(), "auth-code", "state-value", &PKCECodes{CodeVerifier: "verifier"}, "")
+			if err != nil {
+				t.Fatalf("exchange: %v, want a four-week sign-in", err)
+			}
+			wantFourWeeks := `{"grant_type":"authorization_code","code":"auth-code","redirect_uri":"` + RedirectURI + `","client_id":"` + ClientID +
+				`","code_verifier":"verifier","state":"state-value"}`
+			if len(bodies) != 2 || !strings.HasSuffix(bodies[0], `"expires_in":31536000}`) || bodies[1] != wantFourWeeks {
+				t.Fatalf("exchanges %q, want the long-lived one, then the same code without the year", bodies)
+			}
+			d := bundle.TokenData
+			if d.LongLived || d.RefreshToken != "devyre-test-refresh" || d.Scope != "user:inference" || d.RefreshTokenExpiresAt == "" {
+				t.Fatalf("token data %+v, want a four-week sign-in that renews with its scope and its end", d)
+			}
+			refused := d.LongLivedRefused
+			if refused == nil || refused.At == "" || refused.Answer == "" {
+				t.Fatalf("refusal kept %+v, want when and Claude's words", refused)
+			}
+			if strings.Contains(refused.Answer, "devyre-test") {
+				t.Fatalf("refusal kept %+v names a token", refused)
+			}
+			saved, _ := json.Marshal(auth.CreateTokenStorage(bundle))
+			if !strings.Contains(string(saved), `"long_lived_refused":{"at":"`) || strings.Contains(string(saved), "setup_token") {
+				t.Fatalf("token file %s, want the refusal kept and no long-lived mark", saved)
+			}
+			if _, refusedWhole := LongLivedRefusedWithin(time.Now()); refusedWhole {
+				t.Fatal("a refusal the four-week exchange went on from asks the next sign-in for four weeks")
+			}
+		})
+	}
+	var bodies []string
+	auth := devyreRefusedExchanges(t, `400 {"error":"invalid_request","error_description":"expires_in is not allowed"}`, devyreFourWeekAnswer, &bodies)
+	bundle, _ := auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
+	if refused := bundle.TokenData.LongLivedRefused; refused.Status != http.StatusBadRequest || refused.Answer != "invalid_request: expires_in is not allowed" {
+		t.Fatalf("refusal kept %+v, want its status and Claude's words", refused)
+	}
+}
+
+// A short life asked a year is a four-week sign-in too, said as one, with its life as why.
+func TestDevyreAShortLifeAnswerIsSaidAsAFourWeekSignIn(t *testing.T) {
+	var bodies []string
+	auth := devyreRefusedExchanges(t, devyreFourWeekAnswer, devyreFourWeekAnswer, &bodies)
+	bundle, err := auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := bundle.TokenData.LongLivedRefused
+	if len(bodies) != 1 || refused == nil || refused.Status != http.StatusOK || refused.Answer != "a token of 8 hours with a refresh token" {
+		t.Fatalf("exchanges %d, refusal %+v; want one exchange and the life as why", len(bodies), refused)
+	}
+	// A long-lived answer is none.
+	bodies = nil
+	auth = devyreRefusedExchanges(t, `{"access_token":"devyre-test-long","expires_in":31536000,"scope":"user:inference",
+		"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email_address":"user@example.com"}}`, devyreFourWeekAnswer, &bodies)
+	if bundle, err = auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, ""); err != nil || bundle.TokenData.LongLivedRefused != nil || !bundle.TokenData.LongLived {
+		t.Fatalf("long-lived answer: %+v %v, want a long-lived token and no refusal", bundle, err)
+	}
+}
+
+// A refused exchange whose code the four-week one cannot take either saves nothing, and the
+// sign-ins of the hour after ask for four weeks; each after that asks for a long-lived token again.
+func TestDevyreARefusalWhoseCodeIsTakenAsksTheNextHourForFourWeeks(t *testing.T) {
+	t.Cleanup(func() { NoteLongLivedRefused(time.Time{}, LongLivedRefusal{}) })
+	var bodies []string
+	auth := devyreRefusedExchanges(t, `400 {"error":"invalid_request","error_description":"expires_in is not allowed"}`,
+		`400 {"error":"invalid_grant","error_description":"Invalid 'code' in request."}`, &bodies)
+	before := time.Now()
+	bundle, err := auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
+	if !errors.Is(err, ErrLongLivedRefused) || bundle != nil || len(bodies) != 2 {
+		t.Fatalf("exchange: %+v %v after %d exchanges, want ErrLongLivedRefused after two", bundle, err, len(bodies))
+	}
+	refusal, refused := LongLivedRefusedWithin(before.Add(59 * time.Minute))
+	if !refused || refusal.Status != http.StatusBadRequest || refusal.Answer != "invalid_request: expires_in is not allowed" {
+		t.Fatalf("within the hour: %+v %t, want the long-lived refusal kept", refusal, refused)
+	}
+	if _, refused = LongLivedRefusedWithin(time.Now().Add(time.Hour + time.Second)); refused {
+		t.Fatal("past the hour, a sign-in still asks for four weeks")
+	}
+}

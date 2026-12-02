@@ -71,6 +71,10 @@ type ClaudeTokenStorage struct {
 	// where it answered: the only time such a token may read it (devyre: devyre_long_lived.go).
 	ProfilePlan map[string]any `json:"profile_plan,omitempty"`
 
+	// LongLivedRefused is why a sign-in that asked for a long-lived token went on as a four-week
+	// one (devyre: devyre_long_lived.go): kept with this sign-in alone, which its listing says.
+	LongLivedRefused *LongLivedRefusal `json:"long_lived_refused,omitempty"`
+
 	// Metadata holds arbitrary key-value pairs injected via hooks.
 	// It is not exported to JSON directly to allow flattening during serialization.
 	Metadata map[string]any `json:"-"`

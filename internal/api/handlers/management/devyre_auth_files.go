@@ -39,6 +39,8 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //     sign-in ends when it does: its `ends_at` is its `access_expires_at`; `inference_only`: a
 //     token whose scope reaches inference alone (coreauth.InferenceOnly), whose usage, profile and
 //     settings nothing asks; `profile_plan`: what its one profile lookup said of the plan;
+//     `long_lived_refused`: a sign-in that asked for a long-lived token and went on as a
+//     four-week one, Claude having refused it (`at`, its `status` and `answer`);
 //   - `state`: `retrying` (its last refresh failed in passing, or the provider's API refused its
 //     access token, tried again at `next_try_at`), `refusing` (the API refused a just-refreshed
 //     token at two tries in a row, its refreshes fine: tried again at each next try, `next_try_at`
@@ -67,6 +69,16 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	}
 	if plan, ok := auth.Metadata["profile_plan"].(map[string]any); ok && len(plan) > 0 {
 		signIn["profile_plan"] = plan
+	}
+	if at, status, answer, ok := coreauth.LongLivedRefusedOf(auth); ok {
+		refused := gin.H{"at": at.UTC()}
+		if status != 0 {
+			refused["status"] = status
+		}
+		if answer != "" {
+			refused["answer"] = answer
+		}
+		signIn["long_lived_refused"] = refused
 	}
 	if left, ok := devyreReplacedTokenLeftAt(auth); ok && time.Since(left) < devyreReplacedTokenLeftFor {
 		entry["replaced_token_left"] = left.UTC()

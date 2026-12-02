@@ -37,7 +37,38 @@ const (
 	// refusals counted in memory, still lists it refused since then; cleared by a request that
 	// works. A sign-in's own: never merged into the next one.
 	MetadataAPIRefusedSince = "api_refused_since"
+	// MetadataLongLivedRefused is why a sign-in that asked for a long-lived token went on as a
+	// four-week one (internal/auth/claude LongLivedRefusal: when, Claude's status and words), listed
+	// as `sign_in.long_lived_refused`. A sign-in's own: never merged into the next one, which asks
+	// for a long-lived token again.
+	MetadataLongLivedRefused = "long_lived_refused"
 )
+
+// LongLivedRefusedOf is why auth's sign-in, which asked for a long-lived token, went on as a
+// four-week one, as its token file keeps it (MetadataLongLivedRefused): when, Claude's status and
+// its words; false for any other sign-in.
+func LongLivedRefusedOf(auth *Auth) (at time.Time, status int, answer string, ok bool) {
+	if auth == nil || auth.Metadata == nil {
+		return time.Time{}, 0, "", false
+	}
+	refused, isMap := auth.Metadata[MetadataLongLivedRefused].(map[string]any)
+	if !isMap {
+		return time.Time{}, 0, "", false
+	}
+	text, _ := refused["at"].(string)
+	at, errParse := time.Parse(time.RFC3339, strings.TrimSpace(text))
+	if errParse != nil {
+		return time.Time{}, 0, "", false
+	}
+	switch value := refused["status"].(type) {
+	case float64:
+		status = int(value)
+	case int:
+		status = value
+	}
+	answer, _ = refused["answer"].(string)
+	return at, status, strings.TrimSpace(answer), true
+}
 
 // InferenceOnly reports whether auth is a Claude OAuth credential whose token reaches inference
 // alone (SetupTokenMarked): Claude Code reads the usage page and the profile only with

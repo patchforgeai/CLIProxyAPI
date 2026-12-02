@@ -19,6 +19,7 @@ func IsAuthTokenPayloadKey(key string) bool {
 		// token, which a four-week sign-in after it must not take.
 		MetadataSignInEndsAt, MetadataSignInEnded, MetadataSignInEndAnswered,
 		MetadataLongLived, MetadataRevocationToken, MetadataReplacedTokens, MetadataAPIRefusedSince,
+		MetadataLongLivedRefused,
 		"scope", "scopes", "profile_plan":
 		return true
 	default:

@@ -467,9 +467,23 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   (`internal/auth/claude/devyre_long_lived.go`). The answer carries the token, its life, its
   scope and the account's and organization's ids and address. Claude Code then looks the profile
   up once with the new token (no roles lookup) and keeps nothing to refresh it with; so does the
-  fork, which logs whether the profile answered (`claude long-lived token: the profile lookup
-  ...`) and what the answer gave (`claude long-lived token made`: its end, life in days, scope,
-  whether a refresh token came), never a token.
+  fork, which logs each such sign-in in one line (`claude long-lived token made`: its end, its life,
+  its scope, whether a refresh token and the account came, whether the profile lookup answered and
+  its error where it did not), never a token; the first reply of each long-lived token in a run
+  says whether it carried the rate-limit headers its readings come from.
+- A long-lived exchange Claude refuses (any answer that is not a token: an OAuth error, a page, a
+  5xx, a 200 without a token) goes on as a four-week sign-in: the same code exchanged again without
+  the year, as a login exchanges it (`devyreFourWeeksAfterRefusal`). Its token has the scope the
+  consent asked (`user:inference`), so it renews with that scope and reads as inference-only. Its
+  file keeps why (`long_lived_refused`: when, Claude's status and words), listed as
+  `sign_in.long_lived_refused`, and the refusal is logged with Claude's answer (`claude long-lived
+  token refused: the sign-in goes on as a four-week one`). An answer of a short life with a refresh
+  token is kept so too, its life as why. The next sign-in asks for a long-lived token again (the
+  key is a sign-in's own: `IsAuthTokenPayloadKey`). Where the refused exchange took the code, so
+  that the four-week one is refused too, nothing is saved (the sign-in fails with "Claude refused a
+  long-lived token") and the sign-ins that start within the hour after ask for four weeks with a
+  login's scope, keeping that refusal as why (`LongLivedRefusedWithin`); each after it asks for a
+  long-lived token again.
 - The token file has no refresh token (one the answer gave is kept as `revocation_token`, never
   spent), `setup_token: true` (the mark upstream's executor reads to look no profile up) and its
   `scope`, which a later sign-in never takes over (`IsAuthTokenPayloadKey`). Its end is the

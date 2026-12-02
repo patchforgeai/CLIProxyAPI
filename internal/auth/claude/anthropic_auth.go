@@ -324,43 +324,15 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 		reqBody.State = newState
 	}
 
-	jsonBody, err := json.Marshal(reqBody)
+	tokenResp, refusal, err := o.postCodeExchange(ctx, reqBody)
+	// devyre: a long-lived exchange Claude refuses goes on as a four-week sign-in, with the same
+	// code (devyre_long_lived.go).
+	var fellBack *LongLivedRefusal
+	if longLived && refusal != nil {
+		tokenResp, fellBack, err = o.devyreFourWeeksAfterRefusal(ctx, reqBody, *refusal)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request body: %w", err)
-	}
-
-	// log.Debugf("Token exchange request: %s", string(jsonBody))
-
-	req, err := http.NewRequestWithContext(ctx, "POST", TokenURL, strings.NewReader(string(jsonBody)))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create token request: %w", err)
-	}
-	applyClaudeOAuthAxiosHeaders(req)
-
-	resp, err := o.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("token exchange request failed: %w", err)
-	}
-	defer func() {
-		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("failed to close response body: %v", errClose)
-		}
-	}()
-
-	body, err := readClaudeOAuthResponseBody(resp)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read token response: %w", err)
-	}
-	// log.Debugf("Token response: %s", string(body))
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, string(body))
-	}
-	// log.Debugf("Token response: %s", string(body))
-
-	var tokenResp tokenResponse
-	if err = json.Unmarshal(body, &tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to parse token response: %w", err)
+		return nil, err
 	}
 
 	deviceIDs, errDeviceIDs := GenerateDeviceIDPool()
@@ -390,8 +362,12 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 	// (devyre_long_lived.go).
 	var profile *OAuthProfile
 	if longLived {
-		devyreLongLivedTokenData(&tokenData, tokenResp, answeredAt)
-		profile, tokenData.ProfilePlan = o.devyreLongLivedLookup(ctx, tokenResp.AccessToken)
+		refused := devyreLongLivedTokenData(&tokenData, tokenResp, answeredAt)
+		if fellBack != nil {
+			refused = fellBack
+		}
+		tokenData.LongLivedRefused = refused
+		profile, tokenData.ProfilePlan = o.devyreLongLivedLookup(ctx, tokenData, tokenResp)
 	} else {
 		profile = o.inspectOAuthAccount(ctx, tokenResp.AccessToken)
 	}
@@ -425,6 +401,52 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 	}
 
 	return bundle, nil
+}
+
+// postCodeExchange posts a code exchange's body to the token endpoint and reads its answer: the
+// token answer, or an error, with refusal set where an answer came that is not a token (its status
+// and words), and nil where none came at all.
+func (o *ClaudeAuth) postCodeExchange(ctx context.Context, reqBody authorizationCodeExchangeRequest) (tokenResponse, *LongLivedRefusal, error) {
+	var tokenResp tokenResponse
+	jsonBody, err := json.Marshal(reqBody)
+	if err != nil {
+		return tokenResp, nil, fmt.Errorf("failed to marshal request body: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, "POST", TokenURL, strings.NewReader(string(jsonBody)))
+	if err != nil {
+		return tokenResp, nil, fmt.Errorf("failed to create token request: %w", err)
+	}
+	applyClaudeOAuthAxiosHeaders(req)
+
+	resp, err := o.httpClient.Do(req)
+	if err != nil {
+		return tokenResp, nil, fmt.Errorf("token exchange request failed: %w", err)
+	}
+	defer func() {
+		if errClose := resp.Body.Close(); errClose != nil {
+			log.Errorf("failed to close response body: %v", errClose)
+		}
+	}()
+
+	body, err := readClaudeOAuthResponseBody(resp)
+	if err != nil {
+		return tokenResp, nil, fmt.Errorf("failed to read token response: %w", err)
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		refusal := &LongLivedRefusal{Status: resp.StatusCode, Answer: tokenrefresh.AnswerWords(resp.StatusCode, body)}
+		return tokenResp, refusal, fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, string(body))
+	}
+
+	if err = json.Unmarshal(body, &tokenResp); err != nil {
+		// An answer of 200 that is no token answer: its words are never logged, as it may hold one.
+		return tokenResp, &LongLivedRefusal{Status: resp.StatusCode, Answer: "an answer that is no token answer"}, fmt.Errorf("failed to parse token response: %w", err)
+	}
+	if strings.TrimSpace(tokenResp.AccessToken) == "" {
+		return tokenResp, &LongLivedRefusal{Status: resp.StatusCode, Answer: "an answer without a token"}, fmt.Errorf("token exchange answered without a token")
+	}
+	return tokenResp, nil, nil
 }
 
 // RefreshTokens spends the refresh token at Claude's token endpoint, by the one refresh policy
@@ -509,6 +531,8 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 		SetupToken:      bundle.TokenData.LongLived,
 		RevocationToken: bundle.TokenData.RevocationToken,
 		ProfilePlan:     bundle.TokenData.ProfilePlan,
+
+		LongLivedRefused: bundle.TokenData.LongLivedRefused,
 	}
 
 	return storage

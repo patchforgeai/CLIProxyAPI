@@ -341,3 +341,32 @@ func TestDevyreTheListingSaysAnInferenceOnlyTokenAndItsPlan(t *testing.T) {
 		t.Fatal("a token never refused for its terms is listed as held")
 	}
 }
+
+// Round 5 of the audit, finding 2: within the hour after a long-lived sign-in Claude refused whose
+// code no exchange took, a sign-in asks for four weeks (a login's scope); after it, for a
+// long-lived token again. A sign-in that went on as a four-week one is listed so.
+func TestDevyreASignInAfterAWholeRefusalAsksForFourWeeks(t *testing.T) {
+	t.Cleanup(func() { claude.NoteLongLivedRefused(time.Time{}, claude.LongLivedRefusal{}) })
+	router, _ := devyreOAuthRouter(t)
+	claude.NoteLongLivedRefused(time.Now().Add(-59*time.Minute), claude.LongLivedRefusal{Status: http.StatusBadRequest, Answer: "invalid_request"})
+	if status, scope, _ := devyreAuthorizeScope(t, router, "provider=claude&long_lived=1"); status != http.StatusOK || scope != claude.ClaudeOAuthScope {
+		t.Fatalf("within the hour: %d %q, want a login's scope", status, scope)
+	}
+	claude.NoteLongLivedRefused(time.Now().Add(-time.Hour-time.Second), claude.LongLivedRefusal{Status: http.StatusBadRequest})
+	if status, scope, _ := devyreAuthorizeScope(t, router, "provider=claude&long_lived=1"); status != http.StatusOK || scope != claude.LongLivedScope {
+		t.Fatalf("after the hour: %d %q, want a long-lived token's scope", status, scope)
+	}
+
+	entry := gin.H{}
+	devyreAddSignIn(entry, &coreauth.Auth{Provider: "claude", Metadata: map[string]any{
+		"access_token": "a", "refresh_token": "r", "scope": "user:inference",
+		coreauth.MetadataLongLivedRefused: map[string]any{"at": "2026-12-08T09:00:00Z", "status": float64(400), "answer": "invalid_request"},
+	}})
+	refused, ok := entry["sign_in"].(gin.H)["long_lived_refused"].(gin.H)
+	if !ok || refused["status"] != 400 || refused["answer"] != "invalid_request" || !refused["at"].(time.Time).Equal(time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)) {
+		t.Fatalf("listed %v, want the refusal with when, its status and words", entry["sign_in"])
+	}
+	if !coreauth.IsAuthTokenPayloadKey(coreauth.MetadataLongLivedRefused) {
+		t.Fatal("a four-week sign-in's refusal would be merged into the next sign-in, which asks for a long-lived token again")
+	}
+}

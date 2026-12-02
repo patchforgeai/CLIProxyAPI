@@ -53,6 +53,17 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	if !okLongLived {
 		return
 	}
+	// devyre: within the hour after a long-lived sign-in Claude refused whose code no exchange
+	// took, a sign-in asks for four weeks, and keeps that refusal as why (devyre_long_lived.go).
+	var refusedBefore *claude.LongLivedRefusal
+	if longLived {
+		if refusal, refused := claude.LongLivedRefusedWithin(time.Now()); refused {
+			longLived = false
+			refusedBefore = &refusal
+			log.WithFields(log.Fields{"refused_at": refusal.At, "status": refusal.Status, "answer": refusal.Answer}).
+				Info("claude long-lived token: refused within the hour, its code taken by no exchange; this sign-in asks for four weeks")
+		}
+	}
 
 	fmt.Println("Initializing Claude authentication...")
 
@@ -164,6 +175,15 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 			// devyre: a long-lived sign-in that named no account saves nothing (devyre_long_lived.go).
 			SetOAuthSessionError(state, "Sign-in named no account")
 			return
+		}
+		if errors.Is(errExchange, claude.ErrLongLivedRefused) {
+			// devyre: refused, and its code taken by no exchange: the next sign-in asks for four
+			// weeks (devyre_long_lived.go).
+			SetOAuthSessionError(state, "Claude refused a long-lived token")
+			return
+		}
+		if errExchange == nil && refusedBefore != nil {
+			bundle.TokenData.LongLivedRefused = refusedBefore
 		}
 		if errExchange != nil {
 			authErr := claude.NewAuthenticationError(claude.ErrCodeExchangeFailed, errExchange)

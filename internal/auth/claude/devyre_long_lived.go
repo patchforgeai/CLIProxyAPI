@@ -20,8 +20,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
@@ -59,6 +61,84 @@ const (
 // the next such sign-in would take it for itself).
 var ErrNoIdentity = errors.New("the sign-in named no account")
 
+// ErrLongLivedRefused is a long-lived sign-in Claude refused whose code the four-week exchange
+// after it could not take either: nothing is saved, and the sign-ins that start within
+// refusedAskFourWeeks after it ask for four weeks (LongLivedRefusedWithin).
+var ErrLongLivedRefused = errors.New("claude refused a long-lived token")
+
+// LongLivedRefusal is why a sign-in that asked for a long-lived token went on as a four-week one,
+// kept in its token file (`long_lived_refused`) and listed with it: when, and the answer Claude
+// gave, its status and its words (never a token: a refusal carries none, and a short life's answer
+// is said by its life alone).
+type LongLivedRefusal struct {
+	At     string `json:"at"`
+	Status int    `json:"status,omitempty"`
+	Answer string `json:"answer,omitempty"`
+}
+
+// refusedAskFourWeeks is how long after a refused long-lived sign-in that could not go on (its
+// code taken by neither exchange) the sign-ins that start ask for four weeks, so that the person's
+// next try, and the rest of a renewal of several accounts, sign in. Each after it asks for a
+// long-lived token again.
+const refusedAskFourWeeks = time.Hour
+
+// refusedWhole is the last refusal of a long-lived sign-in that could not go on, in memory.
+var refusedWhole struct {
+	sync.Mutex
+	at      time.Time
+	refusal LongLivedRefusal
+}
+
+// LongLivedRefusedWithin is the refusal of a long-lived sign-in that could not go on, while one
+// came within refusedAskFourWeeks of now: a sign-in that starts then asks for four weeks, and
+// keeps this refusal as why.
+func LongLivedRefusedWithin(now time.Time) (LongLivedRefusal, bool) {
+	refusedWhole.Lock()
+	defer refusedWhole.Unlock()
+	if refusedWhole.at.IsZero() || now.Sub(refusedWhole.at) >= refusedAskFourWeeks || now.Before(refusedWhole.at) {
+		return LongLivedRefusal{}, false
+	}
+	return refusedWhole.refusal, true
+}
+
+// NoteLongLivedRefused keeps refusal as the last long-lived sign-in that could not go on, at now
+// (a zero now forgets it).
+func NoteLongLivedRefused(now time.Time, refusal LongLivedRefusal) {
+	refusedWhole.Lock()
+	defer refusedWhole.Unlock()
+	refusedWhole.at = now
+	refusedWhole.refusal = refusal
+}
+
+// devyreFourWeeksAfterRefusal goes on with a long-lived sign-in Claude refused (an answer that is
+// not a token, whatever it says) as a four-week one: the same code exchanged without the year's
+// life, as Claude Code's login exchanges it. Its token's scope is the one the consent asked
+// (`user:inference`), so it renews with that scope and nothing asks its usage or profile, as with a
+// short life's answer (devyreLongLivedTokenData). The refusal is logged with Claude's answer, and
+// returned as why. Where the code was taken by the refused exchange, nothing is saved
+// (ErrLongLivedRefused), and the sign-ins in the hour after ask for four weeks.
+func (o *ClaudeAuth) devyreFourWeeksAfterRefusal(ctx context.Context, reqBody authorizationCodeExchangeRequest, refusal LongLivedRefusal) (tokenResponse, *LongLivedRefusal, error) {
+	now := time.Now()
+	refusal.At = now.UTC().Format(time.RFC3339)
+	log.WithFields(log.Fields{"status": refusal.Status, "answer": refusal.Answer}).
+		Warn("claude long-lived token refused: the sign-in goes on as a four-week one")
+	reqBody.ExpiresIn = 0
+	tokenResp, again, err := o.postCodeExchange(ctx, reqBody)
+	if err == nil {
+		return tokenResp, &refusal, nil
+	}
+	fields := log.Fields{"status": refusal.Status, "answer": refusal.Answer}
+	if again != nil {
+		fields["four_week_status"] = again.Status
+		fields["four_week_answer"] = again.Answer
+	} else {
+		fields["four_week_error"] = err.Error()
+	}
+	log.WithFields(fields).Warn("claude long-lived token refused, and its code not taken for four weeks either: the sign-ins of the next hour ask for four weeks")
+	NoteLongLivedRefused(now, refusal)
+	return tokenResp, nil, fmt.Errorf("%w: status %d: %s", ErrLongLivedRefused, refusal.Status, refusal.Answer)
+}
+
 // GenerateLongLivedAuthURL is GenerateAuthURL for a long-lived token: its scope alone, and the
 // redirect the caller answers on (RedirectURI when empty). The token exchange is
 // ExchangeCodeForLongLivedToken's, with the same redirect.
@@ -82,20 +162,20 @@ func (o *ClaudeAuth) ExchangeCodeForLongLivedToken(ctx context.Context, code, st
 // ends when its answer says (the life asked for where it says none, as Claude Code shows it), and
 // that is the sign-in's end too; a refresh token the answer gave is kept for revoking alone. The
 // answer decides the kind: one whose life is shorter than longLivedAtLeast and which carries a
-// refresh token stays an ordinary sign-in, renewed with its granted scope. The router logs what the
-// answer gave, never a token.
-func devyreLongLivedTokenData(data *ClaudeTokenData, answer tokenResponse, answeredAt time.Time) {
+// refresh token stays an ordinary sign-in, renewed with its granted scope, and why is returned (a
+// four-week sign-in where a long-lived one was asked for, which its row says); nil otherwise.
+func devyreLongLivedTokenData(data *ClaudeTokenData, answer tokenResponse, answeredAt time.Time) *LongLivedRefusal {
 	life := int64(answer.ExpiresIn)
 	data.Scope = strings.TrimSpace(answer.Scope)
 	if data.Scope == "" {
 		data.Scope = LongLivedScope
 	}
 	if life > 0 && time.Duration(life)*time.Second < longLivedAtLeast && data.RefreshToken != "" {
-		log.WithFields(log.Fields{
-			"life_hours": life / 3600,
-			"scope":      data.Scope,
-		}).Info("claude long-lived token not given: the answer's life is short and it carries a refresh token; kept as a sign-in that renews")
-		return
+		return &LongLivedRefusal{
+			At:     answeredAt.UTC().Format(time.RFC3339),
+			Status: http.StatusOK,
+			Answer: fmt.Sprintf("a token of %d hours with a refresh token", life/3600),
+		}
 	}
 	if life <= 0 {
 		life = LongLivedExpiresIn
@@ -106,36 +186,60 @@ func devyreLongLivedTokenData(data *ClaudeTokenData, answer tokenResponse, answe
 	data.RefreshTokenExpiresAt = tokenrefresh.FormatEnd(ends)
 	data.RevocationToken = data.RefreshToken
 	data.RefreshToken = ""
-	log.WithFields(log.Fields{
-		"ends_at":               tokenrefresh.FormatEnd(ends),
-		"life_days":             life / 86400,
-		"life_answered":         answer.ExpiresIn > 0,
-		"scope":                 data.Scope,
-		"refresh_token_given":   data.RevocationToken != "",
-		"sign_in_end_answered":  answer.RefreshTokenExpiresIn != nil,
-		"account_answered":      strings.TrimSpace(answer.Account.UUID) != "",
-		"organization_answered": strings.TrimSpace(answer.Organization.UUID) != "",
-	}).Info("claude long-lived token made")
+	return nil
 }
 
 // devyreLongLivedLookup replays what Claude Code's setup-token does after its exchange: one
 // profile lookup with the new token, which an inference-only token may be refused (its own reads
 // of the profile and the usage ask for `user:profile` first). Its identity wins where it answers,
 // as a login's does, and what it says of the plan is kept (profilePlanOf): the only time such a
-// token may read it. A refusal costs nothing, the identity being the token answer's. Whether it
-// answered is logged, which the first real sign-in tells.
-func (o *ClaudeAuth) devyreLongLivedLookup(ctx context.Context, accessToken string) (*OAuthProfile, map[string]any) {
-	body, errFetch := o.fetchOAuthControlPlaneJSON(ctx, ProfileURL, accessToken, "profile")
+// token may read it. A refusal costs nothing, the identity being the token answer's. The router
+// then logs the sign-in in one line (devyreLogLongLivedSignIn), which the first real one tells.
+func (o *ClaudeAuth) devyreLongLivedLookup(ctx context.Context, data ClaudeTokenData, answer tokenResponse) (*OAuthProfile, map[string]any) {
+	body, errFetch := o.fetchOAuthControlPlaneJSON(ctx, ProfileURL, data.AccessToken, "profile")
 	var profile OAuthProfile
 	if errFetch == nil {
 		errFetch = json.Unmarshal(body, &profile)
 	}
+	devyreLogLongLivedSignIn(data, answer, errFetch)
 	if errFetch != nil {
-		log.Infof("claude long-lived token: the profile lookup was not answered: %v", errFetch)
 		return nil, nil
 	}
-	log.Info("claude long-lived token: the profile lookup answered")
 	return &profile, profilePlanOf(body)
+}
+
+// devyreLogLongLivedSignIn says in one line what a sign-in that asked for a long-lived token got,
+// never a token: its kind, its life and end, its scope, whether a refresh token and the account
+// came with it, and whether the profile lookup after it answered (lookup, its error where it did
+// not); for a four-week one, why (LongLivedRefusal). Its first reply's rate-limit headers are the
+// conductor's line (logLongLivedReply): what the first real long-lived sign-in tells.
+func devyreLogLongLivedSignIn(data ClaudeTokenData, answer tokenResponse, lookup error) {
+	fields := log.Fields{
+		"life_hours":            answer.ExpiresIn / 3600,
+		"life_answered":         answer.ExpiresIn > 0,
+		"scope":                 data.Scope,
+		"refresh_token_given":   strings.TrimSpace(answer.RefreshToken) != "",
+		"sign_in_end_answered":  answer.RefreshTokenExpiresIn != nil,
+		"account_answered":      strings.TrimSpace(answer.Account.UUID) != "",
+		"organization_answered": strings.TrimSpace(answer.Organization.UUID) != "",
+		"profile_answered":      lookup == nil,
+	}
+	if lookup != nil {
+		fields["profile_error"] = lookup.Error()
+	}
+	if !data.LongLived {
+		if refused := data.LongLivedRefused; refused != nil {
+			fields["refused_status"] = refused.Status
+			fields["refused_answer"] = refused.Answer
+		}
+		log.WithFields(fields).Info("claude long-lived token not given: kept as a four-week sign-in that renews")
+		return
+	}
+	if ends, ok := tokenrefresh.ParseEnd(data.RefreshTokenExpiresAt); ok {
+		fields["ends_at"] = tokenrefresh.FormatEnd(ends)
+		fields["life_days"] = int64(time.Until(ends).Hours()+1) / 24
+	}
+	log.WithFields(fields).Info("claude long-lived token made")
 }
 
 // profilePlanOf is what a profile body says of the plan, in its own shape (what Anvil reads a plan

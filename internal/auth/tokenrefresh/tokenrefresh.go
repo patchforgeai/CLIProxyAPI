@@ -674,6 +674,18 @@ func isChallenge(resp *http.Response, body []byte) bool {
 		(strings.Contains(lower, "just a moment") && strings.Contains(lower, "cloudflare"))
 }
 
+// AnswerWords is a failed answer's words for a listing or a log, as Failure.Answer says them: its
+// OAuth error and description, else the start of its body (devyre). Never an answer that carried
+// a token: a failed one carries none.
+func AnswerWords(status int, body []byte) string {
+	failure := &Failure{Status: status}
+	failure.Code, failure.Description = oauthError(body)
+	if failure.Code == "" && failure.Description == "" {
+		failure.Excerpt = excerpt(body)
+	}
+	return failure.Answer()
+}
+
 func excerpt(body []byte) string {
 	head := strings.ToValidUTF8(string(body[:min(len(body), 4*maxExcerpt)]), "")
 	return Cut(strings.Join(strings.Fields(head), " "), maxExcerpt)

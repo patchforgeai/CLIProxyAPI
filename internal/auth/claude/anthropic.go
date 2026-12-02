@@ -38,6 +38,9 @@ type ClaudeTokenData struct {
 	// ProfilePlan is what a long-lived token's one profile lookup said of the plan, where it
 	// answered (devyre_long_lived.go profilePlanOf).
 	ProfilePlan map[string]any `json:"profile_plan,omitempty"`
+	// LongLivedRefused is why a long-lived sign-in went on as a four-week one: Claude refused the
+	// long-lived token, or gave a short life (devyre_long_lived.go); nil otherwise.
+	LongLivedRefused *LongLivedRefusal `json:"long_lived_refused,omitempty"`
 }
 
 // ClaudeAuthBundle aggregates authentication data after OAuth flow completion
