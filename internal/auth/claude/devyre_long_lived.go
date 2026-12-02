@@ -22,8 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
@@ -62,74 +62,158 @@ const (
 var ErrNoIdentity = errors.New("the sign-in named no account")
 
 // ErrLongLivedRefused is a long-lived sign-in Claude refused whose code the four-week exchange
-// after it could not take either: nothing is saved, and the sign-ins that start within
-// refusedAskFourWeeks after it ask for four weeks (LongLivedRefusedWithin).
+// after it could not take either (the refused exchange spent it): nothing is saved, and the
+// router's next sign-ins of that account ask for four weeks (the management handler keeps the
+// refusal: LongLivedRefusedError carries it).
 var ErrLongLivedRefused = errors.New("claude refused a long-lived token")
+
+// ErrExchangeTemporary is a code exchange Claude answered with a 429 or a 5xx: a passing state,
+// never a refusal of a long-lived token, so no four-week exchange is sent and nothing is kept of
+// it; the sign-in fails, to be tried again.
+var ErrExchangeTemporary = errors.New("claude could not answer the sign-in now")
+
+// ErrNoTokenInAnswer is a code exchange Claude answered with a 200 that holds no token the router
+// can read: the code may be spent, so it is never posted again, and the sign-in fails saying so.
+var ErrNoTokenInAnswer = errors.New("claude's answer held no token")
+
+// LongLivedRefusedError is ErrLongLivedRefused with the refusal it was (`errors.Is` it is
+// ErrLongLivedRefused), for the caller to keep.
+type LongLivedRefusedError struct {
+	Refusal LongLivedRefusal
+}
+
+func (e *LongLivedRefusedError) Error() string {
+	return fmt.Sprintf("%v: status %d: %s", ErrLongLivedRefused, e.Refusal.Status, e.Refusal.Answer)
+}
+
+// Is makes errors.Is(err, ErrLongLivedRefused) hold.
+func (e *LongLivedRefusedError) Is(target error) bool { return target == ErrLongLivedRefused }
 
 // LongLivedRefusal is why a sign-in that asked for a long-lived token went on as a four-week one,
 // kept in its token file (`long_lived_refused`) and listed with it: when, and the answer Claude
 // gave, its status and its words (never a token: a refusal carries none, and a short life's answer
-// is said by its life alone).
+// is said by its life alone). `kind` is what a code exchange's answer that is no token was
+// (answerKindOf), for the exchange alone.
 type LongLivedRefusal struct {
 	At     string `json:"at"`
 	Status int    `json:"status,omitempty"`
 	Answer string `json:"answer,omitempty"`
+	kind   answerKind
 }
 
-// codeRefused reports whether the refusal is of the sign-in's code itself, not of a long-lived
-// token: a 400 or 401 with the OAuth error invalid_grant, as Claude Code reads a pasted code it
-// was refused (its 2.1.334 bundle's check of the code exchange). A four-week exchange of the same
-// code would be refused the same, so none is sent, and the sign-in fails as any refused code's
-// ("The sign-in code was not accepted"), never as a refused long-lived token.
-func (r LongLivedRefusal) codeRefused() bool {
-	return (r.Status == http.StatusBadRequest || r.Status == http.StatusUnauthorized) &&
-		(r.Answer == "invalid_grant" || strings.HasPrefix(r.Answer, "invalid_grant:"))
-}
+// answerKind is what a code exchange's answer that holds no token is (answerKindOf).
+type answerKind int
 
-// refusedAskFourWeeks is how long after a refused long-lived sign-in that could not go on (its
-// code taken by neither exchange) the sign-ins that start ask for four weeks, so that the person's
-// next try, and the rest of a renewal of several accounts, sign in. Each after it asks for a
-// long-lived token again.
-const refusedAskFourWeeks = time.Hour
+const (
+	// answerRefused: a 4xx other than 429 that refuses the request itself, not its code: with a
+	// long-lived token's life asked for, Claude refusing that life, and the four-week exchange goes
+	// on with the same code.
+	answerRefused answerKind = iota
+	// answerCodeRefused: a refusal of the code itself (a wrong paste, a code used or expired).
+	answerCodeRefused
+	// answerTemporary: a 429 or a 5xx, which passes.
+	answerTemporary
+	// answerNoToken: a 200 (or another status under 400) whose body holds no token the router can
+	// read: the code may be spent.
+	answerNoToken
+)
 
-// refusedWhole is the last refusal of a long-lived sign-in that could not go on, in memory.
-var refusedWhole struct {
-	sync.Mutex
-	at      time.Time
-	refusal LongLivedRefusal
-}
-
-// LongLivedRefusedWithin is the refusal of a long-lived sign-in that could not go on, while one
-// came within refusedAskFourWeeks of now: a sign-in that starts then asks for four weeks, and
-// keeps this refusal as why.
-func LongLivedRefusedWithin(now time.Time) (LongLivedRefusal, bool) {
-	refusedWhole.Lock()
-	defer refusedWhole.Unlock()
-	if refusedWhole.at.IsZero() || now.Sub(refusedWhole.at) >= refusedAskFourWeeks || now.Before(refusedWhole.at) {
-		return LongLivedRefusal{}, false
+// answerKindOf reads what a code exchange's answer that holds no token is, by its status and its
+// raw body (Round 5's attack on the fallback: every such answer read as Claude refusing the
+// long-lived token, a 429, a server's error, a bad code in Anthropic's own shape and an
+// unreadable 200 among them).
+func answerKindOf(status int, body []byte) answerKind {
+	switch {
+	case status == http.StatusTooManyRequests || status >= 500:
+		return answerTemporary
+	case status < 400:
+		return answerNoToken
+	case codeRefusedBody(status, body):
+		return answerCodeRefused
+	default:
+		return answerRefused
 	}
-	return refusedWhole.refusal, true
 }
 
-// NoteLongLivedRefused keeps refusal as the last long-lived sign-in that could not go on, at now
-// (a zero now forgets it).
-func NoteLongLivedRefused(now time.Time, refusal LongLivedRefusal) {
-	refusedWhole.Lock()
-	defer refusedWhole.Unlock()
-	refusedWhole.at = now
-	refusedWhole.refusal = refusal
+// codeRefusedBody reports whether a 400 or 401 refuses the code itself: the OAuth error
+// invalid_grant, read from the raw `error` field (a top-level `code` beside it never stands in for
+// it) or as Anthropic's nested error's type; or an invalid request whose words name the code, in
+// the OAuth shape or Anthropic's own (`{"type":"error","error":{"type":"invalid_request_error",
+// "message":"Invalid authorization code"}}`). Claude Code reads a pasted code it was refused so
+// (its 2.1.334 bundle's check of the code exchange: a 400 or 401 with invalid_grant). A
+// four-week exchange of such a code would be refused the same, so none is sent.
+func codeRefusedBody(status int, body []byte) bool {
+	if status != http.StatusBadRequest && status != http.StatusUnauthorized {
+		return false
+	}
+	var answer map[string]any
+	if json.Unmarshal(body, &answer) != nil {
+		return false
+	}
+	text := func(value any) string {
+		s, _ := value.(string)
+		return strings.ToLower(strings.TrimSpace(s))
+	}
+	kind, words := "", text(answer["error_description"])
+	switch e := answer["error"].(type) {
+	case string:
+		kind = text(e)
+	case map[string]any:
+		kind = text(e["type"])
+		if kind == "" {
+			kind = text(e["code"])
+		}
+		if message := text(e["message"]); message != "" {
+			words = message
+		}
+	}
+	switch kind {
+	case "invalid_grant":
+		return true
+	case "invalid_request", "invalid_request_error":
+		return namesTheCode(words)
+	default:
+		return false
+	}
 }
 
-// devyreFourWeeksAfterRefusal goes on with a long-lived sign-in Claude refused (an answer that is
-// not a token, whatever it says) as a four-week one: the same code exchanged without the year's
-// life, as Claude Code's login exchanges it. Its token's scope is the one the consent asked
-// (`user:inference`), so it renews with that scope and nothing asks its usage or profile, as with a
-// short life's answer (devyreLongLivedTokenData). The refusal is logged with Claude's answer, and
-// returned as why. Where the code was taken by the refused exchange, nothing is saved
-// (ErrLongLivedRefused), and the sign-ins in the hour after ask for four weeks.
+// namesTheCode reports whether an invalid request's words are about the code the sign-in brought
+// (its code, its grant, its verifier), never about the life or the scope asked for.
+func namesTheCode(words string) bool {
+	if strings.Contains(words, "expires") || strings.Contains(words, "scope") || strings.Contains(words, "long-lived") {
+		return false
+	}
+	return strings.Contains(words, "code") || strings.Contains(words, "grant") || strings.Contains(words, "verifier")
+}
+
+// exchangeError is the error a code exchange's answer that holds no token fails with: its kind's
+// own (ErrExchangeTemporary, ErrNoTokenInAnswer), or err as it came.
+func exchangeError(refusal *LongLivedRefusal, err error) error {
+	if refusal == nil {
+		return err
+	}
+	switch refusal.kind {
+	case answerTemporary:
+		return fmt.Errorf("%w (status %d: %s): %v", ErrExchangeTemporary, refusal.Status, refusal.Answer, err)
+	case answerNoToken:
+		return fmt.Errorf("%w (status %d): %v", ErrNoTokenInAnswer, refusal.Status, err)
+	default:
+		return err
+	}
+}
+
+// devyreFourWeeksAfterRefusal goes on with a long-lived sign-in Claude refused (a 4xx other than
+// 429 that refuses the request itself, not its code: answerRefused) as a four-week one: the same
+// code exchanged without the year's life, as Claude Code's login exchanges it. Its token's scope
+// is the one the consent asked (`user:inference`), so it renews with that scope and nothing asks
+// its usage or profile, as with a short life's answer (devyreLongLivedTokenData). The refusal is
+// logged with Claude's answer, and returned as why. Where the refused exchange spent the code (the
+// four-week one refused as a refused code's), nothing is saved and the refusal comes back as a
+// LongLivedRefusedError, for the router's next sign-ins of the account to ask for four weeks; a
+// four-week exchange that meets a passing state, or no token, fails as that; one refused alike is
+// no refusal of the long life, and fails as a refused exchange.
 func (o *ClaudeAuth) devyreFourWeeksAfterRefusal(ctx context.Context, reqBody authorizationCodeExchangeRequest, refusal LongLivedRefusal) (tokenResponse, *LongLivedRefusal, error) {
-	now := time.Now()
-	refusal.At = now.UTC().Format(time.RFC3339)
+	refusal.At = time.Now().UTC().Format(time.RFC3339)
 	log.WithFields(log.Fields{"status": refusal.Status, "answer": refusal.Answer}).
 		Warn("claude long-lived token refused: the sign-in goes on as a four-week one")
 	reqBody.ExpiresIn = 0
@@ -144,9 +228,59 @@ func (o *ClaudeAuth) devyreFourWeeksAfterRefusal(ctx context.Context, reqBody au
 	} else {
 		fields["four_week_error"] = err.Error()
 	}
-	log.WithFields(fields).Warn("claude long-lived token refused, and its code not taken for four weeks either: the sign-ins of the next hour ask for four weeks")
-	NoteLongLivedRefused(now, refusal)
-	return tokenResp, nil, fmt.Errorf("%w: status %d: %s", ErrLongLivedRefused, refusal.Status, refusal.Answer)
+	if again == nil || again.kind != answerCodeRefused {
+		log.WithFields(fields).Warn("claude long-lived token refused, and the four-week exchange did not go through either")
+		return tokenResp, nil, exchangeError(again, err)
+	}
+	log.WithFields(fields).Warn("claude long-lived token refused, its code spent: the next sign-ins of the account ask for four weeks")
+	return tokenResp, nil, &LongLivedRefusedError{Refusal: refusal}
+}
+
+// tokenAnswerOf reads a 200's token answer: at the top as the token endpoint gives it, else under
+// one other key whose object holds the token (`{"token":{"access_token":…},"expires_in":…}`), its
+// fields over the top's. Which key is logged, never the token. False when no token is found: the
+// code may be spent all the same, so the caller never posts it again (the attack on the fallback:
+// a token under another key was posted for again, refused, and the token Claude minted left alive).
+func tokenAnswerOf(body []byte) (tokenResponse, bool) {
+	var answer tokenResponse
+	if json.Unmarshal(body, &answer) == nil && strings.TrimSpace(answer.AccessToken) != "" {
+		return answer, true
+	}
+	var top map[string]json.RawMessage
+	if json.Unmarshal(body, &top) != nil {
+		return tokenResponse{}, false
+	}
+	keys := make([]string, 0, len(top))
+	for key := range top {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		var inner map[string]json.RawMessage
+		if json.Unmarshal(top[key], &inner) != nil {
+			continue
+		}
+		if _, holds := inner["access_token"]; !holds {
+			continue
+		}
+		merged := make(map[string]json.RawMessage, len(top)+len(inner))
+		for name, value := range top {
+			merged[name] = value
+		}
+		for name, value := range inner {
+			merged[name] = value
+		}
+		raw, errMarshal := json.Marshal(merged)
+		if errMarshal != nil {
+			continue
+		}
+		var nested tokenResponse
+		if json.Unmarshal(raw, &nested) == nil && strings.TrimSpace(nested.AccessToken) != "" {
+			log.WithField("key", key).Warn("claude token answer: its token came under another key")
+			return nested, true
+		}
+	}
+	return tokenResponse{}, false
 }
 
 // GenerateLongLivedAuthURL is GenerateAuthURL for a long-lived token: its scope alone, and the

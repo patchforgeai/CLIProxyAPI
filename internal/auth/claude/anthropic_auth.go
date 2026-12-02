@@ -326,10 +326,13 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 
 	tokenResp, refusal, err := o.postCodeExchange(ctx, reqBody)
 	// devyre: a long-lived exchange Claude refuses goes on as a four-week sign-in, with the same
-	// code, unless it refused the code itself (devyre_long_lived.go).
+	// code; a passing answer, a refused code and a 200 without a token never do
+	// (devyre_long_lived.go answerKindOf).
 	var fellBack *LongLivedRefusal
-	if longLived && refusal != nil && !refusal.codeRefused() {
+	if longLived && refusal != nil && refusal.kind == answerRefused {
 		tokenResp, fellBack, err = o.devyreFourWeeksAfterRefusal(ctx, reqBody, *refusal)
+	} else if err != nil {
+		err = exchangeError(refusal, err)
 	}
 	if err != nil {
 		return nil, err
@@ -435,18 +438,21 @@ func (o *ClaudeAuth) postCodeExchange(ctx context.Context, reqBody authorization
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		refusal := &LongLivedRefusal{Status: resp.StatusCode, Answer: tokenrefresh.AnswerWords(resp.StatusCode, body)}
+		refusal := &LongLivedRefusal{
+			Status: resp.StatusCode,
+			Answer: tokenrefresh.AnswerWords(resp.StatusCode, body),
+			kind:   answerKindOf(resp.StatusCode, body),
+		}
 		return tokenResp, refusal, fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
-	if err = json.Unmarshal(body, &tokenResp); err != nil {
-		// An answer of 200 that is no token answer: its words are never logged, as it may hold one.
-		return tokenResp, &LongLivedRefusal{Status: resp.StatusCode, Answer: "an answer that is no token answer"}, fmt.Errorf("failed to parse token response: %w", err)
+	// devyre: a 200's token, read under another key where it is not at the top (devyre_long_lived.go
+	// tokenAnswerOf); one that holds none may have spent the code, so it is never posted again.
+	// Its words are never logged, as it may hold one.
+	if parsed, ok := tokenAnswerOf(body); ok {
+		return parsed, nil, nil
 	}
-	if strings.TrimSpace(tokenResp.AccessToken) == "" {
-		return tokenResp, &LongLivedRefusal{Status: resp.StatusCode, Answer: "an answer without a token"}, fmt.Errorf("token exchange answered without a token")
-	}
-	return tokenResp, nil, nil
+	return tokenResp, &LongLivedRefusal{Status: resp.StatusCode, Answer: "an answer without a token", kind: answerNoToken}, fmt.Errorf("token exchange answered without a token")
 }
 
 // RefreshTokens spends the refresh token at Claude's token endpoint, by the one refresh policy

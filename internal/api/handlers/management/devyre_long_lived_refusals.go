@@ -1,0 +1,196 @@
+package management
+
+// devyre: the long-lived tokens Claude refused, by account, kept in the auth folder across restarts
+// (Anvil's round 5 attack on the fallback: kept in memory for an hour, "Try again to sign in for
+// four weeks" held within that hour and that router's run alone). After Claude refuses an account's
+// long-lived token (its sign-in went on as a four-week one, or failed with its code spent), that
+// account's sign-ins on this router ask for four weeks for devyreFourWeeksFor; the first after it
+// asks for a long-lived token again, once: refused again, another day of four weeks. A day, not
+// until the next renewal: in that day come the person's tries again, the rest of a renewal of
+// several accounts and the account's other consents here, none of which should meet the same
+// refusal; and a four-week sign-in's next renewal comes weeks later, well after the day, so it asks
+// for a long-lived token again, and a refusal Claude lifted is picked up then, one it keeps costing
+// no consent (the four-week exchange goes on with the same code). An account is named by
+// devyreAccountKey: a digest of its address, which the start's `for_account` carries (Anvil sends
+// it for a sign-in of a named account), and which the token answer's address gives; "*" for a
+// sign-in that names none (an account added), kept only where its code was spent.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/authseal"
+	log "github.com/sirupsen/logrus"
+)
+
+// devyreLongLivedRefusalsFile is the refusals' file in the auth folder: not ending in .json, so
+// neither the watcher nor a listing takes it for an auth file. Sealed as the token files are; it
+// holds no token and no address, the accounts named by digests alone.
+const devyreLongLivedRefusalsFile = ".devyre-long-lived-refusals"
+
+// devyreFourWeeksFor is how long after Claude refused an account's long-lived token its sign-ins
+// ask for four weeks.
+const devyreFourWeeksFor = 24 * time.Hour
+
+// devyreAnyAccount names a sign-in that names no account.
+const devyreAnyAccount = "*"
+
+// devyreForAccountQuery is the Claude start's account (devyreAccountKey of its address), opt-in.
+const devyreForAccountQuery = "for_account"
+
+var devyreAccountKeyPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// devyreAccountKey names an account in the refusals: the first 16 hex digits of the SHA-256 of its
+// address, trimmed and lower-cased (what Anvil sends as `for_account`); devyreAnyAccount for none.
+func devyreAccountKey(email string) string {
+	address := strings.ToLower(strings.TrimSpace(email))
+	if address == "" {
+		return devyreAnyAccount
+	}
+	sum := sha256.Sum256([]byte(address))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// devyreForAccount reads `for_account`: the key it gives, devyreAnyAccount when absent, false
+// (answered 400) for one that is not a key.
+func devyreForAccount(c *gin.Context) (string, bool) {
+	raw, present := c.GetQuery(devyreForAccountQuery)
+	if !present || strings.TrimSpace(raw) == "" {
+		return devyreAnyAccount, true
+	}
+	key := strings.ToLower(strings.TrimSpace(raw))
+	if !devyreAccountKeyPattern.MatchString(key) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid for_account"})
+		return "", false
+	}
+	return key, true
+}
+
+// devyreLongLivedRefusals are the refusals by account key, read from the auth folder once.
+type devyreLongLivedRefusals struct {
+	mu        sync.Mutex
+	loaded    bool
+	path      string
+	byAccount map[string]claude.LongLivedRefusal
+}
+
+// devyreRefusals is the handler's refusals, read from its auth folder at first use.
+func (h *Handler) devyreRefusals() *devyreLongLivedRefusals {
+	r := &h.devyreState().refusals
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.loaded {
+		r.loaded = true
+		r.byAccount = make(map[string]claude.LongLivedRefusal)
+		if h.cfg != nil && h.cfg.AuthDir != "" {
+			r.path = filepath.Join(h.cfg.AuthDir, devyreLongLivedRefusalsFile)
+			data, err := authseal.ReadFile(r.path)
+			if err == nil {
+				_ = json.Unmarshal(data, &r.byAccount)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				log.Warnf("claude long-lived token: could not read the refusals kept: %v", err)
+			}
+		}
+	}
+	return r
+}
+
+// within is the refusal of key's long-lived token while its day of four weeks runs at now.
+func (r *devyreLongLivedRefusals) within(key string, now time.Time) (claude.LongLivedRefusal, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	refusal, ok := r.byAccount[key]
+	if !ok {
+		return claude.LongLivedRefusal{}, false
+	}
+	at, err := time.Parse(time.RFC3339, refusal.At)
+	if err != nil || now.Sub(at) >= devyreFourWeeksFor || now.Before(at.Add(-time.Minute)) {
+		return claude.LongLivedRefusal{}, false
+	}
+	return refusal, true
+}
+
+// note keeps refusal for each key, at its time (now where it has none).
+func (r *devyreLongLivedRefusals) note(refusal claude.LongLivedRefusal, now time.Time, keys ...string) {
+	if refusal.At == "" {
+		refusal.At = now.UTC().Format(time.RFC3339)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, key := range keys {
+		r.byAccount[key] = refusal
+	}
+	r.saveLocked(now)
+}
+
+// forget lets go of the keys' refusals: a long-lived token was given.
+func (r *devyreLongLivedRefusals) forget(now time.Time, keys ...string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	changed := false
+	for _, key := range keys {
+		if _, ok := r.byAccount[key]; ok {
+			delete(r.byAccount, key)
+			changed = true
+		}
+	}
+	if changed {
+		r.saveLocked(now)
+	}
+}
+
+// saveLocked writes the refusals whose day still runs, the others let go of.
+func (r *devyreLongLivedRefusals) saveLocked(now time.Time) {
+	for key, refusal := range r.byAccount {
+		if at, err := time.Parse(time.RFC3339, refusal.At); err != nil || now.Sub(at) >= devyreFourWeeksFor {
+			delete(r.byAccount, key)
+		}
+	}
+	if r.path == "" {
+		return
+	}
+	if len(r.byAccount) == 0 {
+		if err := os.Remove(r.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Warnf("claude long-lived token: could not let go of the refusals kept: %v", err)
+		}
+		return
+	}
+	if err := authseal.WriteJSON(r.path, r.byAccount, ""); err != nil {
+		log.Warnf("claude long-lived token: could not keep the refusals: %v", err)
+	}
+}
+
+// devyreNoteSignInKind keeps what a Claude sign-in that went through says of its account's
+// long-lived token: one asked for four weeks for a refusal kept (refusedBefore) carries that
+// refusal as why; one that went on as a four-week one, Claude refusing the long-lived token,
+// keeps the refusal for the account (`forAccount` and its address's key); a long-lived token
+// given lets go of them.
+func (h *Handler) devyreNoteSignInKind(bundle *claude.ClaudeAuthBundle, refusedBefore *claude.LongLivedRefusal, forAccount string) {
+	if bundle == nil {
+		return
+	}
+	now := time.Now()
+	keys := []string{devyreAccountKey(bundle.TokenData.Email)}
+	if forAccount != devyreAnyAccount && forAccount != keys[0] {
+		keys = append(keys, forAccount)
+	}
+	switch {
+	case refusedBefore != nil:
+		bundle.TokenData.LongLivedRefused = refusedBefore
+	case bundle.TokenData.LongLivedRefused != nil:
+		h.devyreRefusals().note(*bundle.TokenData.LongLivedRefused, now, keys...)
+	case bundle.TokenData.LongLived:
+		h.devyreRefusals().forget(now, append(keys, devyreAnyAccount)...)
+	}
+}

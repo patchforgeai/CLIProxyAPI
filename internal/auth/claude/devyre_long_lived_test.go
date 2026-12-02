@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -289,8 +290,8 @@ func TestDevyreAPlanTheProfileAnswersIsKept(t *testing.T) {
 func devyreRefusedExchanges(t *testing.T, refusal string, fourWeeks string, bodies *[]string) *ClaudeAuth {
 	t.Helper()
 	answer := func(req *http.Request, text string) *http.Response {
-		if status, body, refused := strings.Cut(text, " "); refused && (status == "400" || status == "403" || status == "500") {
-			code := map[string]int{"400": http.StatusBadRequest, "403": http.StatusForbidden, "500": http.StatusInternalServerError}[status]
+		if status, body, refused := strings.Cut(text, " "); refused && len(status) == 3 && status[0] >= '4' && status[0] <= '5' {
+			code, _ := strconv.Atoi(status)
 			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}
 		}
 		return jsonResponse(req, text)
@@ -326,8 +327,7 @@ func TestDevyreARefusedLongLivedExchangeGoesOnForFourWeeks(t *testing.T) {
 	for name, refusal := range map[string]string{
 		"a 400 with an OAuth error": `400 {"error":"invalid_request","error_description":"expires_in is not allowed"}`,
 		"a 403 page":                `403 <html><body>Forbidden</body></html>`,
-		"a 500":                     `500 {"error":{"type":"api_error","message":"Internal server error"}}`,
-		"a 200 without a token":     `{"token_type":"Bearer"}`,
+		"a 400 in Anthropic's shape about the life asked": `400 {"type":"error","error":{"type":"invalid_request_error","message":"expires_in is not supported for this client"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			var bodies []string
@@ -355,9 +355,6 @@ func TestDevyreARefusedLongLivedExchangeGoesOnForFourWeeks(t *testing.T) {
 			saved, _ := json.Marshal(auth.CreateTokenStorage(bundle))
 			if !strings.Contains(string(saved), `"long_lived_refused":{"at":"`) || strings.Contains(string(saved), "setup_token") {
 				t.Fatalf("token file %s, want the refusal kept and no long-lived mark", saved)
-			}
-			if _, refusedWhole := LongLivedRefusedWithin(time.Now()); refusedWhole {
-				t.Fatal("a refusal the four-week exchange went on from asks the next sign-in for four weeks")
 			}
 		})
 	}
@@ -390,32 +387,82 @@ func TestDevyreAShortLifeAnswerIsSaidAsAFourWeekSignIn(t *testing.T) {
 	}
 }
 
-// A refused exchange whose code the four-week one cannot take either saves nothing, and the
-// sign-ins of the hour after ask for four weeks; each after that asks for a long-lived token again.
-func TestDevyreARefusalWhoseCodeIsTakenAsksTheNextHourForFourWeeks(t *testing.T) {
-	t.Cleanup(func() { NoteLongLivedRefused(time.Time{}, LongLivedRefusal{}) })
+// A refused exchange whose code the four-week one cannot take (the refused exchange spent it)
+// saves nothing, and comes back with the refusal, for the router to keep for the account.
+func TestDevyreARefusalWhoseCodeIsSpentComesBackToBeKept(t *testing.T) {
 	var bodies []string
 	auth := devyreRefusedExchanges(t, `400 {"error":"invalid_request","error_description":"expires_in is not allowed"}`,
 		`400 {"error":"invalid_grant","error_description":"Invalid 'code' in request."}`, &bodies)
-	before := time.Now()
 	bundle, err := auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
-	if !errors.Is(err, ErrLongLivedRefused) || bundle != nil || len(bodies) != 2 {
+	var refused *LongLivedRefusedError
+	if !errors.Is(err, ErrLongLivedRefused) || !errors.As(err, &refused) || bundle != nil || len(bodies) != 2 {
 		t.Fatalf("exchange: %+v %v after %d exchanges, want ErrLongLivedRefused after two", bundle, err, len(bodies))
 	}
-	refusal, refused := LongLivedRefusedWithin(before.Add(59 * time.Minute))
-	if !refused || refusal.Status != http.StatusBadRequest || refusal.Answer != "invalid_request: expires_in is not allowed" {
-		t.Fatalf("within the hour: %+v %t, want the long-lived refusal kept", refusal, refused)
+	if refused.Refusal.Status != http.StatusBadRequest || refused.Refusal.Answer != "invalid_request: expires_in is not allowed" || refused.Refusal.At == "" {
+		t.Fatalf("refusal %+v, want the long-lived refusal with its time", refused.Refusal)
 	}
-	if _, refused = LongLivedRefusedWithin(time.Now().Add(time.Hour + time.Second)); refused {
-		t.Fatal("past the hour, a sign-in still asks for four weeks")
+	// The four-week exchange refused alike: no refusal of the long life, nothing to keep.
+	bodies = nil
+	auth = devyreRefusedExchanges(t, `403 {"error":"unauthorized_client"}`, `403 {"error":"unauthorized_client"}`, &bodies)
+	if _, err = auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, ""); err == nil || errors.Is(err, ErrLongLivedRefused) || len(bodies) != 2 {
+		t.Fatalf("refused alike: %v after %d exchanges, want a refused exchange's error", err, len(bodies))
+	}
+}
+
+// The attack on round 5's fallback (its probe, probes/zz_attack_s7_fallback_test.go): answers that
+// are no refusal of a long-lived token. A 429 or a 5xx passes: one exchange, failed as
+// ErrExchangeTemporary, nothing kept. A refused code, in every shape Claude gives one: one
+// exchange, failed as a refused code's. A 200 without a token: one exchange, never posted again,
+// failed as ErrNoTokenInAnswer; one whose token is under another key is read, and kept.
+func TestDevyreAnswersThatAreNoRefusalOfALongLivedToken(t *testing.T) {
+	cases := []struct {
+		name   string
+		answer string
+		want   error
+	}{
+		{"429 at the token endpoint", `429 {"error":{"type":"rate_limit_error","message":"Rate limited"}}`, ErrExchangeTemporary},
+		{"503 overloaded", `503 {"error":{"type":"overloaded_error","message":"Overloaded"}}`, ErrExchangeTemporary},
+		{"500", `500 {"error":{"type":"api_error","message":"Internal server error"}}`, ErrExchangeTemporary},
+		{"a bad code in Anthropic's own error shape", `400 {"type":"error","error":{"type":"invalid_request_error","message":"Invalid authorization code"}}`, nil},
+		{"invalid_grant with a top-level code", `400 {"error":"invalid_grant","code":"code_expired","error_description":"The code has expired"}`, nil},
+		{"invalid_grant as a nested type", `400 {"type":"error","error":{"type":"invalid_grant","message":"Invalid code"}}`, nil},
+		{"invalid_grant on a 401", `401 {"error":"invalid_grant","error_description":"Invalid 'code' in request."}`, nil},
+		{"a 200 proxy page", `<html>Sign in to the network</html>`, ErrNoTokenInAnswer},
+		{"a 200 without a token", `{"token_type":"Bearer"}`, ErrNoTokenInAnswer},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var bodies []string
+			auth := devyreRefusedExchanges(t, c.answer, devyreFourWeekAnswer, &bodies)
+			bundle, err := auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
+			if err == nil || bundle != nil || len(bodies) != 1 {
+				t.Fatalf("%+v %v after %d exchanges, want a failure after one", bundle, err, len(bodies))
+			}
+			if errors.Is(err, ErrLongLivedRefused) {
+				t.Fatalf("%v: read as a refused long-lived token", err)
+			}
+			if c.want != nil && !errors.Is(err, c.want) {
+				t.Fatalf("%v, want %v", err, c.want)
+			}
+			if c.want == nil && (errors.Is(err, ErrExchangeTemporary) || errors.Is(err, ErrNoTokenInAnswer)) {
+				t.Fatalf("%v, want a refused code's", err)
+			}
+		})
+	}
+	var bodies []string
+	auth := devyreRefusedExchanges(t, `{"token":{"access_token":"devyre-test-minted","scope":"user:inference",
+		"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email_address":"user@example.com"}},"expires_in":31536000}`,
+		`400 {"error":"invalid_grant","error_description":"Invalid 'code' in request."}`, &bodies)
+	bundle, err := auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
+	if err != nil || len(bodies) != 1 || bundle.TokenData.AccessToken != "devyre-test-minted" || !bundle.TokenData.LongLived {
+		t.Fatalf("a token under another key: %+v %v after %d exchanges, want it read, long-lived, after one", bundle, err, len(bodies))
 	}
 }
 
 // A code Claude refuses itself (invalid_grant: a wrong paste, a code used or expired) is no
-// refusal of a long-lived token: no four-week exchange is sent, the sign-in fails as a refused
-// code's, and the next sign-in asks for a long-lived token.
+// refusal of a long-lived token: no four-week exchange is sent, and the sign-in fails as a refused
+// code's.
 func TestDevyreARefusedCodeIsNoRefusalOfALongLivedToken(t *testing.T) {
-	t.Cleanup(func() { NoteLongLivedRefused(time.Time{}, LongLivedRefusal{}) })
 	for _, status := range []string{"400", "403"} {
 		var bodies []string
 		auth := devyreRefusedExchanges(t, status+` {"error":"invalid_grant","error_description":"Invalid 'code' in request."}`, devyreFourWeekAnswer, &bodies)
@@ -429,9 +476,6 @@ func TestDevyreARefusedCodeIsNoRefusalOfALongLivedToken(t *testing.T) {
 		}
 		if err == nil || errors.Is(err, ErrLongLivedRefused) || len(bodies) != 1 {
 			t.Fatalf("refused code: %v after %d exchanges, want a refused code's error after one", err, len(bodies))
-		}
-		if _, refused := LongLivedRefusedWithin(time.Now()); refused {
-			t.Fatal("a refused code asks the next sign-ins for four weeks")
 		}
 	}
 }

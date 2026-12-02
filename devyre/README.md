@@ -471,21 +471,38 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   its scope, whether a refresh token and the account came, whether the profile lookup answered and
   its error where it did not), never a token; the first reply of each long-lived token in a run
   says whether it carried the rate-limit headers its readings come from.
-- A long-lived exchange Claude refuses (any answer that is not a token: an OAuth error, a page, a
-  5xx, a 200 without a token) goes on as a four-week sign-in: the same code exchanged again without
-  the year, as a login exchanges it (`devyreFourWeeksAfterRefusal`). A refusal of the code itself
-  (a 400 or 401 with `invalid_grant`, as Claude Code reads a pasted code it was refused: a wrong
-  paste, a code used or expired) is none: no second exchange, and the sign-in fails as before. Its token has the scope the
-  consent asked (`user:inference`), so it renews with that scope and reads as inference-only. Its
-  file keeps why (`long_lived_refused`: when, Claude's status and words), listed as
-  `sign_in.long_lived_refused`, and the refusal is logged with Claude's answer (`claude long-lived
-  token refused: the sign-in goes on as a four-week one`). An answer of a short life with a refresh
-  token is kept so too, its life as why. The next sign-in asks for a long-lived token again (the
-  key is a sign-in's own: `IsAuthTokenPayloadKey`). Where the refused exchange took the code, so
-  that the four-week one is refused too, nothing is saved (the sign-in fails with "Claude refused a
-  long-lived token") and the sign-ins that start within the hour after ask for four weeks with a
-  login's scope, keeping that refusal as why (`LongLivedRefusedWithin`); each after it asks for a
-  long-lived token again.
+- A long-lived exchange Claude refuses goes on as a four-week sign-in: the same code exchanged
+  again without the year, as a login exchanges it (`devyreFourWeeksAfterRefusal`). Refused means a
+  4xx other than 429 that refuses the request itself, not its code (`answerKindOf`). The rest is no
+  refusal of a long-lived token, and sends no second exchange (Anvil's round 5 attack on the
+  fallback):
+  - a 429 or a 5xx passes: the sign-in fails as `ErrExchangeTemporary` ("Claude could not answer
+    the sign-in now"), nothing kept;
+  - a refused code (a 400 or 401 with `invalid_grant`, read from the raw `error` field or
+    Anthropic's nested error's type, or an invalid request whose words name the code, in the OAuth
+    shape or Anthropic's own `invalid_request_error`, as Claude Code reads a pasted code it was
+    refused) fails as before;
+  - a 200 holds the token or may have spent the code: one whose token is under another key is read
+    (`tokenAnswerOf`, the key logged), one without fails as `ErrNoTokenInAnswer` ("Claude's answer
+    held no token"), and its code is never posted again.
+
+  The four-week token has the scope the consent asked (`user:inference`), so it renews with that
+  scope and reads as inference-only. Its file keeps why (`long_lived_refused`: when, Claude's
+  status and words), listed as `sign_in.long_lived_refused`, and the refusal is logged with
+  Claude's answer (`claude long-lived token refused: the sign-in goes on as a four-week one`). An
+  answer of a short life with a refresh token is kept so too, its life as why. Where the refused
+  exchange spent the code (the four-week one refused as a refused code), nothing is saved and the
+  sign-in fails with "Claude refused a long-lived token".
+
+  Either way the router keeps the refusal for the account, in the auth folder
+  (`.devyre-long-lived-refusals`, sealed as the token files are, naming accounts by a digest of
+  their address alone), across restarts: for a day its sign-ins of that account (the start's
+  `for_account`, the 16 hex digits of the SHA-256 of the trimmed, lower-cased address, which Anvil
+  sends for a named account; `*` for an account added, kept only where its code was spent) ask
+  for four weeks with a login's scope, keeping the refusal as why; the first after the day asks for
+  a long-lived token again, once. A day: in it come the person's tries again, the rest of a
+  renewal and the account's other consents here; the four-week sign-in's own renewal comes weeks
+  later, so it asks for a long-lived token again. A long-lived token given lets go of the refusal.
 - The token file has no refresh token (one the answer gave is kept as `revocation_token`, never
   spent), `setup_token: true` (the mark upstream's executor reads to look no profile up) and its
   `scope`, which a later sign-in never takes over (`IsAuthTokenPayloadKey`). Its end is the

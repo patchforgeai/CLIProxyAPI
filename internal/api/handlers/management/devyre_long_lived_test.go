@@ -343,19 +343,78 @@ func TestDevyreTheListingSaysAnInferenceOnlyTokenAndItsPlan(t *testing.T) {
 	}
 }
 
-// Round 5 of the audit, finding 2: within the hour after a long-lived sign-in Claude refused whose
-// code no exchange took, a sign-in asks for four weeks (a login's scope); after it, for a
-// long-lived token again. A sign-in that went on as a four-week one is listed so.
-func TestDevyreASignInAfterAWholeRefusalAsksForFourWeeks(t *testing.T) {
-	t.Cleanup(func() { claude.NoteLongLivedRefused(time.Time{}, claude.LongLivedRefusal{}) })
-	router, _ := devyreOAuthRouter(t)
-	claude.NoteLongLivedRefused(time.Now().Add(-59*time.Minute), claude.LongLivedRefusal{Status: http.StatusBadRequest, Answer: "invalid_request"})
-	if status, scope, _ := devyreAuthorizeScope(t, router, "provider=claude&long_lived=1"); status != http.StatusOK || scope != claude.ClaudeOAuthScope {
-		t.Fatalf("within the hour: %d %q, want a login's scope", status, scope)
+// Round 5 of the audit, finding 2, and its attack: after Claude refuses an account's long-lived
+// token, that account's sign-ins on this router ask for four weeks (a login's scope) for a day,
+// kept in the auth folder, so a restart keeps it; another account's, and the first after the day,
+// ask for a long-lived token again. A long-lived token given lets go of it. A sign-in that went on
+// as a four-week one is listed so.
+func TestDevyreAnAccountsSignInsAfterARefusalAskForFourWeeksForADay(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	authDir := filepath.Join(t.TempDir(), "auths")
+	if err := os.MkdirAll(authDir, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	claude.NoteLongLivedRefused(time.Now().Add(-time.Hour-time.Second), claude.LongLivedRefusal{Status: http.StatusBadRequest})
-	if status, scope, _ := devyreAuthorizeScope(t, router, "provider=claude&long_lived=1"); status != http.StatusOK || scope != claude.LongLivedScope {
-		t.Fatalf("after the hour: %d %q, want a long-lived token's scope", status, scope)
+	routerOf := func() (*gin.Engine, *Handler) {
+		handler := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, nil)
+		router := gin.New()
+		router.GET("/v8/management/oauth/auth-url", handler.StartOAuthV8)
+		return router, handler
+	}
+	router, handler := routerOf()
+	ada := devyreAccountKey("Ada@Example.com ")
+	if ada != devyreAccountKey("ada@example.com") || len(ada) != 16 {
+		t.Fatalf("key %q, want 16 hex digits of the trimmed, lower-cased address", ada)
+	}
+	refusal := claude.LongLivedRefusal{At: time.Now().Add(-23 * time.Hour).UTC().Format(time.RFC3339), Status: http.StatusBadRequest, Answer: "invalid_request"}
+	handler.devyreRefusals().note(refusal, time.Now(), ada)
+	scopeOf := func(router *gin.Engine, query string) string {
+		status, scope, _ := devyreAuthorizeScope(t, router, query)
+		if status != http.StatusOK {
+			t.Fatalf("%s: %d", query, status)
+		}
+		return scope
+	}
+	if scope := scopeOf(router, "provider=claude&long_lived=1&for_account="+ada); scope != claude.ClaudeOAuthScope {
+		t.Fatalf("within the day: %q, want a login's scope", scope)
+	}
+	if scope := scopeOf(router, "provider=claude&long_lived=1&for_account="+devyreAccountKey("kai@example.com")); scope != claude.LongLivedScope {
+		t.Fatalf("another account: %q, want a long-lived token's scope", scope)
+	}
+	if scope := scopeOf(router, "provider=claude&long_lived=1"); scope != claude.LongLivedScope {
+		t.Fatalf("an account added: %q, want a long-lived token's scope", scope)
+	}
+	// After a restart: the refusal read from the auth folder.
+	restarted, _ := routerOf()
+	if scope := scopeOf(restarted, "provider=claude&long_lived=1&for_account="+ada); scope != claude.ClaudeOAuthScope {
+		t.Fatalf("after a restart: %q, want a login's scope", scope)
+	}
+	if raw, err := os.ReadFile(filepath.Join(authDir, devyreLongLivedRefusalsFile)); err != nil || strings.Contains(string(raw), "example.com") {
+		t.Fatalf("kept %q (%v), want the refusal kept, naming no address", raw, err)
+	}
+	// Past the day: long-lived again, once.
+	handler.devyreRefusals().note(claude.LongLivedRefusal{At: time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339)}, time.Now(), ada)
+	if scope := scopeOf(router, "provider=claude&long_lived=1&for_account="+ada); scope != claude.LongLivedScope {
+		t.Fatalf("past the day: %q, want a long-lived token's scope", scope)
+	}
+	if status, _, _ := devyreAuthorizeScope(t, router, "provider=claude&long_lived=1&for_account=ada@example.com"); status != http.StatusBadRequest {
+		t.Fatalf("an address as for_account: %d, want 400", status)
+	}
+	// What a sign-in that went through keeps: a four-week one's refusal, for its address and the
+	// account it was for; a long-lived one lets go of it.
+	bundle := &claude.ClaudeAuthBundle{TokenData: claude.ClaudeTokenData{Email: "kai@example.com", LongLivedRefused: &claude.LongLivedRefusal{Status: http.StatusForbidden}}}
+	handler.devyreNoteSignInKind(bundle, nil, devyreAnyAccount)
+	if _, refused := handler.devyreRefusals().within(devyreAccountKey("kai@example.com"), time.Now()); !refused {
+		t.Fatal("a four-week sign-in's refusal is not kept for its account")
+	}
+	handler.devyreNoteSignInKind(&claude.ClaudeAuthBundle{TokenData: claude.ClaudeTokenData{Email: "kai@example.com", LongLived: true}}, nil, devyreAnyAccount)
+	if _, refused := handler.devyreRefusals().within(devyreAccountKey("kai@example.com"), time.Now()); refused {
+		t.Fatal("a long-lived token given does not let go of the refusal")
+	}
+	// One asked for four weeks for a refusal kept carries it as why.
+	kept := &claude.ClaudeAuthBundle{TokenData: claude.ClaudeTokenData{Email: "ada@example.com"}}
+	handler.devyreNoteSignInKind(kept, &refusal, ada)
+	if kept.TokenData.LongLivedRefused == nil || kept.TokenData.LongLivedRefused.Answer != "invalid_request" {
+		t.Fatalf("a four-week sign-in for a refusal kept: %+v, want the refusal as why", kept.TokenData.LongLivedRefused)
 	}
 
 	entry := gin.H{}
@@ -384,5 +443,12 @@ func TestDevyreTheListingSaysAFolderWithoutAHold(t *testing.T) {
 	}
 	if said := devyreFolderSaid(gin.H{}, false); said["auth_folder_unlocked"] != nil {
 		t.Fatalf("the /v0 listing says it: %v", said)
+	}
+}
+
+// Anvil sends the same key for an address (its router/management.ts routerAccountKey).
+func TestDevyreAnAccountsKeyIsAnvils(t *testing.T) {
+	if key := devyreAccountKey("ada@example.com"); key != "b5fc85e55755f9e0" {
+		t.Fatalf("key %q, want Anvil's", key)
 	}
 }

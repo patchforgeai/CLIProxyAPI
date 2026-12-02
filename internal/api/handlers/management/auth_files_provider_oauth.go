@@ -53,15 +53,19 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	if !okLongLived {
 		return
 	}
-	// devyre: within the hour after a long-lived sign-in Claude refused whose code no exchange
-	// took, a sign-in asks for four weeks, and keeps that refusal as why (devyre_long_lived.go).
+	// devyre: the account it is for, and within a day of Claude refusing that account's long-lived
+	// token, a sign-in of four weeks that keeps that refusal as why (devyre_long_lived_refusals.go).
+	forAccount, okForAccount := devyreForAccount(c)
+	if !okForAccount {
+		return
+	}
 	var refusedBefore *claude.LongLivedRefusal
 	if longLived {
-		if refusal, refused := claude.LongLivedRefusedWithin(time.Now()); refused {
+		if refusal, refused := h.devyreRefusals().within(forAccount, time.Now()); refused {
 			longLived = false
 			refusedBefore = &refusal
 			log.WithFields(log.Fields{"refused_at": refusal.At, "status": refusal.Status, "answer": refusal.Answer}).
-				Info("claude long-lived token: refused within the hour, its code taken by no exchange; this sign-in asks for four weeks")
+				Info("claude long-lived token: refused for this account within the day; this sign-in asks for four weeks")
 		}
 	}
 
@@ -176,14 +180,26 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 			SetOAuthSessionError(state, "Sign-in named no account")
 			return
 		}
-		if errors.Is(errExchange, claude.ErrLongLivedRefused) {
-			// devyre: refused, and its code taken by no exchange: the next sign-in asks for four
-			// weeks (devyre_long_lived.go).
+		// devyre: refused with its code spent, the account's next sign-ins ask for four weeks; a
+		// passing answer and one without a token say so (devyre_long_lived.go, _refusals.go).
+		var refusedWhole *claude.LongLivedRefusedError
+		if errors.As(errExchange, &refusedWhole) {
+			h.devyreRefusals().note(refusedWhole.Refusal, time.Now(), forAccount)
 			SetOAuthSessionError(state, "Claude refused a long-lived token")
 			return
 		}
-		if errExchange == nil && refusedBefore != nil {
-			bundle.TokenData.LongLivedRefused = refusedBefore
+		if errors.Is(errExchange, claude.ErrExchangeTemporary) {
+			log.Warnf("claude sign-in: %v", errExchange)
+			SetOAuthSessionError(state, "Claude could not answer the sign-in now")
+			return
+		}
+		if errors.Is(errExchange, claude.ErrNoTokenInAnswer) {
+			log.Warnf("claude sign-in: %v", errExchange)
+			SetOAuthSessionError(state, "Claude's answer held no token")
+			return
+		}
+		if errExchange == nil {
+			h.devyreNoteSignInKind(bundle, refusedBefore, forAccount)
 		}
 		if errExchange != nil {
 			authErr := claude.NewAuthenticationError(claude.ErrCodeExchangeFailed, errExchange)

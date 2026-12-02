@@ -705,6 +705,8 @@ type devyreHandlerState struct {
 	observerOnce sync.Once
 	// focus overrides routingfocus.Default() (SetRoutingFocusStore).
 	focus atomic.Pointer[routingfocus.Store]
+	// refusals are the long-lived tokens Claude refused, by account (devyre_long_lived_refusals.go).
+	refusals devyreLongLivedRefusals
 }
 
 // devyreStates maps *Handler to *devyreHandlerState. A server owns one
