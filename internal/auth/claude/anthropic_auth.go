@@ -326,9 +326,9 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 
 	tokenResp, refusal, err := o.postCodeExchange(ctx, reqBody)
 	// devyre: a long-lived exchange Claude refuses goes on as a four-week sign-in, with the same
-	// code (devyre_long_lived.go).
+	// code, unless it refused the code itself (devyre_long_lived.go).
 	var fellBack *LongLivedRefusal
-	if longLived && refusal != nil {
+	if longLived && refusal != nil && !refusal.codeRefused() {
 		tokenResp, fellBack, err = o.devyreFourWeeksAfterRefusal(ctx, reqBody, *refusal)
 	}
 	if err != nil {

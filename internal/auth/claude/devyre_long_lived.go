@@ -76,6 +76,16 @@ type LongLivedRefusal struct {
 	Answer string `json:"answer,omitempty"`
 }
 
+// codeRefused reports whether the refusal is of the sign-in's code itself, not of a long-lived
+// token: a 400 or 401 with the OAuth error invalid_grant, as Claude Code reads a pasted code it
+// was refused (its 2.1.334 bundle's check of the code exchange). A four-week exchange of the same
+// code would be refused the same, so none is sent, and the sign-in fails as any refused code's
+// ("The sign-in code was not accepted"), never as a refused long-lived token.
+func (r LongLivedRefusal) codeRefused() bool {
+	return (r.Status == http.StatusBadRequest || r.Status == http.StatusUnauthorized) &&
+		(r.Answer == "invalid_grant" || strings.HasPrefix(r.Answer, "invalid_grant:"))
+}
+
 // refusedAskFourWeeks is how long after a refused long-lived sign-in that could not go on (its
 // code taken by neither exchange) the sign-ins that start ask for four weeks, so that the person's
 // next try, and the rest of a renewal of several accounts, sign in. Each after it asks for a

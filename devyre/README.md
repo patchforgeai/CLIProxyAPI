@@ -473,7 +473,9 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   says whether it carried the rate-limit headers its readings come from.
 - A long-lived exchange Claude refuses (any answer that is not a token: an OAuth error, a page, a
   5xx, a 200 without a token) goes on as a four-week sign-in: the same code exchanged again without
-  the year, as a login exchanges it (`devyreFourWeeksAfterRefusal`). Its token has the scope the
+  the year, as a login exchanges it (`devyreFourWeeksAfterRefusal`). A refusal of the code itself
+  (a 400 or 401 with `invalid_grant`, as Claude Code reads a pasted code it was refused: a wrong
+  paste, a code used or expired) is none: no second exchange, and the sign-in fails as before. Its token has the scope the
   consent asked (`user:inference`), so it renews with that scope and reads as inference-only. Its
   file keeps why (`long_lived_refused`: when, Claude's status and words), listed as
   `sign_in.long_lived_refused`, and the refusal is logged with Claude's answer (`claude long-lived
