@@ -174,7 +174,9 @@ func (r *devyreLongLivedRefusals) saveLocked(now time.Time) {
 
 // devyreNoteSignInKind keeps what a Claude sign-in that went through says of its account's
 // long-lived token: one asked for four weeks for a refusal kept (refusedBefore) carries that
-// refusal as why; one that went on as a four-week one, Claude refusing the long-lived token,
+// refusal as why, where the account asked for came back (the carry's first attack, a nit: another
+// account a wrong consent brought back was labelled with the asked account's refusal, though Claude
+// never refused it a long-lived token); one that went on as a four-week one, Claude refusing the long-lived token,
 // keeps the refusal for the account that came back alone, by its address (the attack on round 7's
 // sign-ins, a minor: a sign-in for ada that brought zoe back kept zoe's refusal for ada too, whose
 // next sign-in went on for four weeks, said as refused, though ada never was); a long-lived token
@@ -187,7 +189,9 @@ func (h *Handler) devyreNoteSignInKind(bundle *claude.ClaudeAuthBundle, refusedB
 	came := devyreAccountKey(bundle.TokenData.Email)
 	switch {
 	case refusedBefore != nil:
-		bundle.TokenData.LongLivedRefused = refusedBefore
+		if came == forAccount {
+			bundle.TokenData.LongLivedRefused = refusedBefore
+		}
 	case bundle.TokenData.LongLivedRefused != nil:
 		if came != devyreAnyAccount {
 			h.devyreRefusals().note(*bundle.TokenData.LongLivedRefused, now, came)

@@ -45,3 +45,21 @@ func TestDevyreARefusalIsKeptForTheAccountRefusedAlone(t *testing.T) {
 		t.Fatalf("an account added: %d %q, want a long-lived token asked for", status, scope)
 	}
 }
+
+// The carry's first attack, a nit: a sign-in for ada asked for four weeks for ada's refusal kept,
+// which brought zoe back, does not label zoe's four weeks with ada's refusal; ada's own does.
+func TestDevyreAnotherAccountIsNotLabelledWithTheAskedOnesRefusal(t *testing.T) {
+	handler := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	ada := devyreAccountKey("ada@example.com")
+	refusal := &claude.LongLivedRefusal{Status: http.StatusForbidden}
+	zoe := &claude.ClaudeAuthBundle{TokenData: claude.ClaudeTokenData{Email: "zoe@example.com"}}
+	handler.devyreNoteSignInKind(zoe, refusal, ada)
+	if zoe.TokenData.LongLivedRefused != nil {
+		t.Fatalf("zoe's four weeks labelled %+v, ada's refusal", zoe.TokenData.LongLivedRefused)
+	}
+	own := &claude.ClaudeAuthBundle{TokenData: claude.ClaudeTokenData{Email: "ada@example.com"}}
+	handler.devyreNoteSignInKind(own, refusal, ada)
+	if own.TokenData.LongLivedRefused != refusal {
+		t.Fatal("ada's four weeks are not labelled with ada's refusal")
+	}
+}
