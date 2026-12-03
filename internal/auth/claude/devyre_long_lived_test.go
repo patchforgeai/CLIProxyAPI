@@ -423,6 +423,8 @@ func TestDevyreAnswersThatAreNoRefusalOfALongLivedToken(t *testing.T) {
 		{"429 at the token endpoint", `429 {"error":{"type":"rate_limit_error","message":"Rate limited"}}`, ErrExchangeTemporary},
 		{"503 overloaded", `503 {"error":{"type":"overloaded_error","message":"Overloaded"}}`, ErrExchangeTemporary},
 		{"500", `500 {"error":{"type":"api_error","message":"Internal server error"}}`, ErrExchangeTemporary},
+		// The attack on round 7's sign-ins, a nit: a request timeout read as Claude refusing the life.
+		{"408 request timeout", `408 {"error":{"type":"timeout_error","message":"Request timeout"}}`, ErrExchangeTemporary},
 		{"a bad code in Anthropic's own error shape", `400 {"type":"error","error":{"type":"invalid_request_error","message":"Invalid authorization code"}}`, nil},
 		{"invalid_grant with a top-level code", `400 {"error":"invalid_grant","code":"code_expired","error_description":"The code has expired"}`, nil},
 		{"invalid_grant as a nested type", `400 {"type":"error","error":{"type":"invalid_grant","message":"Invalid code"}}`, nil},

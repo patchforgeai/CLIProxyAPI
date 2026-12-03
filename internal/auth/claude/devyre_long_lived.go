@@ -124,7 +124,9 @@ const (
 // unreadable 200 among them).
 func answerKindOf(status int, body []byte) answerKind {
 	switch {
-	case status == http.StatusTooManyRequests || status >= 500:
+	// A 408 is the request's time running out on Claude's side, which passes as a 429 does (the
+	// attack on round 7's sign-ins, a nit: it read as Claude refusing the long life).
+	case status == http.StatusTooManyRequests || status == http.StatusRequestTimeout || status >= 500:
 		return answerTemporary
 	case status < 400:
 		return answerNoToken

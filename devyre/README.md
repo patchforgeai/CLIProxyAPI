@@ -476,8 +476,8 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   4xx other than 429 that refuses the request itself, not its code (`answerKindOf`). The rest is no
   refusal of a long-lived token, and sends no second exchange (Anvil's round 5 attack on the
   fallback):
-  - a 429 or a 5xx passes: the sign-in fails as `ErrExchangeTemporary` ("Claude could not answer
-    the sign-in now"), nothing kept;
+  - a 429, a 408 or a 5xx passes: the sign-in fails as `ErrExchangeTemporary` ("Claude could not
+    answer the sign-in now"), nothing kept;
   - a refused code (a 400 or 401 with `invalid_grant`, read from the raw `error` field or
     Anthropic's nested error's type, or an invalid request whose words name the code, in the OAuth
     shape or Anthropic's own `invalid_request_error`, as Claude Code reads a pasted code it was
@@ -498,11 +498,15 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   (`.devyre-long-lived-refusals`, sealed as the token files are, naming accounts by a digest of
   their address alone), across restarts: for a day its sign-ins of that account (the start's
   `for_account`, the 16 hex digits of the SHA-256 of the trimmed, lower-cased address, which Anvil
-  sends for a named account; `*` for an account added, kept only where its code was spent) ask
-  for four weeks with a login's scope, keeping the refusal as why; the first after the day asks for
-  a long-lived token again, once. A day: in it come the person's tries again, the rest of a
-  renewal and the account's other consents here; the four-week sign-in's own renewal comes weeks
-  later, so it asks for a long-lived token again. A long-lived token given lets go of the refusal.
+  sends for a named account) ask for four weeks with a login's scope, keeping the refusal as why;
+  the first after the day asks for a long-lived token again, once. The refusal is kept for the
+  account that came back alone, by its address; for the account the start named only where none
+  came back (its code spent); and for none where the start named none (an account added): a
+  refusal never makes another account's sign-in a four-week one (Anvil's round 7 attack on the
+  sign-ins), and a start that names no account always asks for a long-lived token. A day: in it
+  come the person's tries again, the rest of a renewal and the account's other consents here; the
+  four-week sign-in's own renewal comes weeks later, so it asks for a long-lived token again. A
+  long-lived token given lets go of the refusal.
 - The token file has no refresh token (one the answer gave is kept as `revocation_token`, never
   spent), `setup_token: true` (the mark upstream's executor reads to look no profile up) and its
   `scope`, which a later sign-in never takes over (`IsAuthTokenPayloadKey`). Its end is the

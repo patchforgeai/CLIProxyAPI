@@ -12,8 +12,9 @@ package management
 // for a long-lived token again, and a refusal Claude lifted is picked up then, one it keeps costing
 // no consent (the four-week exchange goes on with the same code). An account is named by
 // devyreAccountKey: a digest of its address, which the start's `for_account` carries (Anvil sends
-// it for a sign-in of a named account), and which the token answer's address gives; "*" for a
-// sign-in that names none (an account added), kept only where its code was spent.
+// it for a sign-in of a named account), and which the token answer's address gives; a refusal is
+// kept for the account that came back, or, its code spent and no account back, for the account the
+// sign-in named; nothing for a sign-in that named none (an account added).
 
 import (
 	"crypto/sha256"
@@ -174,23 +175,43 @@ func (r *devyreLongLivedRefusals) saveLocked(now time.Time) {
 // devyreNoteSignInKind keeps what a Claude sign-in that went through says of its account's
 // long-lived token: one asked for four weeks for a refusal kept (refusedBefore) carries that
 // refusal as why; one that went on as a four-week one, Claude refusing the long-lived token,
-// keeps the refusal for the account (`forAccount` and its address's key); a long-lived token
-// given lets go of them.
+// keeps the refusal for the account that came back alone, by its address (the attack on round 7's
+// sign-ins, a minor: a sign-in for ada that brought zoe back kept zoe's refusal for ada too, whose
+// next sign-in went on for four weeks, said as refused, though ada never was); a long-lived token
+// given lets go of the refusals of the account that came back and of the account asked for.
 func (h *Handler) devyreNoteSignInKind(bundle *claude.ClaudeAuthBundle, refusedBefore *claude.LongLivedRefusal, forAccount string) {
 	if bundle == nil {
 		return
 	}
 	now := time.Now()
-	keys := []string{devyreAccountKey(bundle.TokenData.Email)}
-	if forAccount != devyreAnyAccount && forAccount != keys[0] {
-		keys = append(keys, forAccount)
-	}
+	came := devyreAccountKey(bundle.TokenData.Email)
 	switch {
 	case refusedBefore != nil:
 		bundle.TokenData.LongLivedRefused = refusedBefore
 	case bundle.TokenData.LongLivedRefused != nil:
-		h.devyreRefusals().note(*bundle.TokenData.LongLivedRefused, now, keys...)
+		if came != devyreAnyAccount {
+			h.devyreRefusals().note(*bundle.TokenData.LongLivedRefused, now, came)
+		}
 	case bundle.TokenData.LongLived:
-		h.devyreRefusals().forget(now, append(keys, devyreAnyAccount)...)
+		keys := []string{came}
+		if forAccount != came {
+			keys = append(keys, forAccount)
+		}
+		h.devyreRefusals().forget(now, keys...)
 	}
+}
+
+// devyreNoteSpentRefusal keeps a refusal whose code the four-week exchange could not take (nothing
+// saved, no account came back) for the account the sign-in was for (`for_account`), the only one
+// it can be of. A sign-in that named none (an account added) keeps nothing: whose account was
+// refused is not known, and a refusal kept for any account would make the next account added there
+// a four-week sign-in, though Claude never refused it (the attack on round 7's sign-ins, a minor).
+// Whether it was kept.
+func (h *Handler) devyreNoteSpentRefusal(refusal claude.LongLivedRefusal, forAccount string) bool {
+	if forAccount == devyreAnyAccount {
+		log.Info("claude long-lived token: refused with its code spent for a sign-in that named no account; nothing kept")
+		return false
+	}
+	h.devyreRefusals().note(refusal, time.Now(), forAccount)
+	return true
 }

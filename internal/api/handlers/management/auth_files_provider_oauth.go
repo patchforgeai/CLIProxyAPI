@@ -60,7 +60,9 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		return
 	}
 	var refusedBefore *claude.LongLivedRefusal
-	if longLived {
+	// A sign-in that names no account is never made a four-week one for a refusal of another's
+	// (devyreNoteSpentRefusal): only an account's own refusal holds its sign-ins.
+	if longLived && forAccount != devyreAnyAccount {
 		if refusal, refused := h.devyreRefusals().within(forAccount, time.Now()); refused {
 			longLived = false
 			refusedBefore = &refusal
@@ -184,8 +186,11 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		// passing answer and one without a token say so (devyre_long_lived.go, _refusals.go).
 		var refusedWhole *claude.LongLivedRefusedError
 		if errors.As(errExchange, &refusedWhole) {
-			h.devyreRefusals().note(refusedWhole.Refusal, time.Now(), forAccount)
-			SetOAuthSessionError(state, "Claude refused a long-lived token")
+			if h.devyreNoteSpentRefusal(refusedWhole.Refusal, forAccount) {
+				SetOAuthSessionError(state, "Claude refused a long-lived token")
+			} else {
+				SetOAuthSessionError(state, "Claude refused a long-lived token; nothing kept")
+			}
 			return
 		}
 		if errors.Is(errExchange, claude.ErrExchangeTemporary) {
