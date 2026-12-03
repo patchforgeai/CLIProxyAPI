@@ -88,6 +88,10 @@ type OAuthProfile struct {
 // and refreshing expired tokens using PKCE for enhanced security.
 type ClaudeAuth struct {
 	httpClient *http.Client
+	// devyre: what the count the check and a revocation's proof ask takes (devyre_long_lived.go
+	// TokenCount): the configuration and the proxy the router sends Claude Code's own counts with.
+	cfg      *config.Config
+	proxyURL string
 }
 
 // NewClaudeAuth creates a new Anthropic authentication service.
@@ -124,6 +128,8 @@ func NewClaudeAuthWithProxyURL(cfg *config.Config, proxyURL string) *ClaudeAuth 
 	// Cloudflare's bot detection on Anthropic domains.
 	return &ClaudeAuth{
 		httpClient: NewAnthropicHttpClient(sdkCfg),
+		cfg:        cfg,
+		proxyURL:   strings.TrimSpace(proxyURL),
 	}
 }
 

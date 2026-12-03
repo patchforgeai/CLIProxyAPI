@@ -165,10 +165,14 @@ type devyreCarryInRequest struct {
 	For string `json:"for,omitempty"`
 }
 
-// devyreCheckCarriedToken asks the API once whether it takes a carried token (claude
+// devyreCheckCarriedToken asks the API once whether it takes a carried token
+// (devyreAskCarriedToken). Tests replace it, so that none reaches Anthropic.
+var devyreCheckCarriedToken = devyreAskCarriedToken
+
+// devyreAskCarriedToken asks the API once whether it takes a carried token (claude
 // CheckLongLivedToken): its status, of which only a 200 proves it works, and how it ended where it
-// did. Tests replace it, so that none reaches Anthropic.
-var devyreCheckCarriedToken = func(ctx context.Context, h *Handler, proxyURL, token string) (int, tokenrefresh.Kind) {
+// did.
+func devyreAskCarriedToken(ctx context.Context, h *Handler, proxyURL, token string) (int, tokenrefresh.Kind) {
 	service := claude.NewClaudeAuthWithProxyURL(h.cfg, proxyURL)
 	return service.CheckLongLivedToken(ctx, token)
 }

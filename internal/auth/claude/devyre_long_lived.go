@@ -21,13 +21,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -41,14 +41,6 @@ const (
 	// RevokeURL is Claude's token revocation endpoint (RFC 7009), where Claude Code's sign-out
 	// sends its refresh token.
 	RevokeURL = "https://platform.claude.com/v1/oauth/token/revoke"
-
-	// CountTokensURL is what proves a revoked token ended: the cheapest inference request, which a
-	// token of `user:inference` must be taken for (Claude Code's own `countTokens` asks it so, with
-	// OAuth, where it never asks the models list), and which Claude refuses (401) for a token it no
-	// longer takes. It counts a message's tokens and spends none of the plan's usage.
-	CountTokensURL = "https://api.anthropic.com/v1/messages/count_tokens?beta=true"
-	// countTokensModel is the model the count is asked on: one every plan serves.
-	countTokensModel = "claude-haiku-4-5"
 
 	revokeTimeout = 5 * time.Second
 
@@ -570,38 +562,35 @@ func (o *ClaudeAuth) CheckLongLivedToken(ctx context.Context, token string) (sta
 	return status, ""
 }
 
-// tokenAnswerRead asks for a count of a message's tokens with token, as Claude Code asks it, and
-// returns the answer's status (0 when none came) and at most 4 KiB of a refusal's body.
+// TokenCount asks Anthropic, with token (an OAuth one), for a count of a short message's tokens,
+// the cheapest inference request: one a token of `user:inference` must be taken for (Claude
+// Code's own `countTokens` asks it so, with OAuth, where it never asks the models list), refused
+// (401) for a token Claude no longer takes, and spending none of the plan's usage. It returns the
+// answer's status (0 when none came) and at most 4 KiB of a refusal's words. The executor gives it
+// (runtime/executor devyre_token_count.go: RegisterTokenCount), as the router asks Claude Code's own
+// counts: its body, its identity headers and its TLS. The carry's check and the proof of a
+// revocation are so one request with Claude Code's own, never a second copy of its identity (round
+// 6 of Anvil's convenience audit, F1: they went out bare, with the OAuth beta alone, a shape
+// Claude Code never sends).
+type TokenCount func(ctx context.Context, cfg *config.Config, proxyURL, token string) (status int, words string)
+
+var tokenCount TokenCount
+
+// RegisterTokenCount gives the count the check and the proof of a revocation ask (TokenCount), as
+// the package that sends Claude Code's own does at its start. Without one nothing is asked, and
+// each reads as no answer.
+func RegisterTokenCount(count TokenCount) { tokenCount = count }
+
+// tokenAnswerRead asks the count with token (TokenCount), and returns the answer's status (0 when
+// none came) and at most 4 KiB of a refusal's words.
 func (o *ClaudeAuth) tokenAnswerRead(ctx context.Context, token string) (int, string) {
-	if o == nil || o.httpClient == nil {
+	count := tokenCount
+	if o == nil || count == nil {
 		return 0, ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, revokeTimeout)
 	defer cancel()
-	body := `{"model":"` + countTokensModel + `","messages":[{"role":"user","content":"foo"}]}`
-	req, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, CountTokensURL, strings.NewReader(body))
-	if errRequest != nil {
-		return 0, ""
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Anthropic-Version", "2023-06-01")
-	req.Header.Set("Anthropic-Beta", "oauth-2025-04-20,token-counting-2024-11-01")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	resp, errDo := o.httpClient.Do(req)
-	if errDo != nil {
-		return 0, ""
-	}
-	words := ""
-	if resp.StatusCode >= http.StatusBadRequest {
-		if read, errRead := io.ReadAll(io.LimitReader(resp.Body, 4096)); errRead == nil {
-			words = string(read)
-		}
-	}
-	if errClose := resp.Body.Close(); errClose != nil {
-		log.Errorf("failed to close the token count's answer: %v", errClose)
-	}
-	return resp.StatusCode, words
+	return count(ctx, o.cfg, o.proxyURL, token)
 }
 
 // SignedInAtText is how a sign-in's time is kept (MetadataSignedInAt): RFC 3339 in UTC, to the
