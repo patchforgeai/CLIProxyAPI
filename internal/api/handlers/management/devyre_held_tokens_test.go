@@ -373,8 +373,8 @@ func TestDevyreAHeldTokenAnotherComputerServesWithIsHeldOn(t *testing.T) {
 	made := time.Now().Add(-time.Hour)
 	h := devyreHeldFile(t, t.TempDir(), "devyre-test-new", made, "devyre-test-held", made.Add(-time.Hour))
 	later := time.Now().Add(devyreReplacedHeldFor - time.Hour)
-	if released, err := h.devyreHeld().release(devyreCarryFileName(), made.Add(-time.Hour), "", true, later); err != nil || released != 1 {
-		t.Fatalf("renewed %d: %v", released, err)
+	if released, err := h.devyreHeld().release(devyreCarryFileName(), made.Add(-time.Hour), "", devyreReleaseRenew, later); err != nil || len(released) != 1 {
+		t.Fatalf("renewed %d: %v", len(released), err)
 	}
 	h.devyreSettleReplacedTokens(context.Background(), time.Now().Add(devyreReplacedHeldFor+time.Hour))
 	if len(*ended) != 0 || len(h.devyreHeld().listed()) != 1 {
@@ -460,8 +460,8 @@ func TestDevyreAnOwnTokenEndsOnlyOnceTheCarriedOneThatReplacedItServed(t *testin
 		}
 	}
 	// It served, and the app released the own token: ended once its grace passed.
-	if released, err := h.devyreHeld().release(name, made, coreauth.CarriedTokenDigest("devyre-test-mine"), false, time.Now()); err != nil || released != 1 {
-		t.Fatalf("released %d: %v", released, err)
+	if released, err := h.devyreHeld().release(name, made, coreauth.CarriedTokenDigest("devyre-test-mine"), devyreReleaseOnceDue, time.Now()); err != nil || len(released) != 1 {
+		t.Fatalf("released %d: %v", len(released), err)
 	}
 	h.devyreSettleReplacedTokens(context.Background(), time.Now().Add(devyreReplacedTokenGrace+time.Minute))
 	if len(*ended) != 1 || (*ended)[0] != "devyre-test-mine" {
@@ -512,7 +512,7 @@ func TestDevyreAHeldTokenIsNotLeftWhileNoAnswerComes(t *testing.T) {
 	h := devyreHeldFile(t, t.TempDir(), "devyre-test-new", made, "devyre-test-held", made.Add(-24*time.Hour))
 	release := func() {
 		t.Helper()
-		if _, err := h.devyreHeld().release(devyreCarryFileName(), made.Add(-24*time.Hour), "", false, time.Now().Add(-time.Hour)); err != nil {
+		if _, err := h.devyreHeld().release(devyreCarryFileName(), made.Add(-24*time.Hour), "", devyreReleaseOnceDue, time.Now().Add(-time.Hour)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -619,5 +619,227 @@ func TestDevyreAGivenTokenIsHeldForTheAccountsItWasGivenUnder(t *testing.T) {
 	}
 	if record.Metadata[coreauth.MetadataCarriedFor] != nil {
 		t.Fatal("a sign-in here took the token before's accounts")
+	}
+}
+
+// The carry's third attack (decision 3, its probe): a removal's own end that got no answer (a
+// timed-out request) was said left at once, sending the person to claude.ai. It is held in the
+// ledger instead, released, asked again in five minutes and on, the answer "held"; left and said
+// so only once no answer came for devyreUnansweredFor.
+func TestDevyreARemovalsOwnEndThatGetsNoAnswerIsAskedAgain(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	asked := devyreRevokesAs(t, claude.RevokeUnanswered, claude.RevokeEnded)
+	authDir := t.TempDir()
+	name := devyreCarryFileName()
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, devyreLongLivedFile(t, authDir, name, devyreCarryMetadata("devyre-test-own", time.Now().Add(-time.Hour))))
+	h.tokenStore = &memoryAuthStore{}
+	for _, query := range []string{"hold_token=1&", ""} {
+		*asked = 0
+		if query == "" {
+			h = NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, devyreLongLivedFile(t, authDir, name, devyreCarryMetadata("devyre-test-own", time.Now().Add(-time.Hour))))
+			h.tokenStore = &memoryAuthStore{}
+		}
+		if answer := devyreRemove(t, h, query); answer["long_lived_token"] != "held" {
+			t.Fatalf("%q answered %v, want it held to ask again", query, answer)
+		}
+		listed := h.devyreHeld().listed()
+		if *asked != 1 || len(listed) != 1 || listed[0]["released"] != true || listed[0]["removed"] != true || listed[0]["left_at"] != nil {
+			t.Fatalf("%q asked %d, held %v: want it held, released, to ask again", query, *asked, listed)
+		}
+		h.devyreSettleHeld(context.Background(), time.Now().Add(devyreRetryWaits[0]-time.Minute))
+		if *asked != 1 {
+			t.Fatalf("%q asked %d times before its wait was over", query, *asked)
+		}
+		h.devyreSettleHeld(context.Background(), time.Now().Add(devyreRetryWaits[0]+time.Minute))
+		if *asked != 2 || len(h.devyreHeld().listed()) != 0 {
+			t.Fatalf("%q asked %d, held %v: want it ended at its second ask", query, *asked, h.devyreHeld().listed())
+		}
+		asked = devyreRevokesAs(t, claude.RevokeUnanswered, claude.RevokeEnded)
+	}
+}
+
+// The carry's third attack (the owner's "removing an account revokes it everywhere"): a removal
+// from every computer ends the tokens held of the account at once, as the app releases each with
+// `end`: no grace, nor the tick's wait.
+func TestDevyreARemovalFromEveryComputerEndsTheHeldTokenAtOnce(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	ended := devyreEndings(t)
+	made := time.Now().Add(-time.Hour)
+	// Held a moment ago, inside the grace a release once due would leave it.
+	h := devyreHeldFile(t, t.TempDir(), "devyre-test-new", made, "devyre-test-held", made.Add(-24*time.Hour))
+	status, answer := devyreCarryCall(t, h.DevyreCarryRelease, http.MethodPost, "/v8/management/credentials/carry/release",
+		map[string]any{"name": devyreCarryFileName(), "made_at": claude.SignedInAtText(made.Add(-24 * time.Hour)), "end": true})
+	if status != http.StatusOK || answer["released"] != float64(1) {
+		t.Fatalf("%d %v, want it released", status, answer)
+	}
+	if len(*ended) != 1 || (*ended)[0] != "devyre-test-held" || len(h.devyreHeld().listed()) != 0 {
+		t.Fatalf("ended %v, held %v: want the held token ended in the release", *ended, h.devyreHeld().listed())
+	}
+}
+
+// The carry's third attack (decision 4): a token held for a cloud account this computer left was
+// renewed for as long as the app ran. Marked so, it is renewed no more, and at the backstop
+// forgotten, never ended: the old account's computers end it. Back in that account, it is an
+// entry like any other again, ended at its backstop.
+func TestDevyreATokenHeldForAnAccountLeftIsForgottenAtTheBackstop(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	ended := devyreEndings(t)
+	made := time.Now().Add(-time.Hour)
+	older := made.Add(-24 * time.Hour)
+	mark := func(h *Handler, forget bool, account string) {
+		t.Helper()
+		status, answer := devyreCarryCall(t, h.DevyreCarryMark, http.MethodPost, "/v8/management/credentials/carry/mark",
+			map[string]any{"name": devyreCarryFileName(), "made_at": claude.SignedInAtText(older), "forget": forget, "for": account})
+		if status != http.StatusOK || answer["marked"] != float64(1) {
+			t.Fatalf("%d %v, want it marked", status, answer)
+		}
+	}
+	h := devyreHeldFile(t, t.TempDir(), "devyre-test-new", made, "devyre-test-held", older)
+	mark(h, true, "")
+	if listed := h.devyreHeld().listed(); listed[0]["forget"] != true {
+		t.Fatalf("held %v, want it said held for an account left", listed)
+	}
+	h.devyreSettleHeld(context.Background(), time.Now().Add(devyreReplacedHeldFor+time.Hour))
+	if len(*ended) != 0 || len(h.devyreHeld().listed()) != 0 {
+		t.Fatalf("ended %v, held %v: want it forgotten at its backstop, never ended", *ended, h.devyreHeld().listed())
+	}
+
+	// Back in the account before the backstop: ended at it, as any other; held for no account in
+	// particular (a fork before `for`), it is held for the one the app is in from now.
+	h = devyreHeldFile(t, t.TempDir(), "devyre-test-new", made, "devyre-test-held", older)
+	mark(h, true, "")
+	mark(h, false, "acct-a")
+	if accounts, _ := h.devyreHeld().listed()[0]["for"].([]string); len(accounts) != 1 || accounts[0] != "acct-a" {
+		t.Fatalf("held for %v, want the account the app is in", h.devyreHeld().listed()[0]["for"])
+	}
+	h.devyreSettleHeld(context.Background(), time.Now().Add(devyreReplacedHeldFor+time.Hour))
+	if len(*ended) != 1 || (*ended)[0] != "devyre-test-held" {
+		t.Fatalf("ended %v, want it ended at its backstop", *ended)
+	}
+}
+
+// The carry's third attack (a nit): with a ledger that could not be read, a removal here of a file
+// whose token another computer may serve with failed with a 500. It goes through: the token waits
+// beside the ledger, unended, and is held in it once it reads.
+func TestDevyreAnUnreadableLedgerFailsNoRemoval(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	ended := devyreEndings(t)
+	authDir := t.TempDir()
+	name := devyreCarryFileName()
+	metadata := devyreCarryMetadata("devyre-test-given", time.Now().Add(-time.Hour))
+	metadata[coreauth.MetadataCarriedOut] = true
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, devyreLongLivedFile(t, authDir, name, metadata))
+	h.tokenStore = &memoryAuthStore{}
+	ledger := filepath.Join(authDir, devyreHeldTokensFile)
+	// Read a moment ago and failed (a scan holding the file, another key): still unreadable.
+	if err := os.Mkdir(ledger, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if answer := devyreRemove(t, h, "hold_token=1&"); answer["long_lived_token"] != "held" {
+		t.Fatalf("answered %v, want the token held", answer)
+	}
+	if len(*ended) != 0 || len(h.devyreHeld().listed()) != 0 {
+		t.Fatalf("ended %v, listed %v: want it waiting, unended and unlisted", *ended, h.devyreHeld().listed())
+	}
+	if _, err := os.Stat(filepath.Join(authDir, devyreHeldPendingFile)); err != nil {
+		t.Fatalf("nothing waits for the ledger: %v", err)
+	}
+	// The ledger reads again: the token is held in it.
+	if err := os.Remove(ledger); err != nil {
+		t.Fatal(err)
+	}
+	h.devyreState().held.readAt = time.Now().Add(-devyreHeldReadAgain)
+	listed := h.devyreHeld().listed()
+	if len(listed) != 1 || listed[0]["removed"] != true || listed[0]["released"] != nil {
+		t.Fatalf("held %v, want the token held for the other computers", listed)
+	}
+	if _, err := os.Stat(filepath.Join(authDir, devyreHeldPendingFile)); !os.IsNotExist(err) {
+		t.Fatalf("the pending file stays: %v", err)
+	}
+}
+
+// The carry's third attack (a nit): a replaced token another computer may serve with, which the
+// ledger could not name (its making unknown), was ended at the backstop whether or not the token
+// that replaced it ever served. It waits for that one to serve here.
+func TestDevyreAReplacedTokenTheLedgerCannotNameWaitsForItsReplacementToServe(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	ended := devyreEndings(t)
+	authDir := t.TempDir()
+	name := devyreCarryFileName()
+	before := devyreCarryMetadata("devyre-test-old", time.Now().Add(-time.Hour))
+	before[coreauth.MetadataCarriedOut] = true
+	delete(before, coreauth.MetadataSignedInAt)
+	delete(before, "last_refresh")
+	manager := devyreLongLivedFile(t, authDir, name, before)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
+	now := time.Now()
+	record := &coreauth.Auth{ID: name, Provider: "claude", FileName: name, Metadata: devyreCarryMetadata("devyre-test-new", now)}
+	h.devyreKeepReplacedTokens(record, name, "devyre-test-new", false, "", now)
+	if _, err := manager.Update(context.Background(), record); err != nil {
+		t.Fatal(err)
+	}
+	if kept := devyreReplacedTokensOf(record); len(kept) != 1 || !kept[0].Waits {
+		t.Fatalf("kept %+v, want the old token kept in the file, waiting", kept)
+	}
+	h.devyreSettleReplacedTokens(context.Background(), now.Add(devyreReplacedHeldFor+time.Hour))
+	if cur, _ := manager.GetByID(name); len(*ended) != 0 || len(devyreReplacedTokensOf(cur)) != 1 {
+		t.Fatalf("ended %v at the backstop, though the new token never served here", *ended)
+	}
+}
+
+// The carry's third attack (the M1 residual): a carried token that passed its check and then ended
+// before it ever served left the account signed out on every computer, the working tokens idle in
+// the ledgers. The app asks for the token it replaced back, which goes back into the file as it
+// was, out of the ledger; never while the carried token has not ended.
+func TestDevyreTheTokenACarriedOneReplacedGoesBackOnceThatOneEnded(t *testing.T) {
+	devyreSealed(t)
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	ended := devyreEndings(t)
+	authDir := t.TempDir()
+	name := devyreCarryFileName()
+	made := time.Now().Add(-2 * time.Hour)
+	mine := devyreCarryMetadata("devyre-test-mine", made)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, devyreLongLivedFile(t, authDir, name, mine))
+	store := &memoryAuthStore{}
+	h.tokenStore = store
+	theirs := made.Add(time.Hour)
+	if status, answer := devyreCarryInto(t, h, store, "devyre-test-theirs", theirs, "acct-a"); answer["status"] != "carried" {
+		t.Fatalf("%d %v, want the newer token carried", status, answer)
+	}
+	restore := func() (int, map[string]any) {
+		return devyreCarryCall(t, h.DevyreCarryRestore, http.MethodPost, "/v8/management/credentials/carry/restore",
+			map[string]any{"name": name, "made_at": claude.SignedInAtText(made), "digest": coreauth.CarriedTokenDigest("devyre-test-mine")})
+	}
+	if status, answer := restore(); status != http.StatusConflict || answer["error"] != "not_ended" {
+		t.Fatalf("%d %v, want nothing put back while the carried token serves", status, answer)
+	}
+	// As the router lists the carried file (the store here keeps what a save makes of it alone).
+	carried := devyreCarryMetadata("devyre-test-theirs", theirs)
+	carried[coreauth.MetadataCarriedIn] = true
+	if _, err := h.authManager.Update(context.Background(), &coreauth.Auth{ID: name, Provider: "claude", FileName: name,
+		Metadata: carried, Attributes: map[string]string{"path": filepath.Join(authDir, name)}}); err != nil {
+		t.Fatal(err)
+	}
+	if status, answer := restore(); status != http.StatusConflict || answer["error"] != "not_ended" {
+		t.Fatalf("%d %v, want nothing put back while the carried token serves", status, answer)
+	}
+	if _, err := h.authManager.DevyreEndCarried(context.Background(), name, theirs, tokenrefresh.KindRevoked, "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	status, answer := restore()
+	if status != http.StatusOK || answer["status"] != "restored" {
+		t.Fatalf("%d %v, want the token before put back", status, answer)
+	}
+	saved := store.items[name]
+	storage, _ := saved.Storage.(*claude.ClaudeTokenStorage)
+	if storage == nil || storage.AccessToken != "devyre-test-mine" || storage.SignedInAt != claude.SignedInAtText(made) ||
+		storage.CarriedIn || len(storage.CarriedFor) != 0 || coreauth.CarriedIn(saved) {
+		t.Fatalf("kept %+v, want the own token back as it was", storage)
+	}
+	if listed := h.devyreHeld().listed(); len(listed) != 0 || len(*ended) != 0 {
+		t.Fatalf("held %v, ended %v: want it out of the ledger, nothing ended", listed, *ended)
+	}
+	if status, _ := restore(); status != http.StatusConflict && status != http.StatusNotFound {
+		t.Fatalf("put back twice: %d", status)
 	}
 }

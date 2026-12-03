@@ -56,6 +56,8 @@ func (s *Server) registerManagementV8Routes() {
 	v8.POST("/credentials/carry", s.mgmt.DevyreCarryIn)              // devyre: a long-lived token carried here
 	v8.POST("/credentials/carry/release", s.mgmt.DevyreCarryRelease) // devyre: a replaced token no computer serves with
 	v8.POST("/credentials/carry/refused", s.mgmt.DevyreCarryRefused) // devyre: what another computer found of the token
+	v8.POST("/credentials/carry/mark", s.mgmt.DevyreCarryMark)       // devyre: the account a held token is held for
+	v8.POST("/credentials/carry/restore", s.mgmt.DevyreCarryRestore) // devyre: a replaced token back where the carried one died
 	v8.POST("/oauth/import", s.mgmt.ImportOAuthV8)
 	v8.GET("/oauth/auth-url", s.mgmt.StartOAuthV8)
 	v8.GET("/oauth/status", s.mgmt.GetAuthStatus)

@@ -350,6 +350,9 @@ type devyreCarryReleaseRequest struct {
 	// Renew: another computer of the account serves with the token: held devyreReplacedHeldFor from
 	// now, its backstop put off.
 	Renew bool `json:"renew,omitempty"`
+	// End: the person removed its account from every computer: ended at once (a router before it
+	// takes it as a release, ended once due).
+	End bool `json:"end,omitempty"`
 }
 
 // DevyreCarryRelease handles POST /v8/management/credentials/carry/release: a long-lived token this
@@ -359,7 +362,10 @@ type devyreCarryReleaseRequest struct {
 // once ten minutes from its replacement have passed (requests sent with it here finish first).
 // With `renew`, another computer of the account still serves with it: held 30 days from now, its
 // backstop put off, so no computer is signed out by the backstop while it serves with the token.
-// Answers `released`, how many were released or renewed.
+// With `end`, the person removed its account from every computer: it is ended now, as the removal
+// ended the file's token (the carry's third attack: the owner's "removing an account revokes it
+// everywhere"), asked again later where no answer came. Each is held for the account this computer
+// is in (DevyreCarryMark's `forget` no more). Answers `released`, how many were released or renewed.
 func (h *Handler) DevyreCarryRelease(c *gin.Context) {
 	if h == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
@@ -375,20 +381,200 @@ func (h *Handler) DevyreCarryRelease(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid made_at"})
 		return
 	}
-	released, errRelease := h.devyreHeld().release(strings.TrimSpace(body.Name), madeAt, strings.TrimSpace(body.Digest), body.Renew, time.Now())
+	how := devyreReleaseOnceDue
+	switch {
+	case body.End:
+		how = devyreReleaseEnd
+	case body.Renew:
+		how = devyreReleaseRenew
+	}
+	ledger := h.devyreHeld()
+	if how == devyreReleaseEnd {
+		// Never asked to end beside the tick's own ask.
+		ledger.settling.Lock()
+		defer ledger.settling.Unlock()
+	}
+	now := time.Now()
+	released, errRelease := ledger.release(strings.TrimSpace(body.Name), madeAt, strings.TrimSpace(body.Digest), how, now)
 	if errRelease != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to keep the release"})
 		return
 	}
 	switch {
-	case released > 0 && body.Renew:
-		log.WithField("renewed", released).
+	case len(released) > 0 && how == devyreReleaseRenew:
+		log.WithField("renewed", len(released)).
 			Debug("claude long-lived token: a token held for the account's other computers still serves on one; held on")
-	case released > 0:
-		log.WithField("released", released).
+	case len(released) > 0 && how == devyreReleaseEnd:
+		log.WithField("released", len(released)).
+			Info("claude long-lived token: a token held for the account's other computers is ended: its account was removed from every computer")
+		h.devyreEndHeld(c.Request.Context(), ledger, released, now)
+	case len(released) > 0:
+		log.WithField("released", len(released)).
 			Info("claude long-lived token: a token held for the account's other computers serves on none of them any more; ended once due")
 	}
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "released": released})
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "released": len(released)})
+}
+
+// devyreCarryMarkRequest is the body of POST /v8/management/credentials/carry/mark.
+type devyreCarryMarkRequest struct {
+	devyreCarryNamed
+	// Forget: held for a cloud account this computer left; false: held for the one it is in.
+	Forget bool `json:"forget"`
+	// For is the cloud account this computer is in, for a token held for none in particular.
+	For string `json:"for,omitempty"`
+}
+
+// DevyreCarryMark handles POST /v8/management/credentials/carry/mark: which cloud account a
+// long-lived token this router holds (made at made_at, of the credential named) is held for. With
+// `forget`, one this computer left: the app renews it no more, and at its backstop it is forgotten,
+// never ended, its token let go of, as the old account's computers that hold it end it themselves
+// (the carry's third attack, decision 4: renewed for as long as the app ran, it lived on). Without,
+// this computer is in that account: an entry like any other, and one held for no account in
+// particular (a fork before `for`) is held for `for` from now (its third attack, a nit). A router
+// before it answers 404, and keeps the entry as it was. Answers `marked`, how many changed.
+func (h *Handler) DevyreCarryMark(c *gin.Context) {
+	if h == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
+		return
+	}
+	var body devyreCarryMarkRequest
+	if errBind := c.ShouldBindJSON(&body); errBind != nil || strings.TrimSpace(body.Name) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid mark"})
+		return
+	}
+	madeAt, errMade := time.Parse(time.RFC3339Nano, strings.TrimSpace(body.MadeAt))
+	if errMade != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid made_at"})
+		return
+	}
+	marked, errMark := h.devyreHeld().mark(strings.TrimSpace(body.Name), madeAt, strings.TrimSpace(body.Digest), body.Forget, strings.TrimSpace(body.For))
+	if errMark != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to keep the mark"})
+		return
+	}
+	if marked > 0 {
+		log.WithFields(log.Fields{"marked": marked, "forget": body.Forget}).
+			Info("claude long-lived token: a token held for the account's other computers changed the account it is held for")
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "marked": marked})
+}
+
+// DevyreCarryRestore handles POST /v8/management/credentials/carry/restore: the token a carried one
+// replaced (made at made_at, of the credential named), which the ledger holds still, goes back into
+// its file where the carried token there ended before it ever served here (the app knows: the carry's
+// third attack, the M1 residual: a token that passed its check and died then left the account
+// signed out on every computer, the working ones idle in the ledgers). The ended token goes: the API
+// ended it. 409 `not_ended` where the file holds no carried token that ended, 404 where the ledger
+// holds no such token. Answers `status` "restored".
+func (h *Handler) DevyreCarryRestore(c *gin.Context) {
+	if h == nil || h.authManager == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
+		return
+	}
+	if !authseal.Enabled() {
+		c.JSON(http.StatusConflict, gin.H{"error": "not_sealed"})
+		return
+	}
+	var body devyreCarryNamed
+	if errBind := c.ShouldBindJSON(&body); errBind != nil || strings.TrimSpace(body.Name) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid restore"})
+		return
+	}
+	madeAt, errMade := time.Parse(time.RFC3339Nano, strings.TrimSpace(body.MadeAt))
+	if errMade != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid made_at"})
+		return
+	}
+	existing := h.findAuthForDelete(strings.TrimSpace(body.Name))
+	if existing == nil || !coreauth.LongLived(existing) || !coreauth.CarriedIn(existing) ||
+		coreauth.SignInStatusOf(existing).State != coreauth.SignInEnded {
+		c.JSON(http.StatusConflict, gin.H{"error": "not_ended"})
+		return
+	}
+	ledger := h.devyreHeld()
+	token, ok := ledger.take(existing.ID, madeAt, strings.TrimSpace(body.Digest))
+	if !ok {
+		c.JSON(http.StatusNotFound, gin.H{"error": "not_held"})
+		return
+	}
+	now := time.Now()
+	text := func(key string) string {
+		value, _ := existing.Metadata[key].(string)
+		return strings.TrimSpace(value)
+	}
+	expire, endsAt, scope := token.Expire, token.EndsAt, token.Scope
+	if expire == "" || endsAt == "" {
+		// Held by a fork before it kept them: a year from its making, the life every one asks for.
+		made, _ := time.Parse(time.RFC3339Nano, token.MadeAt)
+		ends := made.Add(time.Duration(claude.LongLivedExpiresIn) * time.Second)
+		expire, endsAt = ends.UTC().Format(time.RFC3339), tokenrefresh.FormatEnd(ends)
+	}
+	if scope == "" {
+		scope = claude.LongLivedScope
+	}
+	deviceIDs := claude.NormalizeDeviceIDPool(claude.ReadDeviceIDPool(&existing.Metadata))
+	storage := &claude.ClaudeTokenStorage{
+		AccessToken:           token.AccessToken,
+		LastRefresh:           token.MadeAt,
+		Email:                 text("email"),
+		AccountUUID:           text("account_uuid"),
+		OrganizationUUID:      text("organization_uuid"),
+		OrganizationName:      text("organization_name"),
+		DeviceIDs:             deviceIDs,
+		Expire:                expire,
+		RefreshTokenExpiresAt: endsAt,
+		Scope:                 scope,
+		SetupToken:            true,
+		RevocationToken:       token.RevocationToken,
+		SignedInAt:            token.MadeAt,
+		CarriedIn:             token.CarriedIn,
+	}
+	// The accounts it was carried or given under; one never shared was held for those alone.
+	if token.CarriedIn || token.CarriedOut {
+		storage.CarriedFor = append([]string(nil), token.For...)
+	}
+	if plan, okPlan := existing.Metadata["profile_plan"].(map[string]any); okPlan && len(plan) > 0 {
+		storage.ProfilePlan = plan
+	}
+	metadata := map[string]any{"email": storage.Email, "account_uuid": storage.AccountUUID}
+	if token.CarriedIn {
+		metadata[coreauth.MetadataCarriedIn] = true
+	}
+	if token.CarriedOut {
+		metadata[coreauth.MetadataCarriedOut] = true
+	}
+	if len(storage.CarriedFor) > 0 {
+		metadata[coreauth.MetadataCarriedFor] = append([]string(nil), storage.CarriedFor...)
+	}
+	if storage.OrganizationUUID != "" {
+		metadata["organization_uuid"] = storage.OrganizationUUID
+	}
+	if storage.OrganizationName != "" {
+		metadata["organization_name"] = storage.OrganizationName
+	}
+	if len(deviceIDs) > 0 {
+		metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), deviceIDs...)
+	}
+	// What the file kept to end still is, with it.
+	devyreSetReplacedTokens(metadata, devyreReplacedTokensOf(existing))
+	storage.SetMetadata(metadata)
+	record := &coreauth.Auth{
+		ID:       existing.ID,
+		Provider: "claude",
+		FileName: existing.FileName,
+		Storage:  storage,
+		Metadata: metadata,
+		Disabled: existing.Disabled,
+	}
+	if _, errSave := h.saveTokenRecord(c.Request.Context(), record); errSave != nil {
+		ledger.hold(token)
+		log.Warnf("claude long-lived token: a replaced token could not be put back: %v", errSave)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to put the token back"})
+		return
+	}
+	log.WithFields(log.Fields{"auth_index": existing.SignInIndex(), "at": now.UTC().Format(time.RFC3339)}).
+		Info("claude long-lived token: a carried token ended before it served here; the one it replaced is back")
+	c.JSON(http.StatusOK, gin.H{"status": "restored", "name": existing.FileName})
 }
 
 // devyreCarryRefusedRequest is the body of POST /v8/management/credentials/carry/refused.

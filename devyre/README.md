@@ -89,8 +89,8 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/api/handlers/management/devyre_auth_files_test.go` | The listing's account and organization from a credential's metadata, trimmed, neither where none is known |
 | `internal/api/handlers/management/devyre_codex_recovery_test.go` | Through `APICall` and the poller: a fresh usage response lifts a ChatGPT account's usage-limit hold; one that shows a limit reached anywhere, a cached one and a malformed one do not; a per-minute rate limit stands; another account's usage lifts nothing |
 | `internal/api/handlers/management/devyre_oauth_redirect.go` | `redirect_port` on the Claude, Codex and Antigravity OAuth starts: parsing, the refusals, and the redirect-aware authorize URL and exchange; `long_lived` on Claude's |
-| `internal/api/handlers/management/devyre_carry.go`, `devyre_carry_test.go` | A long-lived token carried to the account's other computers: given out (`DevyreCarryOut`), kept as this router's own once checked with the API (`DevyreCarryIn`, `devyreCheckCarriedToken`), a held one released or held on (`DevyreCarryRelease`), what another computer found of it (`DevyreCarryRefused`): "A long-lived token on every computer" |
-| `internal/api/handlers/management/devyre_held_tokens.go`, `devyre_held_tokens_test.go` | The ledger of the long-lived tokens held for the account's other computers, which outlives the token file: held, released, renewed, ended once due (`devyreSettleHeld`), listed (`held_tokens`); the removal's modes and the attack on the carry's first and second rounds (M1, M2, m1, m2, a tie; a 429 never swaps, an own token ended only once its carried replacement served, an end that got no answer asked again, the accounts a token is held for) as tests |
+| `internal/api/handlers/management/devyre_carry.go`, `devyre_carry_test.go` | A long-lived token carried to the account's other computers: given out (`DevyreCarryOut`), kept as this router's own once checked with the API (`DevyreCarryIn`, `devyreCheckCarriedToken`), a held one released, held on or ended at once (`DevyreCarryRelease`), marked for the account it is held for (`DevyreCarryMark`), put back where the carried one ended before it served (`DevyreCarryRestore`), what another computer found of it (`DevyreCarryRefused`): "A long-lived token on every computer" |
+| `internal/api/handlers/management/devyre_held_tokens.go`, `devyre_held_tokens_test.go` | The ledger of the long-lived tokens held for the account's other computers, which outlives the token file: held, released, renewed, ended once due (`devyreSettleHeld`), listed (`held_tokens`); the removal's modes and the attack on the carry's first and second rounds (M1, M2, m1, m2, a tie; a 429 never swaps, an own token ended only once its carried replacement served, an end that got no answer asked again, the accounts a token is held for), and the third attack (a removal's own end that got no answer asked again; ended at once on a removal from every computer; held for an account left, forgotten at the backstop, never ended; a ledger that cannot be read failing no removal; a replaced token the ledger cannot keep still waiting; the replaced token put back) as tests |
 | `internal/api/handlers/management/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token ended at Anthropic as the router lets go of it: a deletion (`devyreDeleteAuthFileByName`, answered `long_lived_token`) and a sign-in that replaces it (`devyreKeepReplacedTokens`, kept in the file until due, `devyreSettleReplacedTokens`) |
 | `internal/api/handlers/management/devyre_long_lived_refusals.go`, `devyre_long_lived_refusals_test.go` | The long-lived tokens Claude refused, by account, kept in the auth folder: a day of four-week sign-ins for the account refused alone (`devyreNoteSignInKind`, `devyreNoteSpentRefusal`) |
 | `internal/api/handlers/management/devyre_passed_readings.go` | `POST /v8/management/routing/quota-readings`: an inference-only Claude credential's reading another computer took, into the quota store as `passed` |
@@ -633,15 +633,28 @@ holds it to the others (`internal/api/handlers/management/devyre_carry.go`):
   the carried one served here. Each is held for the cloud accounts its file was shared under, or
   the carry that replaced it was made under (`for`), and the app releases none held for an
   account it is not in. The listing says each (`held_tokens`: the file's name, which may be gone,
-  `made_at`, `digest`, `held_at`, `due_at`, `for`, `released`, `removed`, `left_at`; never a
-  token). `POST /v8/management/credentials/carry/release` (`name`, `made_at`, `digest`) lets it be
-  ended once no computer serves with it: ten minutes from its replacement at the soonest (a
-  removal's at once), at the quota observer's tick; with `renew`, another computer still serves
-  with it, or it is held for an account the computer left, and it is held another 30 days. Held 30
-  days without a word at most, never ended at that backstop in the first hour of a run. One whose
-  end got no answer is asked again as a replaced token is; one whose end an answer did not prove,
-  or that got none for 7 days, is listed as left 30 days, its token let go of. A token a sign-in
-  here replaced, never shared, is ended ten minutes after its replacement, as before.
+  `made_at`, `digest`, `held_at`, `due_at`, `for`, `released`, `removed`, `forget`, `left_at`;
+  never a token). `POST /v8/management/credentials/carry/release` (`name`, `made_at`, `digest`)
+  lets it be ended once no computer serves with it: ten minutes from its replacement at the
+  soonest (a removal's at once), at the quota observer's tick; with `renew`, another computer still
+  serves with it, and it is held another 30 days; with `end`, the account was removed from every
+  computer, and it is ended at once, in the request. `POST /v8/management/credentials/carry/mark`
+  (`name`, `made_at`, `digest`, `forget`, `for`) says which cloud account it is held for: `forget`,
+  one the computer left, which the backstop drops, the entry and the token, never ending it (that
+  account's computers end it by their own release), until a release or a mark without it; `for`
+  tags an entry an earlier build held for none. `POST /v8/management/credentials/carry/restore`
+  (`name`, `made_at`, `digest`) puts the newest such held token back into its file where the
+  carried token that replaced it ended before it served (409 `not_ended` otherwise, 404
+  `not_held`), the file's device identity, plan and kept replaced tokens kept. Held 30 days without
+  a word at most, never ended at that backstop in the first hour of a run. One whose end got no
+  answer is asked again as a replaced token is; one whose end an answer did not prove, or that got
+  none for 7 days, is listed as left 30 days, its token let go of. A token a sign-in here replaced,
+  never shared, is ended ten minutes after its replacement, as before. A replaced token the ledger
+  cannot keep, or whose making is unknown, stays in the file (`replaced_tokens` `waits`) and still
+  waits for its replacement to serve before the backstop ends it. While the ledger cannot be read,
+  what it would hold goes to `.devyre-held-tokens-pending` beside it (sealed too), read again each
+  minute and moved in once it reads; a damaged ledger is set aside (`.damaged-<time>`), never
+  written over.
 - `POST /v8/management/credentials/carry/refused` (`name`, `made_at`, `digest`, `refusal`, `since`)
   tells the router what another computer holding the same token found: `revoked` or `ended` ends
   its sign-in here as the API's own words would (`DevyreEndCarried`), and `terms` holds it for its
@@ -649,11 +662,15 @@ holds it to the others (`internal/api/handlers/management/devyre_carry.go`):
   on it worked here since. A token the credential no longer holds, or of another digest, is answered
   409 `another_token`.
 - `DELETE /v8/management/credentials?name=` ends the file's token and the replaced ones it kept to
-  end, never one the ledger holds (its account removed from every computer: the app releases those
-  once no computer serves with them); with `hold_token=1` (removed here alone, or, as `keep_token=1`
-  until 2026-12-03, dropped as the computer leaves the account) the file's token goes to the ledger
-  where it was shared, recorded, and is ended otherwise, and the replaced ones it kept to end go to
-  the ledger, ended once due. The answer says `long_lived_token` `ended`, `left` or `held`.
+  end, never one the ledger holds (its account removed from every computer: the app ends those it
+  holds for the cloud account it is in through `carry/release` `end`; `end_held=1` reads as a plain
+  removal); with `hold_token=1` (removed here alone, or, as `keep_token=1` until 2026-12-03, dropped
+  as the computer leaves the account) the file's token goes to the ledger where it was shared,
+  recorded, and is ended otherwise, and the replaced ones it kept to end go to the ledger, ended
+  once due (never while another computer may serve with one). An end that gets no answer is held in
+  the ledger as released, asked again from five minutes on, and answered `held`; a ledger that
+  cannot be read never fails the removal. The answer says `long_lived_token` `left`, `held` or
+  `ended`, in that precedence.
 - The listing says `sign_in.made_at`, `sign_in.digest` (16 hex of the token's SHA-256, which says
   nothing of it) and `sign_in.served_at` (when a request on it last worked in this run) for a
   long-lived token, `sign_in.carried_in` for one carried here, and `auth_files_sealed` where the
