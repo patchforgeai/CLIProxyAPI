@@ -180,30 +180,21 @@ func (h *Handler) DeleteAuthFile(c *gin.Context) {
 		return
 	}
 	if len(names) == 1 {
-		// devyre: a token that still serves another computer of the account is kept at Anthropic:
-		// the file alone goes (`keep_token`, devyre_carry.go).
-		if keep := c.Query("keep_token"); keep == "1" || keep == "true" {
-			if _, status, errDelete := h.deleteAuthFileByName(ctx, names[0]); errDelete != nil {
-				c.JSON(status, gin.H{"error": errDelete.Error()})
-				return
-			}
-			c.JSON(http.StatusOK, gin.H{"status": "ok", "long_lived_token": "kept"})
-			return
-		}
-		// devyre: a long-lived token the file held is ended, and the answer says so (devyre_long_lived.go).
-		_, status, ended, errDelete := h.devyreDeleteAuthFileByName(ctx, names[0])
+		// devyre: a long-lived token the file held is ended, held for the account's other computers
+		// or kept, as the request asks, and the answer says which (devyre_long_lived.go).
+		_, status, said, errDelete := h.devyreDeleteAuthFileByName(ctx, names[0], devyreDeleteModeOf(c))
 		if errDelete != nil {
 			c.JSON(status, gin.H{"error": errDelete.Error()})
 			return
 		}
-		c.JSON(http.StatusOK, devyreLongLivedAnswer(gin.H{"status": "ok"}, ended))
+		c.JSON(http.StatusOK, devyreLongLivedAnswer(gin.H{"status": "ok"}, said))
 		return
 	}
 
 	deletedFiles := make([]string, 0, len(names))
 	failed := make([]gin.H, 0)
 	for _, name := range names {
-		deletedName, _, _, errDelete := h.devyreDeleteAuthFileByName(ctx, name) // devyre: ends a long-lived token too
+		deletedName, _, _, errDelete := h.devyreDeleteAuthFileByName(ctx, name, devyreDeleteEnds) // devyre: ends a long-lived token too
 		if errDelete != nil {
 			failed = append(failed, gin.H{"name": name, "error": errDelete.Error()})
 			continue

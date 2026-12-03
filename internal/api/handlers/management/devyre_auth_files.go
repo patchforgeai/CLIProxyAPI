@@ -15,7 +15,7 @@ import (
 // its auth folder (`auth_folder_unlocked`: its filesystem takes no lock, so a second router on it
 // could refresh beside this one; authdir.Unheld), for a supervising app to say where the person
 // sees the accounts. Absent while it holds the folder, and from the deprecated /v0 listing.
-func devyreFolderSaid(answer gin.H, v8 bool) gin.H {
+func (h *Handler) devyreFolderSaid(answer gin.H, v8 bool) gin.H {
 	if v8 && authdir.Unheld() {
 		answer["auth_folder_unlocked"] = true
 	}
@@ -23,6 +23,14 @@ func devyreFolderSaid(answer gin.H, v8 bool) gin.H {
 	// supervising app carries long-lived tokens only to and from such a router (devyre_carry.go).
 	if v8 && authseal.Enabled() {
 		answer["auth_files_sealed"] = true
+	}
+	// devyre: the long-lived tokens held for the account's other computers (devyre_held_tokens.go),
+	// which the app releases once none of them serves with one: listed while there are any, each
+	// by its credential's name (which may be gone), when it was made and its digest, never a token.
+	if v8 && h != nil && h.cfg != nil {
+		if held := h.devyreHeld().listed(); len(held) > 0 {
+			answer["held_tokens"] = held
+		}
 	}
 	return answer
 }
@@ -56,8 +64,9 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //     renews it by itself (coreauth.RenewsAccessToken);
 //   - `long_lived`: a long-lived token (coreauth.LongLived), which nothing renews and whose
 //     sign-in ends when it does: its `ends_at` is its `access_expires_at`, and `made_at`, when it
-//     was made, its name among the computers it is carried to; `carried_in`: a token another
-//     computer's sign-in made, carried here (devyre_carry.go); `inference_only`: a
+//     was made, its name among the computers it is carried to, with its `digest` and `served_at`,
+//     when a request on it last worked in this run; `carried_in`: a token another computer's
+//     sign-in made, carried here (devyre_carry.go); `inference_only`: a
 //     token whose scope reaches inference alone (coreauth.InferenceOnly), whose usage, profile and
 //     settings nothing asks; `profile_plan`: what its one profile lookup said of the plan;
 //     `long_lived_refused`: a sign-in that asked for a long-lived token and went on as a
@@ -84,9 +93,16 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	}
 	if coreauth.LongLived(auth) {
 		signIn["long_lived"] = true
-		// When it was made: the token's name among the computers it is carried to (devyre_carry.go).
+		// When it was made: the token's name among the computers it is carried to (devyre_carry.go),
+		// its digest, which tells two made at the same time apart, and when it last served here.
 		if madeAt, ok := coreauth.LongLivedMadeAt(auth); ok {
 			signIn["made_at"] = claude.SignedInAtText(madeAt)
+			if token, _ := auth.Metadata["access_token"].(string); strings.TrimSpace(token) != "" {
+				signIn["digest"] = coreauth.CarriedTokenDigest(token)
+			}
+			if served := coreauth.LongLivedServedAt(auth); !served.IsZero() {
+				signIn["served_at"] = served.UTC()
+			}
 		}
 	}
 	if coreauth.CarriedIn(auth) {
@@ -110,17 +126,6 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	}
 	if left, ok := devyreReplacedTokenLeftAt(auth); ok && time.Since(left) < devyreReplacedTokenLeftFor {
 		entry["replaced_token_left"] = left.UTC()
-	}
-	// The long-lived tokens a newer one replaced that wait for no computer of the account to serve
-	// with them any more, by when each was made (devyre_carry.go DevyreCarryRelease).
-	held := []string{}
-	for _, token := range devyreReplacedTokensOf(auth) {
-		if token.Held && token.MadeAt != "" {
-			held = append(held, token.MadeAt)
-		}
-	}
-	if len(held) > 0 {
-		entry["replaced_held"] = held
 	}
 	if since, until := coreauth.TermsHeldSince(auth); !since.IsZero() {
 		held := gin.H{"since": since.UTC()}

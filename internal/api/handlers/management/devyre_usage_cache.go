@@ -707,6 +707,8 @@ type devyreHandlerState struct {
 	focus atomic.Pointer[routingfocus.Store]
 	// refusals are the long-lived tokens Claude refused, by account (devyre_long_lived_refusals.go).
 	refusals devyreLongLivedRefusals
+	// held are the long-lived tokens held for the account's other computers (devyre_held_tokens.go).
+	held devyreHeldLedger
 }
 
 // devyreStates maps *Handler to *devyreHandlerState. A server owns one

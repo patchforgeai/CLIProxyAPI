@@ -434,14 +434,14 @@ func TestDevyreAnAccountsSignInsAfterARefusalAskForFourWeeksForADay(t *testing.T
 // Anvil's round 5 audit, A4: the /v8 listing says a router runs without a hold on its auth folder.
 func TestDevyreTheListingSaysAFolderWithoutAHold(t *testing.T) {
 	t.Cleanup(func() { authdir.SetUnheld(false) })
-	if said := devyreFolderSaid(gin.H{}, true); said["auth_folder_unlocked"] != nil {
+	if said := (&Handler{}).devyreFolderSaid(gin.H{}, true); said["auth_folder_unlocked"] != nil {
 		t.Fatalf("listed %v while the folder is held", said)
 	}
 	authdir.SetUnheld(true)
-	if said := devyreFolderSaid(gin.H{}, true); said["auth_folder_unlocked"] != true {
+	if said := (&Handler{}).devyreFolderSaid(gin.H{}, true); said["auth_folder_unlocked"] != true {
 		t.Fatalf("listed %v, want the folder unlocked", said)
 	}
-	if said := devyreFolderSaid(gin.H{}, false); said["auth_folder_unlocked"] != nil {
+	if said := (&Handler{}).devyreFolderSaid(gin.H{}, false); said["auth_folder_unlocked"] != nil {
 		t.Fatalf("the /v0 listing says it: %v", said)
 	}
 }

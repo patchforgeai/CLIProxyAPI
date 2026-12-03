@@ -501,15 +501,51 @@ func (o *ClaudeAuth) tokenAnswer(ctx context.Context, token string) int {
 // tokenAnswerEnded is tokenAnswer, and whether a refusal's words say the token ended for good
 // (revoked or expired: coreauth.LongLivedEndedWords), read from at most 4 KiB of its body.
 func (o *ClaudeAuth) tokenAnswerEnded(ctx context.Context, token string) (int, bool) {
+	status, words := o.tokenAnswerRead(ctx, token)
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return status, false
+	}
+	_, ended := coreauth.LongLivedEndedWords(words)
+	return status, ended
+}
+
+// CheckLongLivedToken asks once whether the API takes token, a long-lived token another computer
+// of the account carried here, before it replaces one that serves (management devyre_carry.go): a
+// count of a message's tokens, as RevokeLongLivedToken asks, never an inference. It reports the
+// answer's status (0 for none); whether the token works: a 200, a 429 (the API took the token
+// before it counted the limit), or Claude's refusal of the account for its terms, which is the
+// account's and not the token's; and where a refusal's words say the token ended for good, as what
+// (tokenrefresh.KindRevoked or KindEnded), empty otherwise. Never the token in a log line.
+func (o *ClaudeAuth) CheckLongLivedToken(ctx context.Context, token string) (status int, works bool, ended tokenrefresh.Kind) {
+	status, words := o.tokenAnswerRead(ctx, token)
+	switch {
+	case status == http.StatusOK || status == http.StatusTooManyRequests:
+		return status, true, ""
+	case coreauth.ClaudeTermsRefusal(status, words):
+		return status, true, ""
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		if kind, ok := coreauth.LongLivedEndedWords(words); ok {
+			if kind != tokenrefresh.KindRevoked {
+				kind = tokenrefresh.KindEnded
+			}
+			return status, false, kind
+		}
+	}
+	return status, false, ""
+}
+
+// tokenAnswerRead asks for a count of a message's tokens with token, as Claude Code asks it, and
+// returns the answer's status (0 when none came) and at most 4 KiB of a refusal's body.
+func (o *ClaudeAuth) tokenAnswerRead(ctx context.Context, token string) (int, string) {
 	if o == nil || o.httpClient == nil {
-		return 0, false
+		return 0, ""
 	}
 	ctx, cancel := context.WithTimeout(ctx, revokeTimeout)
 	defer cancel()
 	body := `{"model":"` + countTokensModel + `","messages":[{"role":"user","content":"foo"}]}`
 	req, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, CountTokensURL, strings.NewReader(body))
 	if errRequest != nil {
-		return 0, false
+		return 0, ""
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Anthropic-Version", "2023-06-01")
@@ -518,18 +554,18 @@ func (o *ClaudeAuth) tokenAnswerEnded(ctx context.Context, token string) (int, b
 	req.Header.Set("Accept", "application/json")
 	resp, errDo := o.httpClient.Do(req)
 	if errDo != nil {
-		return 0, false
+		return 0, ""
 	}
-	ended := false
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		if body, errRead := io.ReadAll(io.LimitReader(resp.Body, 4096)); errRead == nil {
-			_, ended = coreauth.LongLivedEndedWords(string(body))
+	words := ""
+	if resp.StatusCode >= http.StatusBadRequest {
+		if read, errRead := io.ReadAll(io.LimitReader(resp.Body, 4096)); errRead == nil {
+			words = string(read)
 		}
 	}
 	if errClose := resp.Body.Close(); errClose != nil {
 		log.Errorf("failed to close the token count's answer: %v", errClose)
 	}
-	return resp.StatusCode, ended
+	return resp.StatusCode, words
 }
 
 // SignedInAtText is how a sign-in's time is kept (MetadataSignedInAt): RFC 3339 in UTC, to the

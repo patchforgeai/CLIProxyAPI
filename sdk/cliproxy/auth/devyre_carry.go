@@ -30,6 +30,10 @@ const (
 	// app carried here: one the person never signed in on this computer, which a computer leaving
 	// the account lets go of. A sign-in's own: a sign-in here makes the file its own again.
 	MetadataCarriedIn = "carried_in"
+	// MetadataCarriedOut marks a token file whose long-lived token this router gave to another
+	// computer of the account (management DevyreCarryOut): one that may serve there, held for it
+	// once a newer one replaces it here. A sign-in's own, as MetadataCarriedIn is.
+	MetadataCarriedOut = "carried_out"
 )
 
 // ErrNotCarriedToken is a carried token's word about a credential that holds another token than
@@ -64,6 +68,55 @@ func CarriedIn(auth *Auth) bool {
 	}
 	carried, _ := auth.Metadata[MetadataCarriedIn].(bool)
 	return carried
+}
+
+// CarriedOut reports whether auth's long-lived token was given to another computer of the account
+// (MetadataCarriedOut).
+func CarriedOut(auth *Auth) bool {
+	if auth == nil || auth.Metadata == nil {
+		return false
+	}
+	given, _ := auth.Metadata[MetadataCarriedOut].(bool)
+	return given
+}
+
+// SharedLongLived reports whether auth's long-lived token may serve on another computer of the
+// account: carried here, or given out from here. Only such a token is held for the others once a
+// newer one replaces it, or its account is removed here alone; any other is ended as before.
+func SharedLongLived(auth *Auth) bool {
+	return LongLived(auth) && (CarriedIn(auth) || CarriedOut(auth))
+}
+
+// CarriedTokenDigest is how the computers tell two long-lived tokens made at the same time apart
+// (to the millisecond, or to the second for a file from before MetadataSignedInAt): 16 hex of the
+// token's SHA-256 (TokenDigest), which says nothing of the token itself. Empty for no token.
+func CarriedTokenDigest(token string) string {
+	digest := TokenDigest(strings.TrimSpace(token))
+	if len(digest) > 16 {
+		return digest[:16]
+	}
+	return digest
+}
+
+// CarriedTokenNewer reports whether a token made at a, of digest aDigest, wins over one made at b,
+// of digest bDigest, on every computer of the account: the later made, and of two made at the same
+// time, the greater digest. Never true of one token and itself.
+func CarriedTokenNewer(a time.Time, aDigest string, b time.Time, bDigest string) bool {
+	if !SameMadeAt(a, b) {
+		return a.After(b)
+	}
+	return aDigest > bDigest
+}
+
+// LongLivedServedAt is when a request on auth's token last worked in this run, zero for none since
+// the router started or the token changed: a replaced token is released for the account's other
+// computers only once the token that replaced it served here (management devyre_auth_files.go
+// `served_at`).
+func LongLivedServedAt(auth *Auth) time.Time {
+	if auth == nil {
+		return time.Time{}
+	}
+	return auth.devyreLongLived.worked
 }
 
 // SameMadeAt reports whether two times name the same token: equal to the millisecond, as RFC 3339

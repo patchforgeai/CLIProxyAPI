@@ -11,19 +11,28 @@ package management
 // sign-in) has a refresh token two computers must never spend both, and is never given out.
 //
 // The newer sign-in wins on every computer, a token's name among them being when it was made
-// (coreauth.LongLivedMadeAt): a router takes a carried token where it lacks the account, where its
-// own sign-in of it renews or ended, and where its own long-lived token is older; it keeps its own
-// where that is newer. A long-lived token a newer one replaces (here or by a sign-in) may still
-// serve on another computer, so it is kept, held, until the app says no computer of the account
+// (coreauth.LongLivedMadeAt), two made at the same time told apart by their digests
+// (coreauth.CarriedTokenNewer): a router takes a carried token where it lacks the account, where
+// its own sign-in of it renews or ended, and where its own long-lived token is older; it keeps its
+// own where that is newer. Before a carried token replaces a sign-in that serves here, it is asked
+// once whether the API takes it (a count of a message's tokens: no inference); one the API ended is
+// refused (409 `revoked` or `ended`), and the app tells the computer that gave it, whose copy ends
+// too. A token
+// that may serve on another computer (carried here, or given out from here) and that a newer one
+// replaces, or whose account is removed here alone, is held for the others in the ledger
+// (devyre_held_tokens.go), which outlives its file, until the app says no computer of the account
 // serves with it any more (POST credentials/carry/release), then ended at Anthropic as every
-// replaced token is; held 30 days at most, the backstop for an app that never says. What one router
-// finds of the token, the app tells the others (POST credentials/carry/refused): the API ended it
-// (revoked on claude.ai, or past its end), or Claude refuses its account until the updated terms
-// are accepted. Only a router whose token files are sealed at rest (`-auth-files-key-stdin`) gives a
-// token out or takes one (409 `not_sealed`), as its listing says (`auth_files_sealed`). No token is
-// ever logged; each line names the credential by its index alone.
+// replaced token is; held 30 days at most, the backstop for an app that never says. The listing
+// says when the token each credential holds last served here (`served_at`), which the app waits for
+// before it releases the token it replaced. What one router finds of the token, the app tells the
+// others (POST credentials/carry/refused): the API ended it (revoked on claude.ai, or past its
+// end), or Claude refuses its account until the updated terms are accepted. Only a router whose
+// token files are sealed at rest (`-auth-files-key-stdin`) gives a token out or takes one (409
+// `not_sealed`), as its listing says (`auth_files_sealed`). No token is ever logged; each line
+// names the credential by its index alone.
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -122,6 +131,23 @@ func (h *Handler) DevyreCarryOut(c *gin.Context) {
 	if plan, ok := auth.Metadata["profile_plan"].(map[string]any); ok && len(plan) > 0 {
 		carried.ProfilePlan = plan
 	}
+	// Given out, it may serve there: held for that computer once a newer one replaces it here, or
+	// its account is removed here alone, never ended then (devyre_held_tokens.go). Kept before the
+	// token leaves.
+	if !coreauth.CarriedOut(auth) {
+		updated := auth.Clone()
+		metadata := make(map[string]any, len(updated.Metadata)+1)
+		for key, value := range updated.Metadata {
+			metadata[key] = value
+		}
+		metadata[coreauth.MetadataCarriedOut] = true
+		updated.Metadata = metadata
+		if _, errUpdate := h.authManager.Update(c.Request.Context(), updated); errUpdate != nil {
+			log.WithField("auth_index", auth.SignInIndex()).Warnf("claude long-lived token: could not note it given out: %v", errUpdate)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to note the token given out"})
+			return
+		}
+	}
 	log.WithField("auth_index", auth.SignInIndex()).Info("claude long-lived token: given to carry to another computer of the account")
 	c.JSON(http.StatusOK, gin.H{"carry": carried})
 }
@@ -131,15 +157,28 @@ type devyreCarryInRequest struct {
 	Carry *devyreCarriedToken `json:"carry"`
 }
 
+// devyreCheckCarriedToken asks the API once whether it takes a carried token (claude
+// CheckLongLivedToken): its status, whether it works, and how it ended where it did. Tests replace
+// it, so that none reaches Anthropic.
+var devyreCheckCarriedToken = func(ctx context.Context, h *Handler, proxyURL, token string) (int, bool, tokenrefresh.Kind) {
+	service := claude.NewClaudeAuthWithProxyURL(h.cfg, proxyURL)
+	return service.CheckLongLivedToken(ctx, token)
+}
+
 // DevyreCarryIn handles POST /v8/management/credentials/carry: a long-lived Claude token another
 // computer of the account made, kept here as this router's own sign-in keeps one, under the file
 // name its identity and address make (whatever name was given; one that differs is refused), a
 // legacy file of the same account replaced as a sign-in replaces it. Answers `status` "carried"
 // (kept), "held" (this very token was here already), or 409 `newer_held` (this computer holds a
-// newer long-lived sign-in of the account, kept); 400 for anything that is no long-lived token's.
-// The file is marked carried in (coreauth.MetadataCarriedIn), keeps this computer's own device
-// identity and whether the person turned the account off here, and the long-lived token it
-// replaces is held for the account's other computers (devyreKeepReplacedTokens).
+// newer long-lived sign-in of the account, kept: coreauth.CarriedTokenNewer). Before it replaces a
+// sign-in here that serves, the API is asked once whether it takes the carried token (the attack
+// on the carry's first round, M1: a newest token turned off where it was made, and revoked there
+// unseen, replaced the working ones everywhere): 409 `revoked` or `ended` where the API ended it,
+// 503 `unchecked` where no answer said (asked again later). 400 for anything that is no
+// long-lived token's. The file is marked carried in (coreauth.MetadataCarriedIn), keeps this
+// computer's own device identity and whether the person turned the account off here, and the
+// long-lived token it replaces is held for the account's other computers where it may serve there
+// (devyreKeepReplacedTokens).
 func (h *Handler) DevyreCarryIn(c *gin.Context) {
 	if h == nil || h.authManager == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
@@ -162,15 +201,33 @@ func (h *Handler) DevyreCarryIn(c *gin.Context) {
 		return
 	}
 	existing, _ := h.authManager.GetByID(fileName)
+	serves := existing != nil && coreauth.SignInStatusOf(existing).State != coreauth.SignInEnded
 	if existing != nil && coreauth.LongLived(existing) {
 		held, ok := coreauth.LongLivedMadeAt(existing)
 		heldToken, _ := existing.Metadata["access_token"].(string)
+		heldToken = strings.TrimSpace(heldToken)
 		switch {
-		case strings.TrimSpace(heldToken) == carried.AccessToken || (ok && coreauth.SameMadeAt(held, madeAt)):
+		case heldToken == carried.AccessToken:
 			c.JSON(http.StatusOK, gin.H{"status": "held", "name": fileName})
 			return
-		case ok && held.After(madeAt) && coreauth.SignInStatusOf(existing).State != coreauth.SignInEnded:
+		case ok && serves && coreauth.CarriedTokenNewer(held, coreauth.CarriedTokenDigest(heldToken), madeAt, coreauth.CarriedTokenDigest(carried.AccessToken)):
 			c.JSON(http.StatusConflict, gin.H{"error": "newer_held", "name": fileName})
+			return
+		}
+	}
+	if serves {
+		status, works, ended := devyreCheckCarriedToken(c.Request.Context(), h, existing.ProxyURL, carried.AccessToken)
+		index := existing.SignInIndex()
+		switch {
+		case ended != "":
+			log.WithFields(log.Fields{"auth_index": index, "status": status, "reason": string(ended)}).
+				Info("claude long-lived token: a token another computer carried has ended; the one here is kept")
+			c.JSON(http.StatusConflict, gin.H{"error": string(ended), "name": fileName})
+			return
+		case !works:
+			log.WithFields(log.Fields{"auth_index": index, "status": status}).
+				Info("claude long-lived token: a token another computer carried could not be checked; the one here is kept")
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "unchecked", "name": fileName})
 			return
 		}
 	}
@@ -264,24 +321,38 @@ func devyreCheckCarried(carried devyreCarriedToken, now time.Time) (time.Time, s
 	return madeAt, fileName, ""
 }
 
-// devyreCarryNamed is a body naming a credential and its long-lived token by when it was made.
+// devyreCarryNamed is a body naming a credential and its long-lived token by when it was made,
+// and its digest where the app knows it (coreauth.CarriedTokenDigest): two tokens made at the same
+// time are told apart by it.
 type devyreCarryNamed struct {
 	Name   string `json:"name"`
 	MadeAt string `json:"made_at"`
+	Digest string `json:"digest,omitempty"`
 }
 
-// DevyreCarryRelease handles POST /v8/management/credentials/carry/release: a long-lived token a
-// newer one replaced here (made at made_at), which the credential named holds for the account's
-// other computers, serves on none of them any more. It is ended as any replaced token is, once ten
-// minutes from its replacement have passed (requests sent with it here finish first), at the quota
-// observer's next tick. Answers `released`, how many were.
+// devyreCarryReleaseRequest is the body of POST /v8/management/credentials/carry/release.
+type devyreCarryReleaseRequest struct {
+	devyreCarryNamed
+	// Renew: another computer of the account serves with the token: held devyreReplacedHeldFor from
+	// now, its backstop put off.
+	Renew bool `json:"renew,omitempty"`
+}
+
+// DevyreCarryRelease handles POST /v8/management/credentials/carry/release: a long-lived token this
+// router holds for the account's other computers (made at made_at, of the credential named, which
+// may be gone), held as a newer one replaced it or as its account was removed here alone, serves on
+// none of them any more. It is ended once due, at the quota observer's next tick: a replaced one
+// once ten minutes from its replacement have passed (requests sent with it here finish first).
+// With `renew`, another computer of the account still serves with it: held 30 days from now, its
+// backstop put off, so no computer is signed out by the backstop while it serves with the token.
+// Answers `released`, how many were released or renewed.
 func (h *Handler) DevyreCarryRelease(c *gin.Context) {
-	if h == nil || h.authManager == nil {
+	if h == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
 		return
 	}
-	var body devyreCarryNamed
-	if errBind := c.ShouldBindJSON(&body); errBind != nil {
+	var body devyreCarryReleaseRequest
+	if errBind := c.ShouldBindJSON(&body); errBind != nil || strings.TrimSpace(body.Name) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid release"})
 		return
 	}
@@ -290,42 +361,18 @@ func (h *Handler) DevyreCarryRelease(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid made_at"})
 		return
 	}
-	auth := h.findAuthForDelete(strings.TrimSpace(body.Name))
-	if auth == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "auth credential not found"})
+	released, errRelease := h.devyreHeld().release(strings.TrimSpace(body.Name), madeAt, strings.TrimSpace(body.Digest), body.Renew, time.Now())
+	if errRelease != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to keep the release"})
 		return
 	}
-	now := time.Now()
-	tokens := devyreReplacedTokensOf(auth)
-	released := 0
-	for i := range tokens {
-		token := &tokens[i]
-		at, errAt := time.Parse(time.RFC3339Nano, token.MadeAt)
-		if !token.Held || errAt != nil || !coreauth.SameMadeAt(at, madeAt) {
-			continue
-		}
-		due := now
-		if replaced, errReplaced := time.Parse(time.RFC3339, token.ReplacedAt); errReplaced == nil && replaced.Add(devyreReplacedTokenGrace).After(now) {
-			due = replaced.Add(devyreReplacedTokenGrace)
-		}
-		token.Held = false
-		token.DueAt = due.UTC().Format(time.RFC3339)
-		released++
-	}
-	if released > 0 {
-		updated := auth.Clone()
-		metadata := make(map[string]any, len(updated.Metadata))
-		for key, value := range updated.Metadata {
-			metadata[key] = value
-		}
-		devyreSetReplacedTokens(metadata, tokens)
-		updated.Metadata = metadata
-		if _, errUpdate := h.authManager.Update(c.Request.Context(), updated); errUpdate != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to keep the release"})
-			return
-		}
-		log.WithFields(log.Fields{"auth_index": auth.SignInIndex(), "released": released}).
-			Info("claude long-lived token: a replaced token serves on no computer of the account any more; ended once due")
+	switch {
+	case released > 0 && body.Renew:
+		log.WithField("renewed", released).
+			Debug("claude long-lived token: a token held for the account's other computers still serves on one; held on")
+	case released > 0:
+		log.WithField("released", released).
+			Info("claude long-lived token: a token held for the account's other computers serves on none of them any more; ended once due")
 	}
 	c.JSON(http.StatusOK, gin.H{"status": "ok", "released": released})
 }
@@ -368,6 +415,14 @@ func (h *Handler) DevyreCarryRefused(c *gin.Context) {
 	if auth == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "auth credential not found"})
 		return
+	}
+	// Another token made at the same time is another token's word.
+	if digest := strings.TrimSpace(body.Digest); digest != "" {
+		held, _ := auth.Metadata["access_token"].(string)
+		if coreauth.CarriedTokenDigest(held) != digest {
+			c.JSON(http.StatusConflict, gin.H{"error": "another_token"})
+			return
+		}
 	}
 	now := time.Now()
 	ctx := c.Request.Context()

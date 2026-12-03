@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/authseal"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -22,6 +23,28 @@ import (
 
 // devyre: a long-lived Claude token carried to the account's other computers (devyre_carry.go).
 // Every token here is made up.
+
+func init() {
+	// No test reaches Anthropic: a carried token checks out as working unless a test says otherwise
+	// (devyreCarryChecks).
+	devyreCheckCarriedToken = func(context.Context, *Handler, string, string) (int, bool, tokenrefresh.Kind) {
+		return http.StatusOK, true, ""
+	}
+}
+
+// devyreCarryChecks has every carried token's check answer status, works and ended, and counts
+// the checks made.
+func devyreCarryChecks(t *testing.T, status int, works bool, ended tokenrefresh.Kind) *int {
+	t.Helper()
+	checks := 0
+	previous := devyreCheckCarriedToken
+	devyreCheckCarriedToken = func(context.Context, *Handler, string, string) (int, bool, tokenrefresh.Kind) {
+		checks++
+		return status, works, ended
+	}
+	t.Cleanup(func() { devyreCheckCarriedToken = previous })
+	return &checks
+}
 
 const (
 	devyreCarryAccount = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
@@ -206,24 +229,24 @@ func TestDevyreACarriedTokenIsKeptAndTheNewerSignInWins(t *testing.T) {
 	if status, answer := carry("devyre-test-older", made.Add(-time.Hour), nil); status != http.StatusConflict || answer["error"] != "newer_held" {
 		t.Fatalf("an older token: %d %v, want newer_held", status, answer)
 	}
-	// A newer one replaces it; the one it replaces is held for the other computers.
+	// A newer one replaces it, checked once with the API first; the one it replaces, carried here, is
+	// held for the other computers in the ledger, outside the file.
+	checks := devyreCarryChecks(t, http.StatusOK, true, "")
 	newer := made.Add(time.Hour)
-	if status, answer := carry("devyre-test-newer", newer, nil); status != http.StatusOK || answer["status"] != "carried" {
-		t.Fatalf("a newer token: %d %v, want it kept", status, answer)
+	if status, answer := carry("devyre-test-newer", newer, nil); status != http.StatusOK || answer["status"] != "carried" || *checks != 1 {
+		t.Fatalf("a newer token: %d %v after %d checks, want it checked once and kept", status, answer, *checks)
 	}
-	replaced := devyreReplacedTokensOf(store.items[name])
-	if len(replaced) != 1 || replaced[0].AccessToken != "devyre-test-carried" || !replaced[0].Held || replaced[0].MadeAt != claude.SignedInAtText(made) {
-		t.Fatalf("replaced %+v, want the token it replaced held, by when it was made", replaced)
+	if replaced := devyreReplacedTokensOf(store.items[name]); len(replaced) != 0 {
+		t.Fatalf("the file keeps %+v, want the replaced token held in the ledger alone", replaced)
 	}
-	// Loaded with what it keeps: listed as held, never ended while held.
-	newerMetadata := devyreCarryMetadata("devyre-test-newer", newer)
-	newerMetadata[coreauth.MetadataReplacedTokens] = store.items[name].Metadata[coreauth.MetadataReplacedTokens]
-	devyreLongLivedFileIn(t, manager, authDir, name, newerMetadata)
-	cur, _ = manager.GetByID(name)
-	entry = gin.H{}
-	devyreAddSignIn(entry, cur)
-	if heldList, _ := entry["replaced_held"].([]string); len(heldList) != 1 || heldList[0] != claude.SignedInAtText(made) {
-		t.Fatalf("listed replaced_held %v, want the replaced token's making", entry["replaced_held"])
+	listed, _ := h.devyreFolderSaid(gin.H{}, true)["held_tokens"].([]gin.H)
+	if len(listed) != 1 || listed[0]["name"] != name || listed[0]["made_at"] != claude.SignedInAtText(made) ||
+		listed[0]["digest"] != coreauth.CarriedTokenDigest("devyre-test-carried") || listed[0]["released"] != nil {
+		t.Fatalf("listed held_tokens %v, want the replaced token by its name, making and digest", listed)
+	}
+	raw, _ := json.Marshal(listed)
+	if strings.Contains(string(raw), "devyre-test-carried") {
+		t.Fatalf("the listing %s holds a token", raw)
 	}
 	h.devyreSettleReplacedTokens(context.Background(), time.Now().Add(time.Hour))
 	if len(ended) != 0 {
@@ -231,18 +254,25 @@ func TestDevyreACarriedTokenIsKeptAndTheNewerSignInWins(t *testing.T) {
 	}
 	// Released: ended once ten minutes from its replacement have passed.
 	status, answer = devyreCarryCall(t, h.DevyreCarryRelease, http.MethodPost, "/v8/management/credentials/carry/release",
-		map[string]any{"name": name, "made_at": claude.SignedInAtText(made)})
+		map[string]any{"name": name, "made_at": claude.SignedInAtText(made), "digest": coreauth.CarriedTokenDigest("devyre-test-carried")})
 	if status != http.StatusOK || answer["released"] != float64(1) {
 		t.Fatalf("release: %d %v, want one released", status, answer)
+	}
+	h.devyreSettleReplacedTokens(context.Background(), time.Now().Add(devyreReplacedTokenGrace-time.Minute))
+	if len(ended) != 0 {
+		t.Fatalf("ended %v within its grace", ended)
 	}
 	h.devyreSettleReplacedTokens(context.Background(), time.Now().Add(devyreReplacedTokenGrace+time.Minute))
 	if len(ended) != 1 || ended[0] != "devyre-test-carried" {
 		t.Fatalf("ended %v, want the released token once", ended)
 	}
+	if listed := h.devyreFolderSaid(gin.H{}, true)["held_tokens"]; listed != nil {
+		t.Fatalf("still listed %v once ended", listed)
+	}
 }
 
-// A replaced token held for the account's other computers is ended at the backstop all the same
-// when no word comes (an app that never says), 30 days after it was replaced.
+// A replaced token held for the account's other computers (it was given to one) is ended at the
+// backstop all the same when no word comes (an app that never says), 30 days after it was replaced.
 func TestDevyreAHeldTokenIsEndedAtTheBackstop(t *testing.T) {
 	var ended []string
 	previous := devyreRevokeLongLived
@@ -254,7 +284,9 @@ func TestDevyreAHeldTokenIsEndedAtTheBackstop(t *testing.T) {
 	authDir := t.TempDir()
 	name := devyreCarryFileName()
 	made := time.Now().Add(-time.Hour)
-	manager := devyreLongLivedFile(t, authDir, name, devyreCarryMetadata("devyre-test-old", made))
+	given := devyreCarryMetadata("devyre-test-old", made)
+	given[coreauth.MetadataCarriedOut] = true
+	manager := devyreLongLivedFile(t, authDir, name, given)
 	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
 	now := time.Now()
 	record := &coreauth.Auth{ID: name, Provider: "claude", FileName: name, Metadata: devyreCarryMetadata("devyre-test-new", now)}
@@ -385,14 +417,14 @@ func TestDevyreAnUnsealedRouterCarriesNothing(t *testing.T) {
 	if status, answer := devyreCarryCall(t, h.DevyreCarryIn, http.MethodPost, "/v8/management/credentials/carry", map[string]any{"carry": map[string]any{}}); status != http.StatusConflict || answer["error"] != "not_sealed" {
 		t.Fatalf("taken: %d %v, want not_sealed", status, answer)
 	}
-	if said := devyreFolderSaid(gin.H{}, true); said["auth_files_sealed"] != nil {
+	if said := h.devyreFolderSaid(gin.H{}, true); said["auth_files_sealed"] != nil {
 		t.Fatalf("listed %v, want nothing of sealing", said)
 	}
 	devyreSealed(t)
-	if said := devyreFolderSaid(gin.H{}, true); said["auth_files_sealed"] != true {
+	if said := h.devyreFolderSaid(gin.H{}, true); said["auth_files_sealed"] != true {
 		t.Fatalf("listed %v, want auth_files_sealed", said)
 	}
-	if said := devyreFolderSaid(gin.H{}, false); said["auth_files_sealed"] != nil {
+	if said := h.devyreFolderSaid(gin.H{}, false); said["auth_files_sealed"] != nil {
 		t.Fatalf("the v0 listing says %v", said)
 	}
 }
