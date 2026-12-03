@@ -21,12 +21,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -460,9 +462,9 @@ type revokeRequest struct {
 // long-lived token itself: it points the person at claude.ai's settings for Claude Code (2.1.326
 // and later).
 func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessToken, revocationToken string) bool {
-	before := 0
+	before, beforeEnded := 0, false
 	if accessToken != "" {
-		before = o.tokenAnswer(ctx, accessToken)
+		before, beforeEnded = o.tokenAnswerEnded(ctx, accessToken)
 	}
 	answered := false
 	if revocationToken != "" && o.revoke(ctx, account, revocationToken, "refresh_token") == http.StatusOK {
@@ -470,6 +472,14 @@ func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessTo
 	}
 	if accessToken != "" && o.revoke(ctx, account, accessToken, "access_token") == http.StatusOK {
 		answered = true
+	}
+	if beforeEnded {
+		// Ended already, in the API's own words (revoked or expired): another computer holding the
+		// same carried token revoked it first, or it was ended on claude.ai. That proves it ended,
+		// as a refusal in other words does not (management devyre_carry.go).
+		log.WithFields(log.Fields{"auth_index": account, "before": before, "ended": true}).
+			Info("claude long-lived token: the API said it had ended before its revocation")
+		return true
 	}
 	if !answered || accessToken == "" {
 		return false
@@ -484,15 +494,22 @@ func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessTo
 // tokenAnswer asks for a count of a message's tokens with token, as Claude Code asks it, and
 // returns the answer's status, 0 when none came.
 func (o *ClaudeAuth) tokenAnswer(ctx context.Context, token string) int {
+	status, _ := o.tokenAnswerEnded(ctx, token)
+	return status
+}
+
+// tokenAnswerEnded is tokenAnswer, and whether a refusal's words say the token ended for good
+// (revoked or expired: coreauth.LongLivedEndedWords), read from at most 4 KiB of its body.
+func (o *ClaudeAuth) tokenAnswerEnded(ctx context.Context, token string) (int, bool) {
 	if o == nil || o.httpClient == nil {
-		return 0
+		return 0, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, revokeTimeout)
 	defer cancel()
 	body := `{"model":"` + countTokensModel + `","messages":[{"role":"user","content":"foo"}]}`
 	req, errRequest := http.NewRequestWithContext(ctx, http.MethodPost, CountTokensURL, strings.NewReader(body))
 	if errRequest != nil {
-		return 0
+		return 0, false
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Anthropic-Version", "2023-06-01")
@@ -501,12 +518,24 @@ func (o *ClaudeAuth) tokenAnswer(ctx context.Context, token string) int {
 	req.Header.Set("Accept", "application/json")
 	resp, errDo := o.httpClient.Do(req)
 	if errDo != nil {
-		return 0
+		return 0, false
+	}
+	ended := false
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		if body, errRead := io.ReadAll(io.LimitReader(resp.Body, 4096)); errRead == nil {
+			_, ended = coreauth.LongLivedEndedWords(string(body))
+		}
 	}
 	if errClose := resp.Body.Close(); errClose != nil {
 		log.Errorf("failed to close the token count's answer: %v", errClose)
 	}
-	return resp.StatusCode
+	return resp.StatusCode, ended
+}
+
+// SignedInAtText is how a sign-in's time is kept (MetadataSignedInAt): RFC 3339 in UTC, to the
+// millisecond, the same on every computer it is carried to.
+func SignedInAtText(at time.Time) string {
+	return at.UTC().Truncate(time.Millisecond).Format(time.RFC3339Nano)
 }
 
 // revoke sends one revocation and returns its answer's status, 0 when none came.

@@ -180,6 +180,16 @@ func (h *Handler) DeleteAuthFile(c *gin.Context) {
 		return
 	}
 	if len(names) == 1 {
+		// devyre: a token that still serves another computer of the account is kept at Anthropic:
+		// the file alone goes (`keep_token`, devyre_carry.go).
+		if keep := c.Query("keep_token"); keep == "1" || keep == "true" {
+			if _, status, errDelete := h.deleteAuthFileByName(ctx, names[0]); errDelete != nil {
+				c.JSON(status, gin.H{"error": errDelete.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{"status": "ok", "long_lived_token": "kept"})
+			return
+		}
 		// devyre: a long-lived token the file held is ended, and the answer says so (devyre_long_lived.go).
 		_, status, ended, errDelete := h.devyreDeleteAuthFileByName(ctx, names[0])
 		if errDelete != nil {

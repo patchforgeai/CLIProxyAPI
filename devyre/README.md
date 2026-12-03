@@ -89,7 +89,9 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/api/handlers/management/devyre_auth_files_test.go` | The listing's account and organization from a credential's metadata, trimmed, neither where none is known |
 | `internal/api/handlers/management/devyre_codex_recovery_test.go` | Through `APICall` and the poller: a fresh usage response lifts a ChatGPT account's usage-limit hold; one that shows a limit reached anywhere, a cached one and a malformed one do not; a per-minute rate limit stands; another account's usage lifts nothing |
 | `internal/api/handlers/management/devyre_oauth_redirect.go` | `redirect_port` on the Claude, Codex and Antigravity OAuth starts: parsing, the refusals, and the redirect-aware authorize URL and exchange; `long_lived` on Claude's |
+| `internal/api/handlers/management/devyre_carry.go`, `devyre_carry_test.go` | A long-lived token carried to the account's other computers: given out (`DevyreCarryOut`), kept as this router's own (`DevyreCarryIn`), a replaced one released (`DevyreCarryRelease`), what another computer found of it (`DevyreCarryRefused`): "A long-lived token on every computer" |
 | `internal/api/handlers/management/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token ended at Anthropic as the router lets go of it: a deletion (`devyreDeleteAuthFileByName`, answered `long_lived_token`) and a sign-in that replaces it (`devyreKeepReplacedTokens`, kept in the file until due, `devyreSettleReplacedTokens`) |
+| `internal/api/handlers/management/devyre_long_lived_refusals.go`, `devyre_long_lived_refusals_test.go` | The long-lived tokens Claude refused, by account, kept in the auth folder: a day of four-week sign-ins for the account refused alone (`devyreNoteSignInKind`, `devyreNoteSpentRefusal`) |
 | `internal/api/handlers/management/devyre_passed_readings.go` | `POST /v8/management/routing/quota-readings`: an inference-only Claude credential's reading another computer took, into the quota store as `passed` |
 | `internal/api/handlers/management/devyre_oauth_redirect_test.go` | Through `StartOAuthV8`: the default redirects unchanged, the moved ones per provider, every refused value and the `is_webui` combination, a Codex exchange that uses the moved redirect, and a service that cannot move it |
 | `internal/api/handlers/management/devyre_quota_observer.go` | Idle-credential usage poller; also forgets the readings and the focus of removed credentials A long-lived Claude token is never polled. |
@@ -210,6 +212,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/auth/devyre_codex_recovery_test.go` | ChatGPT recovery lifts the credential-wide usage-limit block for every model, several models rejected together in either order, and a model-scoped usage limit; it needs new evidence and a response with room, keeps a per-minute rate limit, a model at capacity and a rejection that raced the usage call, and each provider's response lifts its own holds alone |
 | `sdk/cliproxy/auth/devyre_sign_in.go` | A sign-in's life: its end in the token file (`MetadataSignInEndsAt`, `SignInEndsAt`, `NoteSignInEnd`, learned from two answers that agree through `MetadataSignInEndAnswered`), how it stands (`SignInStatusOf`: fine, retrying or ended), the ended mark the token file keeps (`MetadataSignInEnded`, with its `cause`), what the same tokens read again keep of it (`devyreKeepSignInState`), and how it is listed and decided on while the API refuses its access token (`SignInListedStatusOf`, `devyreAPIRefusalHold`, `apiRefusals`) |
 | `sdk/cliproxy/auth/devyre_terms_try.go` | At a terms hold's end the router asks itself whether the account's terms were accepted (`devyreTryTerms`), one request through its executor, marked as any request's |
+| `sdk/cliproxy/auth/devyre_carry.go` | A carried long-lived token's name among the computers (`LongLivedMadeAt`, `CarriedIn`), and what another computer found of it told the manager (`DevyreEndCarried`, `DevyreHoldTermsFrom`) |
 | `sdk/cliproxy/auth/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token: `LongLived`, a Claude credential that `SetupTokenMarked` (its mark, `setup_token`, or a scope without the profile; the executor's reading too), `keepsSignIn` (its 401 a passing refusal), `longLivedEnd` (ended past its end), and the API's words that end it (`devyreLongLivedRefusal`, `devyreEndLongLivedSignIn`) |
 | `sdk/cliproxy/auth/devyre_refresh_journal.go` | The journal of the refreshes whose answer has not reached the token file (`.devyre-refreshes`, `SetRefreshJournal`): what an ended sign-in's `cause` `answer_lost` is told by |
 | `sdk/cliproxy/auth/devyre_sign_in_test.go` | A refresh keeps the earlier end and learns none it had not kept; a new sign-in takes nothing of the old one's end |
@@ -533,11 +536,15 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   token each refused request carried (`devyreNoteSentWith`, on every refusal's path, a fast
   request's too; `logging.NoteSentWith`), `MarkResult` takes it as `Result.SentWith`, and only the
   current token's refusal ends, counts or holds anything; a refusal that does not say which token
-  it answers ends no sign-in. The token a new sign-in replaced is revoked ten minutes later, once
-  the requests sent with it are done: kept in the new sign-in's file until then
-  (`replaced_tokens`), so a router stopped meanwhile revokes it within a minute of its next start
-  (the quota observer's tick, `devyreSettleReplacedTokens`). One whose end the revocation could not
-  prove is listed as `replaced_token_left` (when) for 30 days, and Anvil says where to end it.
+  it answers ends no sign-in. The token a new sign-in (or a carried one: "A long-lived token on
+  every computer" below) replaced is kept in the new file (`replaced_tokens`) and ended once the
+  requests sent with it are done, ten minutes after it was replaced at the soonest: one whose
+  making is known may still serve another computer of the account it was carried to, so it is held
+  (`held`, listed by its making in `replaced_held`) until the supervising app releases it, 30 days
+  at most; one of unknown making was never carried and is due in ten minutes. A router stopped
+  meanwhile ends it within a minute of its next start (the quota observer's tick,
+  `devyreSettleReplacedTokens`). One whose end the revocation could not prove is listed as
+  `replaced_token_left` (when) for 30 days, and Anvil says where to end it.
 - Claude's refusal of an inference-only token's account until its owner accepts the updated terms
   (a 400) is the account's, not the request's (`claudeTermsRefusal`): another credential takes the
   request, and the router holds this one ten minutes at a time (`termsHold`), listed as
@@ -572,10 +579,53 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   count of a message's tokens (`/v1/messages/count_tokens`, the cheapest inference request, which
   this scope must be taken for and Claude Code asks with OAuth; it spends no usage), which took the
   token just before, refused it afterwards (a 200 alone proves nothing: RFC 7009 answers it for a
-  token it holds invalid too; nor does a refusal of a token never taken), `left` otherwise. Claude
+  token it holds invalid too; nor does a refusal of a token never taken), or which refused it just
+  before in the words of a token ended (revoked or expired: another computer holding the same
+  carried token ended it first, or claude.ai did), `left` otherwise. Claude
   Code never revokes a long-lived token itself (2.1.334 names `claude.ai/settings/claude-code` for
   it), so whether this ends one is known at the first real removal, from its log line
   (`revocation answered`, with each status).
+
+### A long-lived token on every computer
+
+A long-lived Claude token has nothing to refresh, so one token can serve every computer of a
+person's Anvil account, and a computer that joins it needs no consent of its own (Anvil's
+DECISIONS.md, "Claude's long-lived tokens are carried to the account's computers", 2026-12-02).
+The supervising app carries it, end to end over the account's own links, from the router that
+holds it to the others (`internal/api/handlers/management/devyre_carry.go`):
+
+- `GET /v8/management/credentials/carry?name=` gives out a long-lived token that serves: the token,
+  its grant's revocation token, its ends, scope, the account's address and ids and the plan its
+  lookup gave, and when it was made (`made_at`, its name among the computers: `signed_in_at`, kept
+  by every Claude sign-in since, else a file's `last_refresh`, which nothing moves for such a
+  token). Never a sign-in that renews (409 `not_carried`): a four-week one, Claude's refused long
+  life, every other provider's, whose refresh token two routers must never both spend. Never the
+  credential's device identity, state or refusals.
+- `POST /v8/management/credentials/carry` keeps one another computer made as this router's own
+  sign-in keeps one: under the file name its identity and address make
+  (`claude.CredentialFileName`, so it joins the account it is by identity; a legacy file of the
+  account replaced as a sign-in replaces it; another name given is refused), sealed, marked
+  `carried_in`, with this computer's own device identity (a fresh one where it held none) and the
+  person's choices of it here (turned off). The newer sign-in wins: it is taken where the router
+  lacks the account, holds a sign-in of it that renews or ended, or an older long-lived token
+  (`carried`); the very token held is `held`; a newer one held here is kept (409 `newer_held`).
+  Only an inference-only token of a named account that still serves is taken.
+- A long-lived token a newer one replaces (here, or by a sign-in) is held for the account's other
+  computers (above, `replaced_held`), and `POST /v8/management/credentials/carry/release` (`name`,
+  `made_at`) lets it be ended once no computer serves with it.
+- `POST /v8/management/credentials/carry/refused` (`name`, `made_at`, `refusal`, `since`) tells the
+  router what another computer holding the same token found: `revoked` or `ended` ends its sign-in
+  here as the API's own words would (`DevyreEndCarried`), and `terms` holds it for its account's
+  terms as a refusal here would, its try armed (`DevyreHoldTermsFrom`), unless a request on it
+  worked here since. A token the credential no longer holds is answered 409 `another_token`.
+- `DELETE /v8/management/credentials?name=&keep_token=1` lets go of the file alone, the token kept at
+  Anthropic: removed from one computer while others serve with it, or a carried token a computer
+  that left the account drops.
+- The listing says `sign_in.made_at` for a long-lived token and `sign_in.carried_in` for one
+  carried here, and `auth_files_sealed` where the token files are sealed at rest. Only such a
+  router gives a token out or takes one (409 `not_sealed` otherwise): a token carried to one that
+  keeps its files in plaintext (run without a supervisor's key) would be kept less safely than where
+  it came from. No line logs a token; each names the credential by its index alone.
 
 ### A refresh that failed in passing
 
@@ -1388,7 +1438,7 @@ go test ./internal/cmd/ -run 'Lifeline|PasswordLine|ReportListen|TakenPort|KeyLi
 go test ./cmd/server/ -run 'LifelineStdin|PasswordStdin|AuthFilesKeyStdin|DevyreSealAuthDir'
 go test ./internal/authseal/
 go test ./internal/auth/tokenrefresh/ ./internal/auth/claude/ ./internal/auth/codex/ -run "Refresh|Answers|Request|Transport|Unreadable|429|RetryAfter|Answer|OneRefresh|Longer|Devyre"
-go test ./sdk/cliproxy/auth/ ./internal/api/handlers/management/ -run "DevyreA|DevyreTheV8|DevyreClaudes|DevyreEvery|DevyreANew|InvalidGrant|DevyreTheRotated"
+go test ./sdk/cliproxy/auth/ ./internal/api/handlers/management/ -run "DevyreA|DevyreTheV8|DevyreClaudes|DevyreEvery|DevyreANew|InvalidGrant|DevyreTheRotated|DevyreWhatAnother"
 go test ./internal/runtime/executor/ -run DevyreClaudeLooks
 go test ./sdk/cliproxy/auth/ -run "DevyreAFailed|DevyreAShutdown|DevyreTheSave|DevyreAFile|DevyreARefresh"
 go test ./internal/authdir/ ./sdk/cliproxy/ -run "OneRouter|DevyreASecond"

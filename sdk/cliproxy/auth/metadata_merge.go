@@ -20,6 +20,9 @@ func IsAuthTokenPayloadKey(key string) bool {
 		MetadataSignInEndsAt, MetadataSignInEnded, MetadataSignInEndAnswered,
 		MetadataLongLived, MetadataRevocationToken, MetadataReplacedTokens, MetadataAPIRefusedSince,
 		MetadataLongLivedRefused,
+		// devyre: when a sign-in was made, and that another computer's sign-in made it
+		// (devyre_carry.go): a sign-in's own, which the next one never takes over.
+		MetadataSignedInAt, MetadataCarriedIn,
 		"scope", "scopes", "profile_plan":
 		return true
 	default:

@@ -481,3 +481,61 @@ func TestDevyreARefusedCodeIsNoRefusalOfALongLivedToken(t *testing.T) {
 		}
 	}
 }
+
+// A long-lived token carried to several computers is revoked by each that removes it (devyre:
+// management devyre_carry.go): one asked with it before its revocation that the API already refuses
+// in the words of an ended token was ended (another computer revoked it first, or claude.ai did),
+// which proves it as the count after a revocation does; a refusal in other words proves nothing.
+func TestDevyreATokenAlreadyRevokedReadsAsEnded(t *testing.T) {
+	words := `{"type":"error","error":{"type":"authentication_error","message":"OAuth token has been revoked. Please obtain a new token."}}`
+	revocations := 0
+	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case CountTokensURL:
+			return &http.Response{StatusCode: http.StatusUnauthorized, Body: io.NopCloser(strings.NewReader(words)), Header: make(http.Header), Request: req}, nil
+		case RevokeURL:
+			revocations++
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
+		}
+		t.Fatalf("unexpected %s %s", req.Method, req.URL)
+		return nil, nil
+	})}}
+	if !auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-carried", "devyre-test-grant") {
+		t.Fatal("a token the API says was revoked reads as left")
+	}
+	if revocations != 2 {
+		t.Fatalf("%d revocations, want the grant's and the token's all the same", revocations)
+	}
+	words = `{"type":"error","error":{"type":"authentication_error","message":"OAuth access token is invalid"}}`
+	if auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-carried", "") {
+		t.Fatal("a refusal in other words reads as ended")
+	}
+}
+
+// Every Claude sign-in keeps when it was made, to the millisecond in UTC: a long-lived token's
+// name among the computers it is carried to (devyre: management devyre_carry.go).
+func TestDevyreASignInKeepsWhenItWasMade(t *testing.T) {
+	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == TokenURL {
+			return jsonResponse(req, `{"access_token":"devyre-test-long-lived","expires_in":31536000,"scope":"user:inference",
+				"account":{"uuid":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","email_address":"user@example.com"}}`), nil
+		}
+		return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
+	})}}
+	before := time.Now().Add(-time.Second)
+	bundle, err := auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	made, errParse := time.Parse(time.RFC3339Nano, bundle.TokenData.SignedInAt)
+	if errParse != nil || made.Before(before) || made.After(time.Now()) || !strings.HasSuffix(bundle.TokenData.SignedInAt, "Z") {
+		t.Fatalf("signed in at %q, want now in UTC", bundle.TokenData.SignedInAt)
+	}
+	saved, _ := json.Marshal(auth.CreateTokenStorage(bundle))
+	if !strings.Contains(string(saved), `"signed_in_at":"`+bundle.TokenData.SignedInAt+`"`) {
+		t.Fatalf("token file %s, want when it was made", saved)
+	}
+	if SignedInAtText(time.Date(2026, 12, 2, 9, 30, 0, 123456789, time.FixedZone("x", 3600))) != "2026-12-02T08:30:00.123Z" {
+		t.Fatal("a sign-in's time is not kept in UTC to the millisecond")
+	}
+}

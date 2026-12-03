@@ -79,11 +79,16 @@ var devyreReplacedTokenGrace = 10 * time.Minute
 const devyreReplacedTokenLeftFor = 30 * 24 * time.Hour
 
 // devyreReplacedToken is one token a new sign-in replaced, kept in the new sign-in's file until the
-// router ends it (coreauth.MetadataReplacedTokens).
+// router ends it (coreauth.MetadataReplacedTokens). One whose making is known (MadeAt) may serve on
+// another computer of the account it was carried to (devyre_carry.go): it is held for them (Held),
+// due at the backstop, until the supervising app releases it.
 type devyreReplacedToken struct {
 	AccessToken     string `json:"access_token"`
 	RevocationToken string `json:"revocation_token,omitempty"`
 	DueAt           string `json:"due_at"`
+	MadeAt          string `json:"made_at,omitempty"`
+	ReplacedAt      string `json:"replaced_at,omitempty"`
+	Held            bool   `json:"held,omitempty"`
 }
 
 // devyreReplacedTokensOf reads the replaced tokens auth's file keeps.
@@ -120,16 +125,28 @@ func devyreSetReplacedTokens(metadata map[string]any, tokens []devyreReplacedTok
 		if token.RevocationToken != "" {
 			entry["revocation_token"] = token.RevocationToken
 		}
+		if token.MadeAt != "" {
+			entry["made_at"] = token.MadeAt
+		}
+		if token.ReplacedAt != "" {
+			entry["replaced_at"] = token.ReplacedAt
+		}
+		if token.Held {
+			entry["held"] = true
+		}
 		entries = append(entries, entry)
 	}
 	metadata[coreauth.MetadataReplacedTokens] = entries
 }
 
-// devyreKeepReplacedTokens writes into record, a new sign-in of the credential named name, the
-// long-lived token it replaces, due devyreReplacedTokenGrace from now, unless it kept that very
-// token, with those the sign-in before had yet to end: saved with the new sign-in, so a router
+// devyreKeepReplacedTokens writes into record, a new sign-in of the credential named name (made
+// here, or carried here: devyre_carry.go), the long-lived token it replaces, unless it kept that
+// very token, with those the sign-in before had yet to end: saved with the new sign-in, so a router
 // that stops before they are due ends them at its next start (devyreSettleReplacedTokens), where
-// until 2026-12-02 a timer in memory alone ended them and a stop left them to their year.
+// until 2026-12-02 a timer in memory alone ended them and a stop left them to their year. One whose
+// making is known may serve on another computer of the account it was carried to, so it is held
+// for them until the supervising app releases it (DevyreCarryRelease), devyreReplacedHeldFor at
+// most; one of unknown making was never carried, and is due devyreReplacedTokenGrace from now.
 func (h *Handler) devyreKeepReplacedTokens(record *coreauth.Auth, name, newAccessToken string, now time.Time) {
 	if h == nil || h.authManager == nil || record == nil {
 		return
@@ -140,12 +157,21 @@ func (h *Handler) devyreKeepReplacedTokens(record *coreauth.Auth, name, newAcces
 	}
 	tokens := devyreReplacedTokensOf(existing)
 	if replaced := devyreLongLivedTokenFrom(existing); replaced != nil && replaced.accessToken != strings.TrimSpace(newAccessToken) {
-		tokens = append(tokens, devyreReplacedToken{
+		token := devyreReplacedToken{
 			AccessToken:     replaced.accessToken,
 			RevocationToken: replaced.revocationToken,
 			DueAt:           now.Add(devyreReplacedTokenGrace).UTC().Format(time.RFC3339),
-		})
-		log.WithField("auth_index", replaced.index).Infof("claude long-lived token: the token a new sign-in replaced is ended in %s", devyreReplacedTokenGrace)
+			ReplacedAt:      now.UTC().Format(time.RFC3339),
+		}
+		if madeAt, known := coreauth.LongLivedMadeAt(existing); known {
+			token.MadeAt = claude.SignedInAtText(madeAt)
+			token.Held = true
+			token.DueAt = now.Add(devyreReplacedHeldFor).UTC().Format(time.RFC3339)
+			log.WithField("auth_index", replaced.index).Info("claude long-lived token: the token a new sign-in replaced is held until no computer of the account serves with it")
+		} else {
+			log.WithField("auth_index", replaced.index).Infof("claude long-lived token: the token a new sign-in replaced is ended in %s", devyreReplacedTokenGrace)
+		}
+		tokens = append(tokens, token)
 	}
 	if len(tokens) == 0 {
 		return

@@ -1,0 +1,398 @@
+package management
+
+// devyre: a long-lived Claude token carried to the account's other computers (devyre/README.md, "A
+// long-lived token on every computer"). Such a token has nothing to refresh, so one token can serve
+// every computer of the person's account, and a computer joining it needs no consent of its own. The
+// supervising app asks the router that holds one for it (GET credentials/carry), passes it end to
+// end over the account's own links, and hands it to each other computer's router (POST
+// credentials/carry), which keeps it as its own sign-in keeps one: the same file name, made from the
+// account's identity and address (claude.CredentialFileName), sealed as every token file is. Never
+// anything else: a sign-in that renews (a four-week one, Claude's refused long life, any ChatGPT
+// sign-in) has a refresh token two computers must never spend both, and is never given out.
+//
+// The newer sign-in wins on every computer, a token's name among them being when it was made
+// (coreauth.LongLivedMadeAt): a router takes a carried token where it lacks the account, where its
+// own sign-in of it renews or ended, and where its own long-lived token is older; it keeps its own
+// where that is newer. A long-lived token a newer one replaces (here or by a sign-in) may still
+// serve on another computer, so it is kept, held, until the app says no computer of the account
+// serves with it any more (POST credentials/carry/release), then ended at Anthropic as every
+// replaced token is; held 30 days at most, the backstop for an app that never says. What one router
+// finds of the token, the app tells the others (POST credentials/carry/refused): the API ended it
+// (revoked on claude.ai, or past its end), or Claude refuses its account until the updated terms
+// are accepted. Only a router whose token files are sealed at rest (`-auth-files-key-stdin`) gives a
+// token out or takes one (409 `not_sealed`), as its listing says (`auth_files_sealed`). No token is
+// ever logged; each line names the credential by its index alone.
+
+import (
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/authseal"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
+)
+
+// devyreReplacedHeldFor is the most a replaced long-lived token is held for the account's other
+// computers before it is ended anyway: as long as Anvil keeps another computer's word of what it
+// holds, past which a computer away no longer counts.
+const devyreReplacedHeldFor = 30 * 24 * time.Hour
+
+// devyreCarriedToken is a long-lived Claude token as the computers carry it: what its token file
+// needs and nothing of this computer's own (its device identity, its state, a refusal it met).
+type devyreCarriedToken struct {
+	Name             string         `json:"name"`
+	MadeAt           string         `json:"made_at"`
+	AccessToken      string         `json:"access_token"`
+	RevocationToken  string         `json:"revocation_token,omitempty"`
+	Expire           string         `json:"expired"`
+	EndsAt           string         `json:"ends_at"`
+	Scope            string         `json:"scope"`
+	Email            string         `json:"email"`
+	AccountUUID      string         `json:"account_uuid"`
+	OrganizationUUID string         `json:"organization_uuid,omitempty"`
+	OrganizationName string         `json:"organization_name,omitempty"`
+	ProfilePlan      map[string]any `json:"profile_plan,omitempty"`
+}
+
+// devyreCarryable reports whether auth is a long-lived Claude token another computer may take: one
+// with nothing to refresh, whose sign-in has not ended and whose token still serves.
+func devyreCarryable(auth *coreauth.Auth, now time.Time) bool {
+	if !coreauth.LongLived(auth) || coreauth.SignInStatusOf(auth).State == coreauth.SignInEnded {
+		return false
+	}
+	if _, ok := coreauth.LongLivedMadeAt(auth); !ok {
+		return false
+	}
+	expires, ok := auth.AccessTokenExpirationTime()
+	return ok && expires.After(now)
+}
+
+// DevyreCarryOut handles GET /v8/management/credentials/carry?name=: the long-lived Claude token
+// the credential holds, as the account's other computers take it (devyreCarriedToken). 404 for no
+// such credential, 409 `not_carried` for one that is no long-lived token that serves.
+func (h *Handler) DevyreCarryOut(c *gin.Context) {
+	if h == nil || h.authManager == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
+		return
+	}
+	// Only a router whose token files are sealed at rest gives one out or takes one: a token
+	// carried here is kept as sealed as the computer it came from keeps it.
+	if !authseal.Enabled() {
+		c.JSON(http.StatusConflict, gin.H{"error": "not_sealed"})
+		return
+	}
+	name := strings.TrimSpace(c.Query("name"))
+	auth := h.findAuthForDelete(name)
+	if name == "" || auth == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "auth credential not found"})
+		return
+	}
+	now := time.Now()
+	if !devyreCarryable(auth, now) {
+		c.JSON(http.StatusConflict, gin.H{"error": "not_carried"})
+		return
+	}
+	text := func(key string) string {
+		value, _ := auth.Metadata[key].(string)
+		return strings.TrimSpace(value)
+	}
+	madeAt, _ := coreauth.LongLivedMadeAt(auth)
+	ends, _ := coreauth.SignInEndsAt(auth)
+	expires, _ := auth.AccessTokenExpirationTime()
+	carried := devyreCarriedToken{
+		Name:             auth.FileName,
+		MadeAt:           claude.SignedInAtText(madeAt),
+		AccessToken:      text("access_token"),
+		RevocationToken:  text(coreauth.MetadataRevocationToken),
+		Expire:           expires.UTC().Format(time.RFC3339),
+		EndsAt:           tokenrefresh.FormatEnd(ends),
+		Scope:            text("scope"),
+		Email:            text("email"),
+		AccountUUID:      text("account_uuid"),
+		OrganizationUUID: text("organization_uuid"),
+		OrganizationName: text("organization_name"),
+	}
+	if carried.Name == "" {
+		carried.Name = auth.ID
+	}
+	if plan, ok := auth.Metadata["profile_plan"].(map[string]any); ok && len(plan) > 0 {
+		carried.ProfilePlan = plan
+	}
+	log.WithField("auth_index", auth.SignInIndex()).Info("claude long-lived token: given to carry to another computer of the account")
+	c.JSON(http.StatusOK, gin.H{"carry": carried})
+}
+
+// devyreCarryInRequest is the body of POST /v8/management/credentials/carry.
+type devyreCarryInRequest struct {
+	Carry *devyreCarriedToken `json:"carry"`
+}
+
+// DevyreCarryIn handles POST /v8/management/credentials/carry: a long-lived Claude token another
+// computer of the account made, kept here as this router's own sign-in keeps one, under the file
+// name its identity and address make (whatever name was given; one that differs is refused), a
+// legacy file of the same account replaced as a sign-in replaces it. Answers `status` "carried"
+// (kept), "held" (this very token was here already), or 409 `newer_held` (this computer holds a
+// newer long-lived sign-in of the account, kept); 400 for anything that is no long-lived token's.
+// The file is marked carried in (coreauth.MetadataCarriedIn), keeps this computer's own device
+// identity and whether the person turned the account off here, and the long-lived token it
+// replaces is held for the account's other computers (devyreKeepReplacedTokens).
+func (h *Handler) DevyreCarryIn(c *gin.Context) {
+	if h == nil || h.authManager == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
+		return
+	}
+	if !authseal.Enabled() {
+		c.JSON(http.StatusConflict, gin.H{"error": "not_sealed"})
+		return
+	}
+	var body devyreCarryInRequest
+	if errBind := c.ShouldBindJSON(&body); errBind != nil || body.Carry == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid carried token"})
+		return
+	}
+	carried := *body.Carry
+	now := time.Now()
+	madeAt, fileName, problem := devyreCheckCarried(carried, now)
+	if problem != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": problem})
+		return
+	}
+	existing, _ := h.authManager.GetByID(fileName)
+	if existing != nil && coreauth.LongLived(existing) {
+		held, ok := coreauth.LongLivedMadeAt(existing)
+		heldToken, _ := existing.Metadata["access_token"].(string)
+		switch {
+		case strings.TrimSpace(heldToken) == carried.AccessToken || (ok && coreauth.SameMadeAt(held, madeAt)):
+			c.JSON(http.StatusOK, gin.H{"status": "held", "name": fileName})
+			return
+		case ok && held.After(madeAt) && coreauth.SignInStatusOf(existing).State != coreauth.SignInEnded:
+			c.JSON(http.StatusConflict, gin.H{"error": "newer_held", "name": fileName})
+			return
+		}
+	}
+	deviceIDs := []string(nil)
+	if existing != nil {
+		deviceIDs = claude.NormalizeDeviceIDPool(claude.ReadDeviceIDPool(&existing.Metadata))
+	}
+	if len(deviceIDs) == 0 {
+		fresh, errDevice := claude.GenerateDeviceIDPool()
+		if errDevice != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to make a device identity"})
+			return
+		}
+		deviceIDs = fresh
+	}
+	storage := &claude.ClaudeTokenStorage{
+		AccessToken:           carried.AccessToken,
+		LastRefresh:           carried.MadeAt,
+		Email:                 strings.TrimSpace(carried.Email),
+		AccountUUID:           strings.TrimSpace(carried.AccountUUID),
+		OrganizationUUID:      strings.TrimSpace(carried.OrganizationUUID),
+		OrganizationName:      strings.TrimSpace(carried.OrganizationName),
+		DeviceIDs:             deviceIDs,
+		Expire:                carried.Expire,
+		RefreshTokenExpiresAt: carried.EndsAt,
+		Scope:                 carried.Scope,
+		SetupToken:            true,
+		RevocationToken:       strings.TrimSpace(carried.RevocationToken),
+		ProfilePlan:           carried.ProfilePlan,
+		SignedInAt:            carried.MadeAt,
+		CarriedIn:             true,
+	}
+	metadata := map[string]any{"email": storage.Email, "account_uuid": storage.AccountUUID, coreauth.MetadataCarriedIn: true}
+	if storage.OrganizationUUID != "" {
+		metadata["organization_uuid"] = storage.OrganizationUUID
+	}
+	if storage.OrganizationName != "" {
+		metadata["organization_name"] = storage.OrganizationName
+	}
+	metadata[claude.ClaudeDeviceIDsMetadataKey] = append([]string(nil), deviceIDs...)
+	record := &coreauth.Auth{
+		ID:       fileName,
+		Provider: "claude",
+		FileName: fileName,
+		Storage:  storage,
+		Metadata: metadata,
+	}
+	h.devyreKeepReplacedTokens(record, fileName, carried.AccessToken, now)
+	if _, errSave := h.saveTokenRecord(c.Request.Context(), record); errSave != nil {
+		log.Warnf("claude long-lived token: a carried token could not be kept: %v", errSave)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save the carried token"})
+		return
+	}
+	index := ""
+	if existing != nil {
+		index = existing.SignInIndex()
+	}
+	log.WithFields(log.Fields{"auth_index": index, "replaced": existing != nil}).
+		Info("claude long-lived token: a token another computer of the account made is kept here")
+	c.JSON(http.StatusOK, gin.H{"status": "carried", "name": fileName})
+}
+
+// devyreCheckCarried reads a carried token: when it was made and the file name its identity and
+// address make, or why it is refused (a name it gave that differs, no account, a scope that is not
+// inference alone, a token run out or a sign-in ended).
+func devyreCheckCarried(carried devyreCarriedToken, now time.Time) (time.Time, string, string) {
+	madeAt, errMade := time.Parse(time.RFC3339Nano, strings.TrimSpace(carried.MadeAt))
+	if errMade != nil || madeAt.After(now.Add(24*time.Hour)) {
+		return time.Time{}, "", "invalid made_at"
+	}
+	if strings.TrimSpace(carried.AccessToken) == "" || strings.ContainsAny(carried.AccessToken, " \t\r\n") {
+		return time.Time{}, "", "invalid token"
+	}
+	email, account := strings.TrimSpace(carried.Email), strings.TrimSpace(carried.AccountUUID)
+	if email == "" || account == "" {
+		return time.Time{}, "", "the token names no account"
+	}
+	scopes := strings.ToLower(carried.Scope)
+	if strings.TrimSpace(scopes) == "" || strings.Contains(scopes, "user:profile") || strings.Contains(scopes, "user:office") {
+		return time.Time{}, "", "only an inference-only token is carried"
+	}
+	expires, errExpire := time.Parse(time.RFC3339, strings.TrimSpace(carried.Expire))
+	ends, okEnds := tokenrefresh.ParseEnd(carried.EndsAt)
+	if errExpire != nil || !expires.After(now) || !okEnds || !ends.After(now) {
+		return time.Time{}, "", "the token no longer serves"
+	}
+	fileName := claude.CredentialFileName(email, carried.OrganizationUUID, account)
+	if given := strings.TrimSpace(carried.Name); given != "" && !strings.EqualFold(given, fileName) {
+		return time.Time{}, "", "the name is not the account's"
+	}
+	return madeAt, fileName, ""
+}
+
+// devyreCarryNamed is a body naming a credential and its long-lived token by when it was made.
+type devyreCarryNamed struct {
+	Name   string `json:"name"`
+	MadeAt string `json:"made_at"`
+}
+
+// DevyreCarryRelease handles POST /v8/management/credentials/carry/release: a long-lived token a
+// newer one replaced here (made at made_at), which the credential named holds for the account's
+// other computers, serves on none of them any more. It is ended as any replaced token is, once ten
+// minutes from its replacement have passed (requests sent with it here finish first), at the quota
+// observer's next tick. Answers `released`, how many were.
+func (h *Handler) DevyreCarryRelease(c *gin.Context) {
+	if h == nil || h.authManager == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
+		return
+	}
+	var body devyreCarryNamed
+	if errBind := c.ShouldBindJSON(&body); errBind != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid release"})
+		return
+	}
+	madeAt, errMade := time.Parse(time.RFC3339Nano, strings.TrimSpace(body.MadeAt))
+	if errMade != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid made_at"})
+		return
+	}
+	auth := h.findAuthForDelete(strings.TrimSpace(body.Name))
+	if auth == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "auth credential not found"})
+		return
+	}
+	now := time.Now()
+	tokens := devyreReplacedTokensOf(auth)
+	released := 0
+	for i := range tokens {
+		token := &tokens[i]
+		at, errAt := time.Parse(time.RFC3339Nano, token.MadeAt)
+		if !token.Held || errAt != nil || !coreauth.SameMadeAt(at, madeAt) {
+			continue
+		}
+		due := now
+		if replaced, errReplaced := time.Parse(time.RFC3339, token.ReplacedAt); errReplaced == nil && replaced.Add(devyreReplacedTokenGrace).After(now) {
+			due = replaced.Add(devyreReplacedTokenGrace)
+		}
+		token.Held = false
+		token.DueAt = due.UTC().Format(time.RFC3339)
+		released++
+	}
+	if released > 0 {
+		updated := auth.Clone()
+		metadata := make(map[string]any, len(updated.Metadata))
+		for key, value := range updated.Metadata {
+			metadata[key] = value
+		}
+		devyreSetReplacedTokens(metadata, tokens)
+		updated.Metadata = metadata
+		if _, errUpdate := h.authManager.Update(c.Request.Context(), updated); errUpdate != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to keep the release"})
+			return
+		}
+		log.WithFields(log.Fields{"auth_index": auth.SignInIndex(), "released": released}).
+			Info("claude long-lived token: a replaced token serves on no computer of the account any more; ended once due")
+	}
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "released": released})
+}
+
+// devyreCarryRefusedRequest is the body of POST /v8/management/credentials/carry/refused.
+type devyreCarryRefusedRequest struct {
+	devyreCarryNamed
+	// Refusal is what another computer holding the same token found: `revoked` or `ended` (the API
+	// ended it: revoked, or past its end), or `terms` (Claude refuses its account until the updated
+	// terms are accepted).
+	Refusal string `json:"refusal"`
+	// Since is since when it found it so.
+	Since  string `json:"since"`
+	Answer string `json:"answer,omitempty"`
+}
+
+// DevyreCarryRefused handles POST /v8/management/credentials/carry/refused: what another computer
+// holding the same long-lived token (made at made_at) found of it, which is the token's here too:
+// ended (`revoked`, `ended`: its sign-in ends here, and nothing sends it again) or held for its
+// account's terms (`terms`: held as a refusal here holds it, unless a request on it worked here
+// since then). Answers `status` "ended", "held" or "kept" (nothing changed: ended or held already,
+// or it worked since); 409 `another_token` where the credential holds another token.
+func (h *Handler) DevyreCarryRefused(c *gin.Context) {
+	if h == nil || h.authManager == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
+		return
+	}
+	var body devyreCarryRefusedRequest
+	if errBind := c.ShouldBindJSON(&body); errBind != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid refusal"})
+		return
+	}
+	madeAt, errMade := time.Parse(time.RFC3339Nano, strings.TrimSpace(body.MadeAt))
+	since, errSince := time.Parse(time.RFC3339Nano, strings.TrimSpace(body.Since))
+	if errMade != nil || errSince != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid times"})
+		return
+	}
+	auth := h.findAuthForDelete(strings.TrimSpace(body.Name))
+	if auth == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "auth credential not found"})
+		return
+	}
+	now := time.Now()
+	ctx := c.Request.Context()
+	var changed bool
+	var errRefused error
+	switch body.Refusal {
+	case "revoked":
+		changed, errRefused = h.authManager.DevyreEndCarried(ctx, auth.ID, madeAt, tokenrefresh.KindRevoked, body.Answer, now)
+	case "ended":
+		changed, errRefused = h.authManager.DevyreEndCarried(ctx, auth.ID, madeAt, tokenrefresh.KindEnded, body.Answer, now)
+	case "terms":
+		changed, errRefused = h.authManager.DevyreHoldTermsFrom(ctx, auth.ID, madeAt, since, now)
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid refusal"})
+		return
+	}
+	if errRefused != nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "another_token"})
+		return
+	}
+	status := "kept"
+	if changed && body.Refusal == "terms" {
+		status = "held"
+	} else if changed {
+		status = "ended"
+	}
+	c.JSON(http.StatusOK, gin.H{"status": status})
+}

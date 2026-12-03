@@ -5,7 +5,9 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/authdir"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/authseal"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -16,6 +18,11 @@ import (
 func devyreFolderSaid(answer gin.H, v8 bool) gin.H {
 	if v8 && authdir.Unheld() {
 		answer["auth_folder_unlocked"] = true
+	}
+	// devyre: its token files are sealed at rest (`-auth-files-key-stdin`, internal/authseal): a
+	// supervising app carries long-lived tokens only to and from such a router (devyre_carry.go).
+	if v8 && authseal.Enabled() {
+		answer["auth_files_sealed"] = true
 	}
 	return answer
 }
@@ -48,7 +55,9 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //   - `access_expires_at`: when its access token runs out, and `renews`: whether the router
 //     renews it by itself (coreauth.RenewsAccessToken);
 //   - `long_lived`: a long-lived token (coreauth.LongLived), which nothing renews and whose
-//     sign-in ends when it does: its `ends_at` is its `access_expires_at`; `inference_only`: a
+//     sign-in ends when it does: its `ends_at` is its `access_expires_at`, and `made_at`, when it
+//     was made, its name among the computers it is carried to; `carried_in`: a token another
+//     computer's sign-in made, carried here (devyre_carry.go); `inference_only`: a
 //     token whose scope reaches inference alone (coreauth.InferenceOnly), whose usage, profile and
 //     settings nothing asks; `profile_plan`: what its one profile lookup said of the plan;
 //     `long_lived_refused`: a sign-in that asked for a long-lived token and went on as a
@@ -75,6 +84,13 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	}
 	if coreauth.LongLived(auth) {
 		signIn["long_lived"] = true
+		// When it was made: the token's name among the computers it is carried to (devyre_carry.go).
+		if madeAt, ok := coreauth.LongLivedMadeAt(auth); ok {
+			signIn["made_at"] = claude.SignedInAtText(madeAt)
+		}
+	}
+	if coreauth.CarriedIn(auth) {
+		signIn["carried_in"] = true
 	}
 	if coreauth.InferenceOnly(auth) {
 		signIn["inference_only"] = true
@@ -94,6 +110,17 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	}
 	if left, ok := devyreReplacedTokenLeftAt(auth); ok && time.Since(left) < devyreReplacedTokenLeftFor {
 		entry["replaced_token_left"] = left.UTC()
+	}
+	// The long-lived tokens a newer one replaced that wait for no computer of the account to serve
+	// with them any more, by when each was made (devyre_carry.go DevyreCarryRelease).
+	held := []string{}
+	for _, token := range devyreReplacedTokensOf(auth) {
+		if token.Held && token.MadeAt != "" {
+			held = append(held, token.MadeAt)
+		}
+	}
+	if len(held) > 0 {
+		entry["replaced_held"] = held
 	}
 	if since, until := coreauth.TermsHeldSince(auth); !since.IsZero() {
 		held := gin.H{"since": since.UTC()}

@@ -218,6 +218,9 @@ type longLivedState struct {
 	termsNextTry  time.Time
 	termsModel    string
 	headersLogged bool
+	// worked is when a request on it last worked: a terms refusal another computer found before it
+	// holds nothing here (devyre_carry.go DevyreHoldTermsFrom).
+	worked time.Time
 }
 
 // termsHold is how long an inference-only token Claude refused for its updated terms is held
@@ -289,6 +292,7 @@ func devyreAfterResult(auth *Auth, result Result, headers http.Header, now time.
 		return false
 	}
 	if result.Success {
+		auth.devyreLongLived.worked = now
 		if !auth.devyreLongLived.headersLogged {
 			auth.devyreLongLived.headersLogged = true
 			came := false

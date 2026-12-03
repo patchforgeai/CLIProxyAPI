@@ -75,6 +75,15 @@ type ClaudeTokenStorage struct {
 	// one (devyre: devyre_long_lived.go): kept with this sign-in alone, which its listing says.
 	LongLivedRefused *LongLivedRefusal `json:"long_lived_refused,omitempty"`
 
+	// SignedInAt is when the sign-in was made (RFC 3339): a long-lived token's name among the
+	// computers its supervising app carries it to, kept as the computer that made it has it
+	// (devyre: management devyre_carry.go).
+	SignedInAt string `json:"signed_in_at,omitempty"`
+
+	// CarriedIn marks a token another computer's sign-in made, carried here (devyre:
+	// management devyre_carry.go): one the person never signed in on this computer.
+	CarriedIn bool `json:"carried_in,omitempty"`
+
 	// Metadata holds arbitrary key-value pairs injected via hooks.
 	// It is not exported to JSON directly to allow flattening during serialization.
 	Metadata map[string]any `json:"-"`

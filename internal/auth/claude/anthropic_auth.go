@@ -353,6 +353,9 @@ func (o *ClaudeAuth) exchangeCodeForTokens(ctx context.Context, code, state stri
 		OrganizationUUID: tokenResp.Organization.UUID,
 		OrganizationName: tokenResp.Organization.Name,
 		Expire:           answeredAt.Add(time.Duration(tokenResp.ExpiresIn) * time.Second).Format(time.RFC3339),
+		// devyre: when this sign-in was made, its long-lived token's name among the computers
+		// it is carried to (management devyre_carry.go).
+		SignedInAt: SignedInAtText(answeredAt),
 	}
 	// devyre: a new sign-in's end is the one its answer gives, never one kept from before.
 	if ends, ok := tokenrefresh.SignInEnd(answeredAt, tokenResp.RefreshTokenExpiresIn); ok {
@@ -539,6 +542,7 @@ func (o *ClaudeAuth) CreateTokenStorage(bundle *ClaudeAuthBundle) *ClaudeTokenSt
 		ProfilePlan:     bundle.TokenData.ProfilePlan,
 
 		LongLivedRefused: bundle.TokenData.LongLivedRefused,
+		SignedInAt:       bundle.TokenData.SignedInAt,
 	}
 
 	return storage

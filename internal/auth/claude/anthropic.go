@@ -41,6 +41,9 @@ type ClaudeTokenData struct {
 	// LongLivedRefused is why a long-lived sign-in went on as a four-week one: Claude refused the
 	// long-lived token, or gave a short life (devyre_long_lived.go); nil otherwise.
 	LongLivedRefused *LongLivedRefusal `json:"long_lived_refused,omitempty"`
+	// SignedInAt is when the sign-in was made (RFC 3339, to the millisecond): a long-lived token's
+	// name among the computers it is carried to (management devyre_carry.go).
+	SignedInAt string `json:"signed_in_at,omitempty"`
 }
 
 // ClaudeAuthBundle aggregates authentication data after OAuth flow completion
