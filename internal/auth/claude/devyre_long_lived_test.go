@@ -156,11 +156,11 @@ func TestDevyreALongLivedTokenIsRevokedAsClaudeCodeRevokesAndProvedEnded(t *test
 		t.Fatalf("unexpected %s %s", req.Method, req.URL)
 		return nil, nil
 	})}}
-	revoke := func(grant string) bool {
+	revoke := func(grant string) RevokeOutcome {
 		asked, proofs = nil, nil
 		return auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", grant)
 	}
-	if !revoke("devyre-test-grant") {
+	if revoke("devyre-test-grant") != RevokeEnded {
 		t.Fatal("a token taken before its grant's revocation and refused after it reads as not ended")
 	}
 	want := `{"token":"devyre-test-grant","token_type_hint":"refresh_token","client_id":"` + ClientID + `"}`
@@ -172,27 +172,47 @@ func TestDevyreALongLivedTokenIsRevokedAsClaudeCodeRevokesAndProvedEnded(t *test
 	}
 	// A 200 and a token that still works: left.
 	after = http.StatusOK
-	if revoke("devyre-test-grant") {
-		t.Fatal("a token that still works after its revocation reads as ended")
+	if revoke("devyre-test-grant") != RevokeLeft {
+		t.Fatal("a token that still works after its revocation reads as anything but left")
 	}
 	// A count refused while the token still works proves nothing: left.
 	before, after = http.StatusForbidden, http.StatusForbidden
-	if revoke("devyre-test-grant") {
-		t.Fatal("a token the count never took reads as ended")
+	if revoke("devyre-test-grant") != RevokeLeft {
+		t.Fatal("a token the count never took reads as anything but left")
 	}
 	// No 200 at all: left, and nothing asked with the token after.
 	before, after = http.StatusOK, http.StatusUnauthorized
-	if revoke("") {
-		t.Fatal("a refused revocation reads as ended")
+	if revoke("") != RevokeLeft {
+		t.Fatal("a refused revocation reads as anything but left")
 	}
 	if len(asked) != 1 || asked[0].hint != "access_token" || len(proofs) != 1 {
 		t.Fatalf("revocations %+v, proofs %v; want the token's revocation alone, asked with it before", asked, proofs)
 	}
+	// The carry's second attack: no answer, or one that passes, is no answer to go by. Asked again
+	// later, never left for it.
 	offline := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("no network")
 	})}}
-	if offline.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", "devyre-test-grant") {
-		t.Fatal("no answer reads as ended")
+	if got := offline.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-long-lived", "devyre-test-grant"); got != RevokeUnanswered {
+		t.Fatalf("no answer reads as %v, want unanswered", got)
+	}
+	for _, passes := range []int{http.StatusTooManyRequests, http.StatusRequestTimeout, http.StatusBadGateway} {
+		// The revocations pass: unanswered.
+		answer["refresh_token"], answer["access_token"] = passes, passes
+		before, after = http.StatusOK, http.StatusUnauthorized
+		if got := revoke("devyre-test-grant"); got != RevokeUnanswered {
+			t.Fatalf("revocations answered %d read as %v, want unanswered", passes, got)
+		}
+		// Revoked, and the count before or after passes: nothing proved, asked again.
+		answer["refresh_token"], answer["access_token"] = http.StatusOK, http.StatusOK
+		before, after = passes, http.StatusUnauthorized
+		if got := revoke("devyre-test-grant"); got != RevokeUnanswered {
+			t.Fatalf("a count before answered %d reads as %v, want unanswered", passes, got)
+		}
+		before, after = http.StatusOK, passes
+		if got := revoke("devyre-test-grant"); got != RevokeUnanswered {
+			t.Fatalf("a count after answered %d reads as %v, want unanswered", passes, got)
+		}
 	}
 }
 
@@ -500,15 +520,15 @@ func TestDevyreATokenAlreadyRevokedReadsAsEnded(t *testing.T) {
 		t.Fatalf("unexpected %s %s", req.Method, req.URL)
 		return nil, nil
 	})}}
-	if !auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-carried", "devyre-test-grant") {
-		t.Fatal("a token the API says was revoked reads as left")
+	if auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-carried", "devyre-test-grant") != RevokeEnded {
+		t.Fatal("a token the API says was revoked reads as anything but ended")
 	}
 	if revocations != 2 {
 		t.Fatalf("%d revocations, want the grant's and the token's all the same", revocations)
 	}
 	words = `{"type":"error","error":{"type":"authentication_error","message":"OAuth access token is invalid"}}`
-	if auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-carried", "") {
-		t.Fatal("a refusal in other words reads as ended")
+	if auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-carried", "") != RevokeLeft {
+		t.Fatal("a refusal in other words reads as anything but left")
 	}
 }
 
@@ -537,5 +557,46 @@ func TestDevyreASignInKeepsWhenItWasMade(t *testing.T) {
 	}
 	if SignedInAtText(time.Date(2026, 12, 2, 9, 30, 0, 123456789, time.FixedZone("x", 3600))) != "2026-12-02T08:30:00.123Z" {
 		t.Fatal("a sign-in's time is not kept in UTC to the millisecond")
+	}
+}
+
+// The carry's second attack (its probe of the check): only a 200 proves a carried token works. A
+// 429, Anthropic's own or an HTML one from its edge before the token is looked at, a 408, a 5xx, a
+// refusal of the account for its terms and no answer each prove nothing, and are never read as an
+// ended token either; a 401 in the words of an ended token is, as what.
+func TestDevyreOnlyA200ProvesACarriedTokenWorks(t *testing.T) {
+	answer := func(status int, body string) *ClaudeAuth {
+		return &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.String() != CountTokensURL {
+				t.Fatalf("unexpected %s %s", req.Method, req.URL)
+			}
+			if status == 0 {
+				return nil, errors.New("no network")
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header), Request: req}, nil
+		})}}
+	}
+	if status, ended := answer(http.StatusOK, `{"input_tokens":8}`).CheckLongLivedToken(context.Background(), "devyre-test-carried"); status != http.StatusOK || ended != "" {
+		t.Fatalf("a 200 read as %d %q", status, ended)
+	}
+	for _, each := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusTooManyRequests, `{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}`},
+		{http.StatusTooManyRequests, `<html><body>429 Too Many Requests</body></html>`},
+		{http.StatusRequestTimeout, `{}`},
+		{http.StatusServiceUnavailable, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`},
+		{http.StatusForbidden, `{"type":"error","error":{"type":"permission_error","message":"We've updated our consumer terms. Please accept them in claude.ai to continue."}}`},
+		{0, ``},
+	} {
+		status, ended := answer(each.status, each.body).CheckLongLivedToken(context.Background(), "devyre-test-carried")
+		if status == http.StatusOK || ended != "" {
+			t.Errorf("%d %.30q read as %d %q: want no proof either way", each.status, each.body, status, ended)
+		}
+	}
+	revoked := `{"type":"error","error":{"type":"authentication_error","message":"OAuth token has been revoked. Please obtain a new token."}}`
+	if status, ended := answer(http.StatusUnauthorized, revoked).CheckLongLivedToken(context.Background(), "devyre-test-carried"); status != http.StatusUnauthorized || ended != tokenrefresh.KindRevoked {
+		t.Fatalf("a revoked token read as %d %q", status, ended)
 	}
 }

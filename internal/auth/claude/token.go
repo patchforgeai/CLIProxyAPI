@@ -84,6 +84,9 @@ type ClaudeTokenStorage struct {
 	// management devyre_carry.go): one the person never signed in on this computer.
 	CarriedIn bool `json:"carried_in,omitempty"`
 
+	// CarriedFor is the cloud account it was carried here under (devyre: coreauth.CarriedFor).
+	CarriedFor []string `json:"carried_for,omitempty"`
+
 	// Metadata holds arbitrary key-value pairs injected via hooks.
 	// It is not exported to JSON directly to allow flattening during serialization.
 	Metadata map[string]any `json:"-"`

@@ -111,9 +111,9 @@ func TestDevyreRemovingALongLivedTokenEndsIt(t *testing.T) {
 	var asked []*devyreLongLivedToken
 	said := true
 	previous := devyreRevokeLongLived
-	devyreRevokeLongLived = func(_ context.Context, _ *Handler, token *devyreLongLivedToken) bool {
+	devyreRevokeLongLived = func(_ context.Context, _ *Handler, token *devyreLongLivedToken) claude.RevokeOutcome {
 		asked = append(asked, token)
-		return said
+		return devyreSaid(said)
 	}
 	t.Cleanup(func() { devyreRevokeLongLived = previous })
 
@@ -181,9 +181,9 @@ func TestDevyreASignInEndsTheLongLivedTokenItReplaces(t *testing.T) {
 	var asked []string
 	said := true
 	previous := devyreRevokeLongLived
-	devyreRevokeLongLived = func(_ context.Context, _ *Handler, token *devyreLongLivedToken) bool {
+	devyreRevokeLongLived = func(_ context.Context, _ *Handler, token *devyreLongLivedToken) claude.RevokeOutcome {
 		asked = append(asked, token.accessToken+" "+token.revocationToken)
-		return said
+		return devyreSaid(said)
 	}
 	t.Cleanup(func() { devyreRevokeLongLived = previous })
 	authDir := t.TempDir()
@@ -198,7 +198,7 @@ func TestDevyreASignInEndsTheLongLivedTokenItReplaces(t *testing.T) {
 		record := &coreauth.Auth{ID: name, Provider: "claude", FileName: name, Metadata: map[string]any{
 			"type": "claude", "access_token": token, coreauth.MetadataLongLived: true,
 		}}
-		h.devyreKeepReplacedTokens(record, name, token, now)
+		h.devyreKeepReplacedTokens(record, name, token, false, "", now)
 		return record
 	}
 	// The sign-in kept the very token: nothing to end.

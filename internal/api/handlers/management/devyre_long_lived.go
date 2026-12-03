@@ -54,10 +54,11 @@ func devyreLongLivedTokenFrom(auth *coreauth.Auth) *devyreLongLivedToken {
 	return token
 }
 
-// devyreEndLongLivedToken asks Anthropic to end token, and reports whether an answer said it did.
-func (h *Handler) devyreEndLongLivedToken(ctx context.Context, token *devyreLongLivedToken) bool {
+// devyreEndLongLivedToken asks Anthropic to end token, and reports what came of it: ended, left
+// (answered, nothing proved it ended) or unanswered (asked again later: devyreTryAgain).
+func (h *Handler) devyreEndLongLivedToken(ctx context.Context, token *devyreLongLivedToken) claude.RevokeOutcome {
 	if token == nil {
-		return false
+		return claude.RevokeLeft
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), devyreRevocationTimeout)
 	defer cancel()
@@ -66,7 +67,7 @@ func (h *Handler) devyreEndLongLivedToken(ctx context.Context, token *devyreLong
 
 // devyreRevokeLongLived sends a long-lived token's revocations; tests replace it, so that none
 // reaches Anthropic.
-var devyreRevokeLongLived = func(ctx context.Context, h *Handler, token *devyreLongLivedToken) bool {
+var devyreRevokeLongLived = func(ctx context.Context, h *Handler, token *devyreLongLivedToken) claude.RevokeOutcome {
 	service := claude.NewClaudeAuthWithProxyURL(h.cfg, token.proxyURL)
 	return service.RevokeLongLivedToken(ctx, token.index, token.accessToken, token.revocationToken)
 }
@@ -75,6 +76,30 @@ var devyreRevokeLongLived = func(ctx context.Context, h *Handler, token *devyreL
 // requests already sent with it finish first, a long turn's stream among them, and a late answer
 // about it is never the new token's anyway (the request's result names the token it carried).
 var devyreReplacedTokenGrace = 10 * time.Minute
+
+// devyreRetryWaits is how long a token whose end got no answer waits before it is asked again, by
+// how many times it was asked: the last one on, until devyreUnansweredFor passed since the first.
+var devyreRetryWaits = []time.Duration{5 * time.Minute, 15 * time.Minute, time.Hour, 3 * time.Hour, 6 * time.Hour}
+
+// devyreUnansweredFor is how long a token's end is asked again while no answer comes (a computer
+// offline over a long weekend among them), past which it is left, and said so, as a token whose
+// end an answer did not prove is.
+const devyreUnansweredFor = 7 * 24 * time.Hour
+
+// devyreTryAgain is when a token whose end got no answer, asked tries times before since triedSince
+// (empty for its first), is asked again, and since when it is tried; false once it was tried
+// devyreUnansweredFor: it is left then.
+func devyreTryAgain(tries int, triedSince string, now time.Time) (string, string, bool) {
+	since, errSince := time.Parse(time.RFC3339, triedSince)
+	if errSince != nil {
+		since = now
+	}
+	if now.Sub(since) >= devyreUnansweredFor {
+		return "", "", false
+	}
+	wait := devyreRetryWaits[min(tries, len(devyreRetryWaits)-1)]
+	return now.Add(wait).UTC().Format(time.RFC3339), since.UTC().Format(time.RFC3339), true
+}
 
 // devyreReplacedTokenLeftFor is how long a replaced token whose revocation could not be proved is
 // listed (`replaced_token_left`), as Anvil keeps a removal's.
@@ -89,6 +114,9 @@ type devyreReplacedToken struct {
 	DueAt           string `json:"due_at"`
 	MadeAt          string `json:"made_at,omitempty"`
 	ReplacedAt      string `json:"replaced_at,omitempty"`
+	// Tries is how many times its end got no answer, since TriedSince (devyreTryAgain).
+	Tries      int    `json:"tries,omitempty"`
+	TriedSince string `json:"tried_since,omitempty"`
 }
 
 // devyreReplacedTokensOf reads the replaced tokens auth's file keeps.
@@ -131,6 +159,9 @@ func devyreSetReplacedTokens(metadata map[string]any, tokens []devyreReplacedTok
 		if token.ReplacedAt != "" {
 			entry["replaced_at"] = token.ReplacedAt
 		}
+		if token.Tries > 0 {
+			entry["tries"], entry["tried_since"] = token.Tries, token.TriedSince
+		}
 		entries = append(entries, entry)
 	}
 	metadata[coreauth.MetadataReplacedTokens] = entries
@@ -140,12 +171,17 @@ func devyreSetReplacedTokens(metadata map[string]any, tokens []devyreReplacedTok
 // here, or carried here: devyre_carry.go), the long-lived token it replaces, unless it kept that
 // very token, with those the sign-in before had yet to end: saved with the new sign-in, so a router
 // that stops before they are due ends them at its next start (devyreSettleReplacedTokens), where
-// until 2026-12-02 a timer in memory alone ended them and a stop left them to their year. One that
-// may serve on another computer of the account (coreauth.SharedLongLived: carried here, or given
-// out from here) is held for them in the ledger instead (devyre_held_tokens.go), until the
-// supervising app releases it or the backstop; any other is due devyreReplacedTokenGrace from now.
-// Where the ledger cannot keep it, it stays in the file, due at the backstop: never ended early.
-func (h *Handler) devyreKeepReplacedTokens(record *coreauth.Auth, name, newAccessToken string, now time.Time) {
+// until 2026-12-02 a timer in memory alone ended them and a stop left them to their year. One a
+// token carried here replaces, and one that may serve on another computer of the account
+// (coreauth.SharedLongLived: carried here, or given out from here), is held in the ledger instead
+// (devyre_held_tokens.go), tagged with the accounts it may serve under (carriedFor, the account a
+// carry was made under, with those its file was shared under: coreauth.CarriedFor), until the
+// supervising app releases it or the backstop: a carried token never proved it serves here, and
+// the one it replaced is ended only once it has (the carry's second attack: an own token was ended
+// ten minutes after a carried one replaced it, served or not). Any other, a sign-in's here, is due
+// devyreReplacedTokenGrace from now. Where the ledger cannot keep it, or cannot name it (its making
+// unknown), it stays in the file, due at the backstop: never ended early.
+func (h *Handler) devyreKeepReplacedTokens(record *coreauth.Auth, name, newAccessToken string, carried bool, carriedFor string, now time.Time) {
 	if h == nil || h.authManager == nil || record == nil {
 		return
 	}
@@ -162,15 +198,21 @@ func (h *Handler) devyreKeepReplacedTokens(record *coreauth.Auth, name, newAcces
 			ReplacedAt:      now.UTC().Format(time.RFC3339),
 		}
 		madeAt, known := coreauth.LongLivedMadeAt(existing)
+		held := carried || coreauth.SharedLongLived(existing)
+		var accounts []string
+		if carried {
+			accounts = []string{carriedFor}
+		}
 		switch {
-		case known && coreauth.SharedLongLived(existing) &&
-			h.devyreHeld().hold(devyreHeldOf(existing, replaced, claude.SignedInAtText(madeAt), false, now)):
-			log.WithField("auth_index", replaced.index).Info("claude long-lived token: the token a new sign-in replaced is held until no computer of the account serves with it")
+		case held && known && h.devyreHeld().hold(devyreHeldOf(existing, replaced, claude.SignedInAtText(madeAt), false, accounts, now)):
+			log.WithField("auth_index", replaced.index).Info("claude long-lived token: the token it replaced is held until the new one served here and no computer of the account serves with the old one")
 			token = devyreReplacedToken{}
-		case known && coreauth.SharedLongLived(existing):
-			token.MadeAt = claude.SignedInAtText(madeAt)
+		case held:
+			if known {
+				token.MadeAt = claude.SignedInAtText(madeAt)
+			}
 			token.DueAt = now.Add(devyreReplacedHeldFor).UTC().Format(time.RFC3339)
-			log.WithField("auth_index", replaced.index).Warn("claude long-lived token: the token a new sign-in replaced could not be held in the ledger; ended at the backstop")
+			log.WithField("auth_index", replaced.index).Warn("claude long-lived token: the token it replaced could not be held in the ledger; ended at the backstop")
 		default:
 			log.WithField("auth_index", replaced.index).Infof("claude long-lived token: the token a new sign-in replaced is ended in %s", devyreReplacedTokenGrace)
 		}
@@ -222,15 +264,23 @@ func (h *Handler) devyreSettleReplacedTokens(ctx context.Context, now time.Time)
 		}
 		left := false
 		for _, token := range due {
-			ended := h.devyreEndLongLivedToken(ctx, &devyreLongLivedToken{
+			outcome := h.devyreEndLongLivedToken(ctx, &devyreLongLivedToken{
 				index:           auth.SignInIndex(),
 				proxyURL:        auth.ProxyURL,
 				accessToken:     token.AccessToken,
 				revocationToken: token.RevocationToken,
 			})
-			log.WithFields(log.Fields{"auth_index": auth.SignInIndex(), "ended": ended}).
+			log.WithFields(log.Fields{"auth_index": auth.SignInIndex(), "outcome": int(outcome)}).
 				Info("claude long-lived token: the token a new sign-in replaced was asked to end")
-			left = left || !ended
+			if outcome == claude.RevokeUnanswered {
+				// No answer: asked again later, never let go for it.
+				if dueAt, since, again := devyreTryAgain(token.Tries, token.TriedSince, now); again {
+					token.DueAt, token.TriedSince, token.Tries = dueAt, since, token.Tries+1
+					later = append(later, token)
+					continue
+				}
+			}
+			left = left || outcome != claude.RevokeEnded
 		}
 		current, ok := h.authManager.GetByID(auth.ID)
 		if !ok || current == nil {
@@ -270,18 +320,16 @@ func devyreReplacedTokenLeftAt(auth *coreauth.Auth) (time.Time, bool) {
 type devyreDeleteMode int
 
 const (
-	// devyreDeleteEnds ends the file's token, and the replaced ones it kept to end.
+	// devyreDeleteEnds ends the file's token, and the replaced ones it kept to end: its account
+	// removed from every computer, or from a router that carries none. The ledger's tokens of the
+	// credential are ended by the supervising app's release, once no computer serves with them.
 	devyreDeleteEnds devyreDeleteMode = iota
-	// devyreDeleteEndsHeld ends those, and every one the ledger holds of the credential: its
-	// account removed from every computer (`end_held`).
-	devyreDeleteEndsHeld
 	// devyreDeleteHolds holds the file's token in the ledger where another computer of the account
-	// may serve with it (coreauth.SharedLongLived), ending it otherwise: its account removed here
-	// alone (`hold_token`). The supervising app releases it once no computer serves with it.
+	// may serve with it (coreauth.SharedLongLived), ending it at once otherwise: its account
+	// removed here alone, or this computer leaving the account (`hold_token`; `keep_token`, which
+	// until 2026-12-03 left a carried token at Anthropic unrecorded). The supervising app releases
+	// it once no computer serves with it.
 	devyreDeleteHolds
-	// devyreDeleteKeeps keeps the file's token at Anthropic, neither ended nor held: the account's
-	// other computers serve with it, and this one leaves the account (`keep_token`).
-	devyreDeleteKeeps
 )
 
 // devyreDeleteModeOf is the mode a DELETE credentials request asks for.
@@ -290,26 +338,20 @@ func devyreDeleteModeOf(c *gin.Context) devyreDeleteMode {
 		value := strings.TrimSpace(c.Query(key))
 		return value == "1" || value == "true"
 	}
-	switch {
-	case set("keep_token"):
-		return devyreDeleteKeeps
-	case set("hold_token"):
+	if set("hold_token") || set("keep_token") {
 		return devyreDeleteHolds
-	case set("end_held"):
-		return devyreDeleteEndsHeld
-	default:
-		return devyreDeleteEnds
 	}
+	return devyreDeleteEnds
 }
 
 // devyreDeleteAuthFileByName is deleteAuthFileByName, which also does with the long-lived tokens
 // the file held as mode says: ended once it is gone (and the replaced ones it kept to end, a
 // removal within ten minutes of a renewal: the attack's third round, they went with the file,
-// still working, with no word), held in the ledger, or kept. Every replaced token the file kept to
-// end is ended, at once or from the ledger once due: none goes with the file unended (the carry's
-// first attack, m2). The ledger's tokens of the credential are ended only by a removal from every
-// computer: never by one here (its M2). said is "ended" where an answer said each ended, "left"
-// where one did not, "held" or "kept", and empty for a file that held no long-lived token.
+// still working, with no word), or held in the ledger. Every replaced token the file kept to end
+// is ended, at once or from the ledger once due: none goes with the file unended (the carry's
+// first attack, m2). No removal ends a token the ledger holds: never one here (its M2). said is
+// "ended" where an answer said each ended, "left" where one did not, "held", and empty for a file
+// that held no long-lived token.
 func (h *Handler) devyreDeleteAuthFileByName(ctx context.Context, name string, mode devyreDeleteMode) (deleted string, status int, said string, err error) {
 	var tokens []*devyreLongLivedToken
 	var held []devyreHeldToken
@@ -320,16 +362,14 @@ func (h *Handler) devyreDeleteAuthFileByName(ctx context.Context, name string, m
 		madeAt, known := coreauth.LongLivedMadeAt(target)
 		switch {
 		case current == nil:
-		case mode == devyreDeleteKeeps:
-			said = "kept"
 		case mode == devyreDeleteHolds && known && coreauth.SharedLongLived(target):
-			held = append(held, devyreHeldOf(target, current, claude.SignedInAtText(madeAt), true, now))
+			held = append(held, devyreHeldOf(target, current, claude.SignedInAtText(madeAt), true, nil, now))
 			said = "held"
 		default:
 			tokens = append(tokens, current)
 		}
 		for _, replaced := range devyreReplacedTokensOf(target) {
-			if mode == devyreDeleteHolds || mode == devyreDeleteKeeps {
+			if mode == devyreDeleteHolds {
 				held = append(held, devyreDueOf(target, replaced, now))
 				continue
 			}
@@ -348,18 +388,8 @@ func (h *Handler) devyreDeleteAuthFileByName(ctx context.Context, name string, m
 	deleted, status, err = h.deleteAuthFileByName(ctx, name)
 	if err != nil {
 		// Still in the file that stays: never held beside it, where a release would end it.
-		ledger.settled(held, nil, now)
+		ledger.settled(held, nil, nil, now)
 		return deleted, status, "", err
-	}
-	if mode == devyreDeleteEndsHeld && target != nil {
-		for _, each := range ledger.take(target.ID) {
-			tokens = append(tokens, &devyreLongLivedToken{
-				index:           each.Index,
-				proxyURL:        each.ProxyURL,
-				accessToken:     each.AccessToken,
-				revocationToken: each.RevocationToken,
-			})
-		}
 	}
 	if len(tokens) == 0 {
 		return deleted, status, said, nil
@@ -367,7 +397,7 @@ func (h *Handler) devyreDeleteAuthFileByName(ctx context.Context, name string, m
 	// Ended only where every one of them was: any left makes the answer "left".
 	said = "ended"
 	for _, token := range tokens {
-		if !h.devyreEndLongLivedToken(ctx, token) {
+		if h.devyreEndLongLivedToken(ctx, token) != claude.RevokeEnded {
 			said = "left"
 		}
 	}
@@ -376,8 +406,8 @@ func (h *Handler) devyreDeleteAuthFileByName(ctx context.Context, name string, m
 
 // devyreLongLivedAnswer is what a deletion's answer says of the long-lived token it held:
 // `long_lived_token` "ended" (an answer said so), "left" (none did: it lives on until it is ended
-// on claude.ai, or its year passes), "held" (held for the account's other computers) or "kept"
-// (theirs: neither ended nor held); nothing for any other credential.
+// on claude.ai, or its year passes) or "held" (held for the account's other computers); nothing
+// for any other credential.
 func devyreLongLivedAnswer(answer gin.H, said string) gin.H {
 	if said != "" {
 		answer["long_lived_token"] = said

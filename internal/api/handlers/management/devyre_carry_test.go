@@ -27,20 +27,20 @@ import (
 func init() {
 	// No test reaches Anthropic: a carried token checks out as working unless a test says otherwise
 	// (devyreCarryChecks).
-	devyreCheckCarriedToken = func(context.Context, *Handler, string, string) (int, bool, tokenrefresh.Kind) {
-		return http.StatusOK, true, ""
+	devyreCheckCarriedToken = func(context.Context, *Handler, string, string) (int, tokenrefresh.Kind) {
+		return http.StatusOK, ""
 	}
 }
 
-// devyreCarryChecks has every carried token's check answer status, works and ended, and counts
-// the checks made.
-func devyreCarryChecks(t *testing.T, status int, works bool, ended tokenrefresh.Kind) *int {
+// devyreCarryChecks has every carried token's check answer status and ended, and counts the
+// checks made.
+func devyreCarryChecks(t *testing.T, status int, ended tokenrefresh.Kind) *int {
 	t.Helper()
 	checks := 0
 	previous := devyreCheckCarriedToken
-	devyreCheckCarriedToken = func(context.Context, *Handler, string, string) (int, bool, tokenrefresh.Kind) {
+	devyreCheckCarriedToken = func(context.Context, *Handler, string, string) (int, tokenrefresh.Kind) {
 		checks++
-		return status, works, ended
+		return status, ended
 	}
 	t.Cleanup(func() { devyreCheckCarriedToken = previous })
 	return &checks
@@ -150,9 +150,9 @@ func TestDevyreACarriedTokenIsKeptAndTheNewerSignInWins(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 	var ended []string
 	previous := devyreRevokeLongLived
-	devyreRevokeLongLived = func(_ context.Context, _ *Handler, token *devyreLongLivedToken) bool {
+	devyreRevokeLongLived = func(_ context.Context, _ *Handler, token *devyreLongLivedToken) claude.RevokeOutcome {
 		ended = append(ended, token.accessToken)
-		return true
+		return claude.RevokeEnded
 	}
 	t.Cleanup(func() { devyreRevokeLongLived = previous })
 
@@ -231,7 +231,7 @@ func TestDevyreACarriedTokenIsKeptAndTheNewerSignInWins(t *testing.T) {
 	}
 	// A newer one replaces it, checked once with the API first; the one it replaces, carried here, is
 	// held for the other computers in the ledger, outside the file.
-	checks := devyreCarryChecks(t, http.StatusOK, true, "")
+	checks := devyreCarryChecks(t, http.StatusOK, "")
 	newer := made.Add(time.Hour)
 	if status, answer := carry("devyre-test-newer", newer, nil); status != http.StatusOK || answer["status"] != "carried" || *checks != 1 {
 		t.Fatalf("a newer token: %d %v after %d checks, want it checked once and kept", status, answer, *checks)
@@ -276,9 +276,9 @@ func TestDevyreACarriedTokenIsKeptAndTheNewerSignInWins(t *testing.T) {
 func TestDevyreAHeldTokenIsEndedAtTheBackstop(t *testing.T) {
 	var ended []string
 	previous := devyreRevokeLongLived
-	devyreRevokeLongLived = func(_ context.Context, _ *Handler, token *devyreLongLivedToken) bool {
+	devyreRevokeLongLived = func(_ context.Context, _ *Handler, token *devyreLongLivedToken) claude.RevokeOutcome {
 		ended = append(ended, token.accessToken)
-		return true
+		return claude.RevokeEnded
 	}
 	t.Cleanup(func() { devyreRevokeLongLived = previous })
 	authDir := t.TempDir()
@@ -290,7 +290,7 @@ func TestDevyreAHeldTokenIsEndedAtTheBackstop(t *testing.T) {
 	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, manager)
 	now := time.Now()
 	record := &coreauth.Auth{ID: name, Provider: "claude", FileName: name, Metadata: devyreCarryMetadata("devyre-test-new", now)}
-	h.devyreKeepReplacedTokens(record, name, "devyre-test-new", now)
+	h.devyreKeepReplacedTokens(record, name, "devyre-test-new", false, "", now)
 	if _, err := manager.Update(context.Background(), record); err != nil {
 		t.Fatal(err)
 	}
@@ -379,24 +379,26 @@ func TestDevyreWhatAnotherComputerFoundOfTheTokenReachesThisOne(t *testing.T) {
 	}
 }
 
-// A removal that keeps the token (it serves another computer of the account) asks nothing of
-// Anthropic.
+// A removal as this computer leaves the account (`keep_token`) of a token carried here, which
+// serves another computer of the account, asks nothing of Anthropic: the token is held, recorded.
 func TestDevyreARemovalThatKeepsTheTokenEndsNothing(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "")
 	asked := 0
 	previous := devyreRevokeLongLived
-	devyreRevokeLongLived = func(context.Context, *Handler, *devyreLongLivedToken) bool {
+	devyreRevokeLongLived = func(context.Context, *Handler, *devyreLongLivedToken) claude.RevokeOutcome {
 		asked++
-		return true
+		return claude.RevokeEnded
 	}
 	t.Cleanup(func() { devyreRevokeLongLived = previous })
 	authDir := t.TempDir()
 	name := devyreCarryFileName()
-	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, devyreLongLivedFile(t, authDir, name, devyreCarryMetadata("devyre-test-carried", time.Now())))
+	carried := devyreCarryMetadata("devyre-test-carried", time.Now())
+	carried[coreauth.MetadataCarriedIn] = true
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, devyreLongLivedFile(t, authDir, name, carried))
 	h.tokenStore = &memoryAuthStore{}
 	status, answer := devyreCarryCall(t, h.DeleteAuthFile, http.MethodDelete, "/v8/management/credentials?keep_token=1&name="+url.QueryEscape(name), nil)
-	if status != http.StatusOK || answer["long_lived_token"] != "kept" || asked != 0 {
-		t.Fatalf("%d %v after %d revocations, want the file gone and the token kept", status, answer, asked)
+	if status != http.StatusOK || answer["long_lived_token"] != "held" || asked != 0 {
+		t.Fatalf("%d %v after %d revocations, want the file gone and the token held", status, answer, asked)
 	}
 	if _, still := h.authManager.GetByID(name); still {
 		t.Fatal("the credential is still held")

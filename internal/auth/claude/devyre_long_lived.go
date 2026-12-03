@@ -452,26 +452,53 @@ type revokeRequest struct {
 	ClientID      string `json:"client_id"`
 }
 
+// RevokeOutcome is what asking Claude to end a long-lived token came to (RevokeLongLivedToken).
+type RevokeOutcome int
+
+const (
+	// RevokeLeft: answered, and nothing proved it ended. It lives on until it is ended on
+	// claude.ai, or its year passes.
+	RevokeLeft RevokeOutcome = iota
+	// RevokeEnded: an answer proved it ended.
+	RevokeEnded
+	// RevokeUnanswered: an answer it needed never came, or came as a 429, a 408 or a 5xx: nothing
+	// is known of it, and it is asked again later (the carry's second attack: one failed attempt
+	// let a token go for good).
+	RevokeUnanswered
+)
+
+// passing reports whether a status is no answer to go by: none came (0), a 429, a 408 or a 5xx,
+// as answerKindOf reads them.
+func passing(status int) bool {
+	return status == 0 || answerKindOf(status, nil) == answerTemporary
+}
+
 // RevokeLongLivedToken asks Claude to end a long-lived token, as a removal of its account does:
 // its grant's refresh token where its answer gave one (what Claude Code's own sign-out sends, which
 // RFC 7009 has end the access tokens of that grant too), and the token itself. A 200 proves
 // nothing (RFC 7009 gives one for a token the server holds invalid, and maybe for one it does not
 // revoke at all), so it reports the token ended only when a count of a message's tokens, asked with
 // it just before, took it (200), and asked again after a 200 refuses it (401 or 403): one refused
-// while the token still works proves nothing either, and the token reads as left. Each answer's status is logged, never a token. Claude Code never revokes a
-// long-lived token itself: it points the person at claude.ai's settings for Claude Code (2.1.326
-// and later).
-func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessToken, revocationToken string) bool {
+// while the token still works proves nothing either, and the token reads as left. Where an answer
+// it needed did not come, or came as one that passes, it reports so (RevokeUnanswered), never as
+// left. Each answer's status is logged, never a token. Claude Code never revokes a long-lived
+// token itself: it points the person at claude.ai's settings for Claude Code (2.1.326 and later).
+func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessToken, revocationToken string) RevokeOutcome {
+	if accessToken == "" && revocationToken == "" {
+		return RevokeLeft
+	}
 	before, beforeEnded := 0, false
 	if accessToken != "" {
 		before, beforeEnded = o.tokenAnswerEnded(ctx, accessToken)
 	}
-	answered := false
-	if revocationToken != "" && o.revoke(ctx, account, revocationToken, "refresh_token") == http.StatusOK {
-		answered = true
-	}
-	if accessToken != "" && o.revoke(ctx, account, accessToken, "access_token") == http.StatusOK {
-		answered = true
+	answered, unanswered := false, true
+	for _, each := range []struct{ token, hint string }{{revocationToken, "refresh_token"}, {accessToken, "access_token"}} {
+		if each.token == "" {
+			continue
+		}
+		status := o.revoke(ctx, account, each.token, each.hint)
+		answered = answered || status == http.StatusOK
+		unanswered = unanswered && passing(status)
 	}
 	if beforeEnded {
 		// Ended already, in the API's own words (revoked or expired): another computer holding the
@@ -479,16 +506,29 @@ func (o *ClaudeAuth) RevokeLongLivedToken(ctx context.Context, account, accessTo
 		// as a refusal in other words does not (management devyre_carry.go).
 		log.WithFields(log.Fields{"auth_index": account, "before": before, "ended": true}).
 			Info("claude long-lived token: the API said it had ended before its revocation")
-		return true
+		return RevokeEnded
 	}
-	if !answered || accessToken == "" {
-		return false
+	if !answered {
+		if unanswered {
+			return RevokeUnanswered
+		}
+		return RevokeLeft
+	}
+	if accessToken == "" {
+		return RevokeLeft
 	}
 	status := o.tokenAnswer(ctx, accessToken)
 	ended := before == http.StatusOK && (status == http.StatusUnauthorized || status == http.StatusForbidden)
 	log.WithFields(log.Fields{"auth_index": account, "before": before, "status": status, "ended": ended}).
 		Info("claude long-lived token: asked with the token before and after its revocation")
-	return ended
+	switch {
+	case ended:
+		return RevokeEnded
+	case passing(before) || passing(status):
+		return RevokeUnanswered
+	default:
+		return RevokeLeft
+	}
 }
 
 // tokenAnswer asks for a count of a message's tokens with token, as Claude Code asks it, and
@@ -512,26 +552,22 @@ func (o *ClaudeAuth) tokenAnswerEnded(ctx context.Context, token string) (int, b
 // CheckLongLivedToken asks once whether the API takes token, a long-lived token another computer
 // of the account carried here, before it replaces one that serves (management devyre_carry.go): a
 // count of a message's tokens, as RevokeLongLivedToken asks, never an inference. It reports the
-// answer's status (0 for none); whether the token works: a 200, a 429 (the API took the token
-// before it counted the limit), or Claude's refusal of the account for its terms, which is the
-// account's and not the token's; and where a refusal's words say the token ended for good, as what
+// answer's status (0 for none), of which only a 200 proves the token works: a 429 can come from
+// Anthropic's edge before the token is looked at, and a refusal of the account for its terms says
+// nothing of the token (the carry's second attack: a 429 read as working replaced every working
+// token with a revoked one). And where a refusal's words say the token ended for good, as what
 // (tokenrefresh.KindRevoked or KindEnded), empty otherwise. Never the token in a log line.
-func (o *ClaudeAuth) CheckLongLivedToken(ctx context.Context, token string) (status int, works bool, ended tokenrefresh.Kind) {
+func (o *ClaudeAuth) CheckLongLivedToken(ctx context.Context, token string) (status int, ended tokenrefresh.Kind) {
 	status, words := o.tokenAnswerRead(ctx, token)
-	switch {
-	case status == http.StatusOK || status == http.StatusTooManyRequests:
-		return status, true, ""
-	case coreauth.ClaudeTermsRefusal(status, words):
-		return status, true, ""
-	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		if kind, ok := coreauth.LongLivedEndedWords(words); ok {
 			if kind != tokenrefresh.KindRevoked {
 				kind = tokenrefresh.KindEnded
 			}
-			return status, false, kind
+			return status, kind
 		}
 	}
-	return status, false, ""
+	return status, ""
 }
 
 // tokenAnswerRead asks for a count of a message's tokens with token, as Claude Code asks it, and

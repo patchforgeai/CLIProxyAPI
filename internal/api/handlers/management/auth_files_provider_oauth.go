@@ -241,7 +241,7 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 		}
 		// devyre: a long-lived token this sign-in replaces is kept in its file and ended once due
 		// (devyre_long_lived.go).
-		h.devyreKeepReplacedTokens(record, fileName, tokenStorage.AccessToken, time.Now())
+		h.devyreKeepReplacedTokens(record, fileName, tokenStorage.AccessToken, false, "", time.Now())
 		savedPath, errSave := h.saveTokenRecord(ctx, record)
 		if errSave != nil {
 			log.Errorf("Failed to save authentication tokens: %v", errSave)

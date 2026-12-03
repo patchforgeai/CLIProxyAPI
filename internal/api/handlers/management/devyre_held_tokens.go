@@ -3,21 +3,25 @@ package management
 // devyre: the long-lived Claude tokens this router holds for the account's other computers
 // (devyre/README.md, "A long-lived token on every computer"). A token that may serve on another
 // computer of the account (carried here, or given out from here: coreauth.SharedLongLived) is held
-// when a newer one replaces it here (devyreKeepReplacedTokens), or when its account is removed here
-// alone while another computer may still serve with it (DELETE credentials `hold_token`). It is
-// held in a ledger of its own in the auth folder, sealed as the token files are, which outlives
-// the token file: no removal of the account here ends a token another computer serves with (the
-// attack on the carry's first round, M2), and no removal lets one go unended (its m1 and m2). Only
-// the supervising app's release ends one (DevyreCarryRelease: no computer of the account serves
-// with it any more), a removal from every computer (`end_held`), or the backstop,
-// devyreReplacedHeldFor after it was held, never in the first devyreHeldStartGrace of a run (the
-// app says what it knows first). While another computer of the account serves with one, the app
-// says so (`renew`), and its backstop is put off by as long: no computer is signed out by the
-// backstop while it serves with the token. A released token is ended once due (a replaced one ten
-// minutes after it was replaced, so requests sent with it here finish first) at the quota
-// observer's tick; one whose end no answer proved is listed as left for devyreReplacedTokenLeftFor,
-// its token let go of, so the app tells the person where to end it. Never a token in a log line:
-// each is named by its credential's index alone.
+// when a newer one replaces it here, as is every token a carried one replaces
+// (devyreKeepReplacedTokens), and when its account is removed here alone, or this computer leaves
+// the account (DELETE credentials `hold_token`). It is held in a ledger of its own in the auth
+// folder, sealed as the token files are, which outlives the token file: no removal of the account
+// here ends a token another computer serves with (the attack on the carry's first round, M2), and
+// no removal lets one go unended (its m1 and m2). Each is tagged with the cloud accounts it may
+// serve under (`for`: coreauth.CarriedFor), so that the supervising app releases none it holds for
+// an account this computer left (the carry's second attack, finding 4). Only the app's release ends
+// one (DevyreCarryRelease: no computer of the account serves with it any more, and for a replaced
+// one, the token that replaced it served here), or the backstop, devyreReplacedHeldFor after it
+// was held, never in the first devyreHeldStartGrace of a run (the app says what it knows first).
+// While another computer of the account serves with one, or it is held for an account this
+// computer left, the app says so (`renew`), and its backstop is put off by as long. A released
+// token is ended once due (a replaced one ten minutes after it was replaced, so requests sent with
+// it here finish first) at the quota observer's tick; one whose end got no answer is asked again
+// after a wait that grows (devyreTryAgain), and one whose end an answer did not prove, or that got
+// none for devyreUnansweredFor, is listed as left for devyreReplacedTokenLeftFor, its token let go
+// of, so the app tells the person where to end it. Never a token in a log line: each is named by
+// its credential's index alone.
 
 import (
 	"context"
@@ -30,6 +34,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/authseal"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -64,6 +69,12 @@ type devyreHeldToken struct {
 	Removed bool `json:"removed,omitempty"`
 	// LeftAt is when its end could not be proved: it lives on at Anthropic, its token let go of.
 	LeftAt string `json:"left_at,omitempty"`
+	// For is the cloud accounts it may serve under (coreauth.CarriedFor): the app releases none
+	// held for an account it is not in.
+	For []string `json:"for,omitempty"`
+	// Tries is how many times its end got no answer, since TriedSince (devyreTryAgain).
+	Tries      int    `json:"tries,omitempty"`
+	TriedSince string `json:"tried_since,omitempty"`
 }
 
 // digest is the token's digest as the computers compare it (coreauth.CarriedTokenDigest).
@@ -168,31 +179,6 @@ func (l *devyreHeldLedger) release(name string, madeAt time.Time, digest string,
 	return released, nil
 }
 
-// take lets go of every token held of credential name that is still to end, for its caller to end
-// now (a removal from every computer), and returns them.
-func (l *devyreHeldLedger) take(name string) []devyreHeldToken {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	var taken, kept []devyreHeldToken
-	for _, token := range l.tokens {
-		if token.LeftAt == "" && strings.EqualFold(token.Name, name) {
-			taken = append(taken, token)
-		} else {
-			kept = append(kept, token)
-		}
-	}
-	if len(taken) == 0 {
-		return nil
-	}
-	before := l.tokens
-	l.tokens = kept
-	if !l.saveLocked() {
-		l.tokens = before
-		return nil
-	}
-	return taken
-}
-
 // due is every token to end at now: released and past its grace, or held past the backstop once
 // the router ran devyreHeldStartGrace.
 func (l *devyreHeldLedger) due(now time.Time) []devyreHeldToken {
@@ -211,8 +197,9 @@ func (l *devyreHeldLedger) due(now time.Time) []devyreHeldToken {
 }
 
 // settled takes what ending the tokens due said: each ended goes, each left is kept as left
-// (its token let go of), and left ones past devyreReplacedTokenLeftFor go.
-func (l *devyreHeldLedger) settled(ended, left []devyreHeldToken, now time.Time) {
+// (its token let go of), each retried is due again as it says, and left ones past
+// devyreReplacedTokenLeftFor go.
+func (l *devyreHeldLedger) settled(ended, left, retried []devyreHeldToken, now time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	same := func(a, b devyreHeldToken) bool {
@@ -224,6 +211,12 @@ func (l *devyreHeldLedger) settled(ended, left []devyreHeldToken, now time.Time)
 		gone := false
 		for _, each := range ended {
 			gone = gone || same(token, each)
+		}
+		for _, each := range retried {
+			if same(token, each) {
+				token.DueAt, token.Tries, token.TriedSince = each.DueAt, each.Tries, each.TriedSince
+				changed = true
+			}
 		}
 		for _, each := range left {
 			if same(token, each) {
@@ -249,14 +242,17 @@ func (l *devyreHeldLedger) settled(ended, left []devyreHeldToken, now time.Time)
 }
 
 // listed is what the credentials listing says of the ledger (`held_tokens`): each token by its
-// credential's name, when it was made and its digest, when it is due, whether it was released,
-// held for a removal here, or left; never a token.
+// credential's name, when it was made and its digest, when it was held and is due, the accounts it
+// is held for, whether it was released, held for a removal here, or left; never a token.
 func (l *devyreHeldLedger) listed() []gin.H {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	listed := make([]gin.H, 0, len(l.tokens))
 	for _, token := range l.tokens {
-		entry := gin.H{"name": token.Name, "made_at": token.MadeAt, "due_at": token.DueAt}
+		entry := gin.H{"name": token.Name, "made_at": token.MadeAt, "held_at": token.HeldAt, "due_at": token.DueAt}
+		if len(token.For) > 0 {
+			entry["for"] = token.For
+		}
 		if token.AccessToken != "" {
 			entry["digest"] = token.digest()
 		}
@@ -293,8 +289,9 @@ func (l *devyreHeldLedger) saveLocked() bool {
 	return true
 }
 
-// devyreHeldOf is the ledger's entry for auth's long-lived token, held at now until the backstop.
-func devyreHeldOf(auth *coreauth.Auth, token *devyreLongLivedToken, madeAt string, removed bool, now time.Time) devyreHeldToken {
+// devyreHeldOf is the ledger's entry for auth's long-lived token, held at now until the backstop,
+// for the accounts its file was shared under and those given.
+func devyreHeldOf(auth *coreauth.Auth, token *devyreLongLivedToken, madeAt string, removed bool, accounts []string, now time.Time) devyreHeldToken {
 	return devyreHeldToken{
 		Name:            auth.ID,
 		AccessToken:     token.accessToken,
@@ -305,11 +302,12 @@ func devyreHeldOf(auth *coreauth.Auth, token *devyreLongLivedToken, madeAt strin
 		HeldAt:          now.UTC().Format(time.RFC3339),
 		DueAt:           now.Add(devyreReplacedHeldFor).UTC().Format(time.RFC3339),
 		Removed:         removed,
+		For:             coreauth.WithCarriedFor(coreauth.CarriedFor(auth), accounts...),
 	}
 }
 
 // devyreDueOf is the ledger's entry for a replaced token the file kept to end (unknown making, or
-// never carried), released, due as it was.
+// never carried), released, due as it was, with the tries its end already got.
 func devyreDueOf(auth *coreauth.Auth, token devyreReplacedToken, now time.Time) devyreHeldToken {
 	return devyreHeldToken{
 		Name:            auth.ID,
@@ -321,32 +319,42 @@ func devyreDueOf(auth *coreauth.Auth, token devyreReplacedToken, now time.Time) 
 		HeldAt:          now.UTC().Format(time.RFC3339),
 		DueAt:           token.DueAt,
 		Released:        true,
+		Tries:           token.Tries,
+		TriedSince:      token.TriedSince,
 	}
 }
 
 // devyreSettleHeld ends the tokens of the ledger due at now (the quota observer's tick, with
-// devyreSettleReplacedTokens), each noted as ended or left.
+// devyreSettleReplacedTokens), each noted as ended, left, or due again where no answer came.
 func (h *Handler) devyreSettleHeld(ctx context.Context, now time.Time) {
 	if h == nil || h.cfg == nil {
 		return
 	}
 	ledger := h.devyreHeld()
 	due := ledger.due(now)
-	var ended, left []devyreHeldToken
+	var ended, left, retried []devyreHeldToken
 	for _, token := range due {
-		said := h.devyreEndLongLivedToken(ctx, &devyreLongLivedToken{
+		outcome := h.devyreEndLongLivedToken(ctx, &devyreLongLivedToken{
 			index:           token.Index,
 			proxyURL:        token.ProxyURL,
 			accessToken:     token.AccessToken,
 			revocationToken: token.RevocationToken,
 		})
-		log.WithFields(log.Fields{"auth_index": token.Index, "ended": said, "released": token.Released}).
+		log.WithFields(log.Fields{"auth_index": token.Index, "outcome": int(outcome), "released": token.Released}).
 			Info("claude long-lived token: a token held for the account's other computers was asked to end")
-		if said {
+		switch outcome {
+		case claude.RevokeEnded:
 			ended = append(ended, token)
-		} else {
-			left = append(left, token)
+			continue
+		case claude.RevokeUnanswered:
+			// No answer: asked again later, never let go for it (the carry's second attack).
+			if dueAt, since, again := devyreTryAgain(token.Tries, token.TriedSince, now); again {
+				token.DueAt, token.TriedSince, token.Tries = dueAt, since, token.Tries+1
+				retried = append(retried, token)
+				continue
+			}
 		}
+		left = append(left, token)
 	}
-	ledger.settled(ended, left, now)
+	ledger.settled(ended, left, retried, now)
 }

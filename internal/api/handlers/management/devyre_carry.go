@@ -15,16 +15,17 @@ package management
 // (coreauth.CarriedTokenNewer): a router takes a carried token where it lacks the account, where
 // its own sign-in of it renews or ended, and where its own long-lived token is older; it keeps its
 // own where that is newer. Before a carried token replaces a sign-in that serves here, it is asked
-// once whether the API takes it (a count of a message's tokens: no inference); one the API ended is
-// refused (409 `revoked` or `ended`), and the app tells the computer that gave it, whose copy ends
-// too. A token
-// that may serve on another computer (carried here, or given out from here) and that a newer one
-// replaces, or whose account is removed here alone, is held for the others in the ledger
-// (devyre_held_tokens.go), which outlives its file, until the app says no computer of the account
-// serves with it any more (POST credentials/carry/release), then ended at Anthropic as every
-// replaced token is; held 30 days at most, the backstop for an app that never says. The listing
-// says when the token each credential holds last served here (`served_at`), which the app waits for
-// before it releases the token it replaced. What one router finds of the token, the app tells the
+// once whether the API takes it (a count of a message's tokens: no inference), and only a 200
+// proves it does; one the API ended is refused (409 `revoked` or `ended`), and the app tells the
+// computer that gave it, whose copy ends too. Every token a carried one replaces, and a token that
+// may serve on another computer (carried here, or given out from here) that a newer one replaces,
+// or whose account is removed here alone, is held in the ledger (devyre_held_tokens.go), which
+// outlives its file, tagged with the cloud accounts it was shared under (`for`), until the app
+// says no computer of the account serves with it any more and the token that replaced it served
+// here (POST credentials/carry/release), then ended at Anthropic as every replaced token is; held
+// 30 days at most, the backstop for an app that never says. The listing says when the token each
+// credential holds last served here (`served_at`), which the app waits for before it releases the
+// token it replaced. What one router finds of the token, the app tells the
 // others (POST credentials/carry/refused): the API ended it (revoked on claude.ai, or past its
 // end), or Claude refuses its account until the updated terms are accepted. Only a router whose
 // token files are sealed at rest (`-auth-files-key-stdin`) gives a token out or takes one (409
@@ -80,9 +81,10 @@ func devyreCarryable(auth *coreauth.Auth, now time.Time) bool {
 	return ok && expires.After(now)
 }
 
-// DevyreCarryOut handles GET /v8/management/credentials/carry?name=: the long-lived Claude token
-// the credential holds, as the account's other computers take it (devyreCarriedToken). 404 for no
-// such credential, 409 `not_carried` for one that is no long-lived token that serves.
+// DevyreCarryOut handles GET /v8/management/credentials/carry?name=&for=: the long-lived Claude
+// token the credential holds, as the account's other computers take it (devyreCarriedToken),
+// marked given out under the cloud account `for`. 404 for no such credential, 409 `not_carried`
+// for one that is no long-lived token that serves.
 func (h *Handler) DevyreCarryOut(c *gin.Context) {
 	if h == nil || h.authManager == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
@@ -132,15 +134,19 @@ func (h *Handler) DevyreCarryOut(c *gin.Context) {
 		carried.ProfilePlan = plan
 	}
 	// Given out, it may serve there: held for that computer once a newer one replaces it here, or
-	// its account is removed here alone, never ended then (devyre_held_tokens.go). Kept before the
-	// token leaves.
-	if !coreauth.CarriedOut(auth) {
+	// its account is removed here alone, never ended then (devyre_held_tokens.go), and held for the
+	// cloud account it was given under (`for`). Kept before the token leaves.
+	accounts := coreauth.WithCarriedFor(coreauth.CarriedFor(auth), c.Query("for"))
+	if !coreauth.CarriedOut(auth) || len(accounts) != len(coreauth.CarriedFor(auth)) {
 		updated := auth.Clone()
-		metadata := make(map[string]any, len(updated.Metadata)+1)
+		metadata := make(map[string]any, len(updated.Metadata)+2)
 		for key, value := range updated.Metadata {
 			metadata[key] = value
 		}
 		metadata[coreauth.MetadataCarriedOut] = true
+		if len(accounts) > 0 {
+			metadata[coreauth.MetadataCarriedFor] = accounts
+		}
 		updated.Metadata = metadata
 		if _, errUpdate := h.authManager.Update(c.Request.Context(), updated); errUpdate != nil {
 			log.WithField("auth_index", auth.SignInIndex()).Warnf("claude long-lived token: could not note it given out: %v", errUpdate)
@@ -155,12 +161,14 @@ func (h *Handler) DevyreCarryOut(c *gin.Context) {
 // devyreCarryInRequest is the body of POST /v8/management/credentials/carry.
 type devyreCarryInRequest struct {
 	Carry *devyreCarriedToken `json:"carry"`
+	// For is the cloud account it is carried under (coreauth.MetadataCarriedFor).
+	For string `json:"for,omitempty"`
 }
 
 // devyreCheckCarriedToken asks the API once whether it takes a carried token (claude
-// CheckLongLivedToken): its status, whether it works, and how it ended where it did. Tests replace
-// it, so that none reaches Anthropic.
-var devyreCheckCarriedToken = func(ctx context.Context, h *Handler, proxyURL, token string) (int, bool, tokenrefresh.Kind) {
+// CheckLongLivedToken): its status, of which only a 200 proves it works, and how it ended where it
+// did. Tests replace it, so that none reaches Anthropic.
+var devyreCheckCarriedToken = func(ctx context.Context, h *Handler, proxyURL, token string) (int, tokenrefresh.Kind) {
 	service := claude.NewClaudeAuthWithProxyURL(h.cfg, proxyURL)
 	return service.CheckLongLivedToken(ctx, token)
 }
@@ -174,11 +182,11 @@ var devyreCheckCarriedToken = func(ctx context.Context, h *Handler, proxyURL, to
 // sign-in here that serves, the API is asked once whether it takes the carried token (the attack
 // on the carry's first round, M1: a newest token turned off where it was made, and revoked there
 // unseen, replaced the working ones everywhere): 409 `revoked` or `ended` where the API ended it,
-// 503 `unchecked` where no answer said (asked again later). 400 for anything that is no
-// long-lived token's. The file is marked carried in (coreauth.MetadataCarriedIn), keeps this
-// computer's own device identity and whether the person turned the account off here, and the
-// long-lived token it replaces is held for the account's other computers where it may serve there
-// (devyreKeepReplacedTokens).
+// 503 `unchecked` where no 200 proved it works (asked again later: the carry's second attack, a
+// 429 read as working). 400 for anything that is no long-lived token's. The file is marked carried
+// in (coreauth.MetadataCarriedIn) under the cloud account `for`, keeps this computer's own device
+// identity and whether the person turned the account off here, and the long-lived token it
+// replaces is held in the ledger until the carried one served here (devyreKeepReplacedTokens).
 func (h *Handler) DevyreCarryIn(c *gin.Context) {
 	if h == nil || h.authManager == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "core auth manager unavailable"})
@@ -216,7 +224,7 @@ func (h *Handler) DevyreCarryIn(c *gin.Context) {
 		}
 	}
 	if serves {
-		status, works, ended := devyreCheckCarriedToken(c.Request.Context(), h, existing.ProxyURL, carried.AccessToken)
+		status, ended := devyreCheckCarriedToken(c.Request.Context(), h, existing.ProxyURL, carried.AccessToken)
 		index := existing.SignInIndex()
 		switch {
 		case ended != "":
@@ -224,7 +232,9 @@ func (h *Handler) DevyreCarryIn(c *gin.Context) {
 				Info("claude long-lived token: a token another computer carried has ended; the one here is kept")
 			c.JSON(http.StatusConflict, gin.H{"error": string(ended), "name": fileName})
 			return
-		case !works:
+		// Only a 200 proves it works: a 429, a 408, a 5xx, a refusal of the account for its terms
+		// or no answer is asked again later, never a swap (the carry's second attack).
+		case status != http.StatusOK:
 			log.WithFields(log.Fields{"auth_index": index, "status": status}).
 				Info("claude long-lived token: a token another computer carried could not be checked; the one here is kept")
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "unchecked", "name": fileName})
@@ -259,8 +269,12 @@ func (h *Handler) DevyreCarryIn(c *gin.Context) {
 		ProfilePlan:           carried.ProfilePlan,
 		SignedInAt:            carried.MadeAt,
 		CarriedIn:             true,
+		CarriedFor:            coreauth.WithCarriedFor(nil, body.For),
 	}
 	metadata := map[string]any{"email": storage.Email, "account_uuid": storage.AccountUUID, coreauth.MetadataCarriedIn: true}
+	if len(storage.CarriedFor) > 0 {
+		metadata[coreauth.MetadataCarriedFor] = append([]string(nil), storage.CarriedFor...)
+	}
 	if storage.OrganizationUUID != "" {
 		metadata["organization_uuid"] = storage.OrganizationUUID
 	}
@@ -275,7 +289,7 @@ func (h *Handler) DevyreCarryIn(c *gin.Context) {
 		Storage:  storage,
 		Metadata: metadata,
 	}
-	h.devyreKeepReplacedTokens(record, fileName, carried.AccessToken, now)
+	h.devyreKeepReplacedTokens(record, fileName, carried.AccessToken, true, body.For, now)
 	if _, errSave := h.saveTokenRecord(c.Request.Context(), record); errSave != nil {
 		log.Warnf("claude long-lived token: a carried token could not be kept: %v", errSave)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to save the carried token"})

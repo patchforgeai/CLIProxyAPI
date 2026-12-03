@@ -180,8 +180,8 @@ func (h *Handler) DeleteAuthFile(c *gin.Context) {
 		return
 	}
 	if len(names) == 1 {
-		// devyre: a long-lived token the file held is ended, held for the account's other computers
-		// or kept, as the request asks, and the answer says which (devyre_long_lived.go).
+		// devyre: a long-lived token the file held is ended, or held for the account's other
+		// computers, as the request asks, and the answer says which (devyre_long_lived.go).
 		_, status, said, errDelete := h.devyreDeleteAuthFileByName(ctx, names[0], devyreDeleteModeOf(c))
 		if errDelete != nil {
 			c.JSON(status, gin.H{"error": errDelete.Error()})

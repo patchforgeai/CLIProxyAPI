@@ -14,6 +14,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +35,11 @@ const (
 	// computer of the account (management DevyreCarryOut): one that may serve there, held for it
 	// once a newer one replaces it here. A sign-in's own, as MetadataCarriedIn is.
 	MetadataCarriedOut = "carried_out"
+	// MetadataCarriedFor lists the cloud accounts (the supervising app's, never Claude's) under
+	// which the file's long-lived token was carried here or given out: the account whose computers
+	// may serve with it, for which it is held once a newer one replaces it here or it is removed
+	// here (management devyre_held_tokens.go, `for`). A sign-in's own, as MetadataCarriedIn is.
+	MetadataCarriedFor = "carried_for"
 )
 
 // ErrNotCarriedToken is a carried token's word about a credential that holds another token than
@@ -78,6 +84,39 @@ func CarriedOut(auth *Auth) bool {
 	}
 	given, _ := auth.Metadata[MetadataCarriedOut].(bool)
 	return given
+}
+
+// CarriedFor is the cloud accounts auth's long-lived token was carried or given under
+// (MetadataCarriedFor), in the order first said; none for a token never shared.
+func CarriedFor(auth *Auth) []string {
+	if auth == nil || auth.Metadata == nil {
+		return nil
+	}
+	var accounts []string
+	switch listed := auth.Metadata[MetadataCarriedFor].(type) {
+	case []string:
+		accounts = append(accounts, listed...)
+	case []any:
+		for _, each := range listed {
+			if text, ok := each.(string); ok {
+				accounts = append(accounts, text)
+			}
+		}
+	}
+	return WithCarriedFor(nil, accounts...)
+}
+
+// WithCarriedFor is accounts with each of more that it lacks, blank ones left out.
+func WithCarriedFor(accounts []string, more ...string) []string {
+	out := append([]string(nil), accounts...)
+	for _, account := range more {
+		account = strings.TrimSpace(account)
+		if account == "" || slices.Contains(out, account) {
+			continue
+		}
+		out = append(out, account)
+	}
+	return out
 }
 
 // SharedLongLived reports whether auth's long-lived token may serve on another computer of the
