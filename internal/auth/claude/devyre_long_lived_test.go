@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,6 +16,8 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 // devyre: a long-lived token, what `claude setup-token` makes, asked for as Claude Code 2.1.296
@@ -643,5 +646,74 @@ func TestDevyreALongLivedExchangeIsALoginsWithItsYear(t *testing.T) {
 	}
 	if want := strings.TrimSuffix(login.body, "}") + `,"expires_in":31536000}`; longLived.body != want {
 		t.Fatalf("the long-lived exchange's body %s, want the login's with the year last: %s", longLived.body, want)
+	}
+}
+
+// devyreForgetFirstAnswers makes the next answer of each kind the first since a start again.
+func devyreForgetFirstAnswers(t *testing.T) {
+	t.Helper()
+	forget := func() {
+		devyreFirstAnswers.Range(func(key, _ any) bool {
+			devyreFirstAnswers.Delete(key)
+			return true
+		})
+	}
+	forget()
+	t.Cleanup(forget)
+}
+
+// Round 6 of Anvil's convenience audit, F1: the first check, exchange and revocation since a start
+// say what Anthropic answered, its status and a refusal's words, at info and never a token; the
+// next ones of each kind say no more than before.
+func TestDevyreTheFirstAnswersSinceAStartAreLogged(t *testing.T) {
+	devyreForgetFirstAnswers(t)
+	hook := logtest.NewGlobal()
+	t.Cleanup(hook.Reset)
+	disabled := `{"type":"error","error":{"type":"permission_error","message":"This organization has been disabled."}}`
+	devyreCounts(t, func(string) (int, string) { return http.StatusForbidden, disabled })
+	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.String() {
+		case TokenURL:
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader(`{"error":"rate_limited","error_description":"Slow down"}`)), Header: make(http.Header), Request: req}, nil
+		case RevokeURL:
+			return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{"error":"unsupported_token_type"}`)), Header: make(http.Header), Request: req}, nil
+		}
+		t.Fatalf("unexpected %s %s", req.Method, req.URL)
+		return nil, nil
+	})}}
+	for range 2 {
+		auth.CheckLongLivedToken(context.Background(), "devyre-test-carried")
+		_, _ = auth.ExchangeCodeForLongLivedToken(context.Background(), "c", "s", &PKCECodes{CodeVerifier: "v"}, "")
+		auth.RevokeLongLivedToken(context.Background(), "idx", "devyre-test-carried", "")
+	}
+	firsts := map[string]*logrus.Entry{}
+	for _, entry := range hook.AllEntries() {
+		for key, value := range entry.Data {
+			if strings.Contains(fmt.Sprint(value), "devyre-test-carried") || strings.Contains(key, "token") && key != "token_type" {
+				t.Fatalf("a token in the log: %s %v", entry.Message, entry.Data)
+			}
+		}
+		if strings.Contains(entry.Message, "since this start answered") {
+			if _, again := firsts[entry.Message]; again {
+				t.Fatalf("%q logged twice", entry.Message)
+			}
+			firsts[entry.Message] = entry
+		}
+	}
+	for message, want := range map[string]struct {
+		status int
+		words  string
+	}{
+		"claude long-lived token: the first check since this start answered":      {http.StatusForbidden, "This organization has been disabled."},
+		"claude long-lived token: the first exchange since this start answered":   {http.StatusTooManyRequests, "Slow down"},
+		"claude long-lived token: the first revocation since this start answered": {http.StatusBadRequest, "unsupported_token_type"},
+	} {
+		entry := firsts[message]
+		if entry == nil {
+			t.Fatalf("no %q line; lines: %v", message, firsts)
+		}
+		if entry.Level != logrus.InfoLevel || entry.Data["status"] != want.status || !strings.Contains(fmt.Sprint(entry.Data["words"]), want.words) {
+			t.Fatalf("%q: %v %v, want info, status %d and words with %q", message, entry.Level, entry.Data, want.status, want.words)
+		}
 	}
 }

@@ -431,8 +431,12 @@ func (o *ClaudeAuth) postCodeExchange(ctx context.Context, reqBody authorization
 	}
 	applyClaudeOAuthAxiosHeaders(req)
 
+	// devyre: the first exchange since this start logs its answer whole (devyre_long_lived.go
+	// devyreLogFirstAnswer), whether it asked for a long-lived token's year.
+	asked := log.Fields{"long_lived": reqBody.ExpiresIn > 0}
 	resp, err := o.httpClient.Do(req)
 	if err != nil {
+		devyreLogFirstAnswer("exchange", 0, err.Error(), asked)
 		return tokenResp, nil, fmt.Errorf("token exchange request failed: %w", err)
 	}
 	defer func() {
@@ -443,6 +447,7 @@ func (o *ClaudeAuth) postCodeExchange(ctx context.Context, reqBody authorization
 
 	body, err := readClaudeOAuthResponseBody(resp)
 	if err != nil {
+		devyreLogFirstAnswer("exchange", resp.StatusCode, "an answer that could not be read", asked)
 		return tokenResp, nil, fmt.Errorf("failed to read token response: %w", err)
 	}
 
@@ -452,6 +457,7 @@ func (o *ClaudeAuth) postCodeExchange(ctx context.Context, reqBody authorization
 			Answer: tokenrefresh.AnswerWords(resp.StatusCode, body),
 			kind:   answerKindOf(resp.StatusCode, body),
 		}
+		devyreLogFirstAnswer("exchange", resp.StatusCode, refusal.Answer, asked)
 		return tokenResp, refusal, fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, string(body))
 	}
 
@@ -459,8 +465,10 @@ func (o *ClaudeAuth) postCodeExchange(ctx context.Context, reqBody authorization
 	// tokenAnswerOf); one that holds none may have spent the code, so it is never posted again.
 	// Its words are never logged, as it may hold one.
 	if parsed, ok := tokenAnswerOf(body); ok {
+		devyreLogFirstAnswer("exchange", resp.StatusCode, "", asked)
 		return parsed, nil, nil
 	}
+	devyreLogFirstAnswer("exchange", resp.StatusCode, "an answer without a token", asked)
 	return tokenResp, &LongLivedRefusal{Status: resp.StatusCode, Answer: "an answer without a token", kind: answerNoToken}, fmt.Errorf("token exchange answered without a token")
 }
 

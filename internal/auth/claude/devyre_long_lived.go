@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
@@ -551,6 +552,7 @@ func (o *ClaudeAuth) tokenAnswerEnded(ctx context.Context, token string) (int, b
 // (tokenrefresh.KindRevoked or KindEnded), empty otherwise. Never the token in a log line.
 func (o *ClaudeAuth) CheckLongLivedToken(ctx context.Context, token string) (status int, ended tokenrefresh.Kind) {
 	status, words := o.tokenAnswerRead(ctx, token)
+	devyreLogFirstAnswer("check", status, words, nil)
 	if status == http.StatusUnauthorized || status == http.StatusForbidden {
 		if kind, ok := coreauth.LongLivedEndedWords(words); ok {
 			if kind != tokenrefresh.KindRevoked {
@@ -593,6 +595,30 @@ func (o *ClaudeAuth) tokenAnswerRead(ctx context.Context, token string) (int, st
 	return count(ctx, o.cfg, o.proxyURL, token)
 }
 
+// devyreFirstAnswers are the kinds of request about a long-lived token whose first answer since
+// this start was logged (devyreLogFirstAnswer).
+var devyreFirstAnswers sync.Map
+
+// devyreLogFirstAnswer logs the first answer since this start to a kind of request about a
+// long-lived token (the carry's check, a code exchange, a revocation) at info: its status and a
+// refusal's words, never a token (a 200's body is never read into words). The first real carry on
+// the person's computers so says what Anthropic answered, whatever came of it (round 6 of Anvil's
+// convenience audit, F1: none of these requests had met Anthropic, and a refusal of the check was
+// said by its status alone).
+func devyreLogFirstAnswer(kind string, status int, words string, fields log.Fields) {
+	if _, told := devyreFirstAnswers.LoadOrStore(kind, true); told {
+		return
+	}
+	entry := log.Fields{"status": status}
+	for key, value := range fields {
+		entry[key] = value
+	}
+	if words = strings.Join(strings.Fields(strings.ToValidUTF8(words, "")), " "); words != "" {
+		entry["words"] = tokenrefresh.Cut(words, 512)
+	}
+	log.WithFields(entry).Infof("claude long-lived token: the first %s since this start answered", kind)
+}
+
 // SignedInAtText is how a sign-in's time is kept (MetadataSignedInAt): RFC 3339 in UTC, to the
 // millisecond, the same on every computer it is carried to.
 func SignedInAtText(at time.Time) string {
@@ -618,6 +644,7 @@ func (o *ClaudeAuth) revoke(ctx context.Context, account, token, hint string) in
 	resp, errDo := o.httpClient.Do(req)
 	if errDo != nil {
 		log.WithFields(log.Fields{"auth_index": account, "token_type": hint}).Infof("claude long-lived token: the revocation got no answer: %v", errDo)
+		devyreLogFirstAnswer("revocation", 0, errDo.Error(), log.Fields{"token_type": hint})
 		return 0
 	}
 	defer func() {
@@ -626,5 +653,12 @@ func (o *ClaudeAuth) revoke(ctx context.Context, account, token, hint string) in
 		}
 	}()
 	log.WithFields(log.Fields{"auth_index": account, "token_type": hint, "status": resp.StatusCode}).Info("claude long-lived token: revocation answered")
+	words := ""
+	if resp.StatusCode >= http.StatusBadRequest {
+		if read, errRead := readClaudeOAuthResponseBody(resp); errRead == nil {
+			words = tokenrefresh.AnswerWords(resp.StatusCode, read)
+		}
+	}
+	devyreLogFirstAnswer("revocation", resp.StatusCode, words, log.Fields{"token_type": hint})
 	return resp.StatusCode
 }
