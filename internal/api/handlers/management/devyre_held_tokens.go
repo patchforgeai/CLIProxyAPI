@@ -150,29 +150,32 @@ func (h *Handler) devyreHeld() *devyreHeldLedger {
 }
 
 // readLocked reads the ledger's file, and once it reads, takes in what waited in the pending one.
-// A file that reads but holds no ledger (damaged) is set aside, never written over, and a new
-// ledger begun.
+// A file that will never read with this run's key is set aside, never written over, and a new
+// ledger begun from what waited: one that opens but holds no ledger (damaged), or one sealed with
+// a key the router no longer has (a keychain reset: the carry's fourth attack, minor 2, where every
+// hold then waited in the pending file for good). One that cannot be read for a moment (a lock,
+// no permission), or a sealed one while the router runs with no key at all, is read again later.
 func (l *devyreHeldLedger) readLocked() {
 	l.readAt = time.Now()
 	var tokens []devyreHeldToken
 	data, err := authseal.ReadFile(l.path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
+	case err == nil:
+		if errJSON := json.Unmarshal(data, &tokens); errJSON != nil {
+			if !l.setAsideLocked("were damaged", errJSON) {
+				return
+			}
+			tokens = nil
+		}
+	case errors.Is(err, authseal.ErrSealed) && authseal.Enabled():
+		if !l.setAsideLocked("were sealed with a key this run does not have", err) {
+			return
+		}
+	default:
 		l.unreadable = true
 		log.Warnf("claude long-lived token: the tokens held for the account's other computers could not be read: %v", err)
 		return
-	default:
-		if errJSON := json.Unmarshal(data, &tokens); errJSON != nil {
-			aside := l.path + ".damaged-" + l.readAt.UTC().Format("20060102T150405Z")
-			if errAside := os.Rename(l.path, aside); errAside != nil {
-				l.unreadable = true
-				log.Warnf("claude long-lived token: the tokens held for the account's other computers could not be read: %v", errJSON)
-				return
-			}
-			log.Warnf("claude long-lived token: the tokens held for the account's other computers were damaged, set aside: %v", errJSON)
-			tokens = nil
-		}
 	}
 	l.unreadable = false
 	l.tokens = tokens
@@ -187,6 +190,19 @@ func (l *devyreHeldLedger) readLocked() {
 		return
 	}
 	l.tokens = tokens
+}
+
+// setAsideLocked renames the ledger's file aside (`.damaged-<time>`), never written over, so a new
+// one is begun; false, the ledger left unreadable, where it could not be.
+func (l *devyreHeldLedger) setAsideLocked(why string, err error) bool {
+	aside := l.path + ".damaged-" + l.readAt.UTC().Format("20060102T150405Z")
+	if errAside := os.Rename(l.path, aside); errAside != nil {
+		l.unreadable = true
+		log.Warnf("claude long-lived token: the tokens held for the account's other computers could not be read: %v", err)
+		return false
+	}
+	log.Warnf("claude long-lived token: the tokens held for the account's other computers %s, set aside: %v", why, err)
+	return true
 }
 
 func (l *devyreHeldLedger) pendingPath() string {
@@ -306,18 +322,7 @@ func (l *devyreHeldLedger) release(name string, madeAt time.Time, digest string,
 			continue
 		}
 		token.Forget = false
-		switch how {
-		case devyreReleaseRenew:
-			token.DueAt = now.Add(devyreReplacedHeldFor).UTC().Format(time.RFC3339)
-		default:
-			due := now
-			if held, errHeld := time.Parse(time.RFC3339, token.HeldAt); errHeld == nil && how == devyreReleaseOnceDue &&
-				!token.Removed && held.Add(devyreReplacedTokenGrace).After(now) {
-				due = held.Add(devyreReplacedTokenGrace)
-			}
-			token.Released = true
-			token.DueAt = due.UTC().Format(time.RFC3339)
-		}
+		token.releaseAs(how, now)
 		released = append(released, *token)
 	}
 	if len(released) > 0 && !l.saveLocked() {
@@ -327,10 +332,28 @@ func (l *devyreHeldLedger) release(name string, madeAt time.Time, digest string,
 	return released, nil
 }
 
+// releaseAs releases the token as how asks at now: held another backstop (renew), or to end at once
+// (end), or once due (a replaced one's grace from when it was held, a removal's at once).
+func (t *devyreHeldToken) releaseAs(how devyreReleaseAs, now time.Time) {
+	if how == devyreReleaseRenew {
+		t.DueAt = now.Add(devyreReplacedHeldFor).UTC().Format(time.RFC3339)
+		return
+	}
+	due := now
+	if held, errHeld := time.Parse(time.RFC3339, t.HeldAt); errHeld == nil && how == devyreReleaseOnceDue &&
+		!t.Removed && held.Add(devyreReplacedTokenGrace).After(now) {
+		due = held.Add(devyreReplacedTokenGrace)
+	}
+	t.Released = true
+	t.DueAt = due.UTC().Format(time.RFC3339)
+}
+
 // mark marks the held tokens of credential name made at madeAt (of digest, where given) as held
 // for a cloud account this computer left (forget), or, back in it, as held for it again; and one
-// held for no account in particular (a fork before `for`) as held for account, where given. How
-// many it changed, and an error where that could not be kept.
+// held for no account in particular (a fork before `for`) as held for account, where given. One of
+// this computer's own that was never shared (neither carried in nor given out) is released to end
+// once due instead of forgotten: no other computer holds it, so none would ever end it (the
+// carry's fourth attack). How many it changed, and an error where that could not be kept.
 func (l *devyreHeldLedger) mark(name string, madeAt time.Time, digest string, forget bool, account string) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -342,7 +365,11 @@ func (l *devyreHeldLedger) mark(name string, madeAt time.Time, digest string, fo
 		if token.Released || token.LeftAt != "" || (token.Forget == forget && !tags) || !token.names(name, madeAt, digest) {
 			continue
 		}
-		token.Forget = forget
+		if forget && !token.CarriedIn && !token.CarriedOut {
+			token.releaseAs(devyreReleaseOnceDue, time.Now())
+		} else {
+			token.Forget = forget
+		}
 		if tags {
 			token.For = []string{account}
 		}
@@ -357,11 +384,12 @@ func (l *devyreHeldLedger) mark(name string, madeAt time.Time, digest string, fo
 
 // take takes out of the ledger the replaced token of credential name made at madeAt (of digest,
 // where given) that it holds still, to go back into its file (DevyreCarryRestore); false for none.
+// Never one held for a cloud account this computer left (Forget): that account's computers own it.
 func (l *devyreHeldLedger) take(name string, madeAt time.Time, digest string) (devyreHeldToken, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i, token := range l.tokens {
-		if token.Released || token.LeftAt != "" || token.Removed || !token.names(name, madeAt, digest) {
+		if token.Released || token.LeftAt != "" || token.Removed || token.Forget || !token.names(name, madeAt, digest) {
 			continue
 		}
 		before := l.tokens

@@ -90,7 +90,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/api/handlers/management/devyre_codex_recovery_test.go` | Through `APICall` and the poller: a fresh usage response lifts a ChatGPT account's usage-limit hold; one that shows a limit reached anywhere, a cached one and a malformed one do not; a per-minute rate limit stands; another account's usage lifts nothing |
 | `internal/api/handlers/management/devyre_oauth_redirect.go` | `redirect_port` on the Claude, Codex and Antigravity OAuth starts: parsing, the refusals, and the redirect-aware authorize URL and exchange; `long_lived` on Claude's |
 | `internal/api/handlers/management/devyre_carry.go`, `devyre_carry_test.go` | A long-lived token carried to the account's other computers: given out (`DevyreCarryOut`), kept as this router's own once checked with the API (`DevyreCarryIn`, `devyreCheckCarriedToken`), a held one released, held on or ended at once (`DevyreCarryRelease`), marked for the account it is held for (`DevyreCarryMark`), put back where the carried one ended before it served (`DevyreCarryRestore`), what another computer found of it (`DevyreCarryRefused`): "A long-lived token on every computer" |
-| `internal/api/handlers/management/devyre_held_tokens.go`, `devyre_held_tokens_test.go` | The ledger of the long-lived tokens held for the account's other computers, which outlives the token file: held, released, renewed, ended once due (`devyreSettleHeld`), listed (`held_tokens`); the removal's modes and the attack on the carry's first and second rounds (M1, M2, m1, m2, a tie; a 429 never swaps, an own token ended only once its carried replacement served, an end that got no answer asked again, the accounts a token is held for), and the third attack (a removal's own end that got no answer asked again; ended at once on a removal from every computer; held for an account left, forgotten at the backstop, never ended; a ledger that cannot be read failing no removal; a replaced token the ledger cannot keep still waiting; the replaced token put back) as tests |
+| `internal/api/handlers/management/devyre_held_tokens.go`, `devyre_held_tokens_test.go` | The ledger of the long-lived tokens held for the account's other computers, which outlives the token file: held, released, renewed, ended once due (`devyreSettleHeld`), listed (`held_tokens`); the removal's modes and the attack on the carry's first and second rounds (M1, M2, m1, m2, a tie; a 429 never swaps, an own token ended only once its carried replacement served, an end that got no answer asked again, the accounts a token is held for), and the third attack (a removal's own end that got no answer asked again; ended at once on a removal from every computer; held for an account left, forgotten at the backstop, never ended; a ledger that cannot be read failing no removal; a replaced token the ledger cannot keep still waiting; the replaced token put back), and the fourth (a ledger sealed with another key set aside; an own token never shared ended rather than forgotten; one held for an account left never put back) as tests |
 | `internal/api/handlers/management/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token ended at Anthropic as the router lets go of it: a deletion (`devyreDeleteAuthFileByName`, answered `long_lived_token`) and a sign-in that replaces it (`devyreKeepReplacedTokens`, kept in the file until due, `devyreSettleReplacedTokens`) |
 | `internal/api/handlers/management/devyre_long_lived_refusals.go`, `devyre_long_lived_refusals_test.go` | The long-lived tokens Claude refused, by account, kept in the auth folder: a day of four-week sign-ins for the account refused alone (`devyreNoteSignInKind`, `devyreNoteSpentRefusal`) |
 | `internal/api/handlers/management/devyre_passed_readings.go` | `POST /v8/management/routing/quota-readings`: an inference-only Claude credential's reading another computer took, into the quota store as `passed` |
@@ -641,11 +641,13 @@ holds it to the others (`internal/api/handlers/management/devyre_carry.go`):
   computer, and it is ended at once, in the request. `POST /v8/management/credentials/carry/mark`
   (`name`, `made_at`, `digest`, `forget`, `for`) says which cloud account it is held for: `forget`,
   one the computer left, which the backstop drops, the entry and the token, never ending it (that
-  account's computers end it by their own release), until a release or a mark without it; `for`
-  tags an entry an earlier build held for none. `POST /v8/management/credentials/carry/restore`
-  (`name`, `made_at`, `digest`) puts the newest such held token back into its file where the
-  carried token that replaced it ended before it served (409 `not_ended` otherwise, 404
-  `not_held`), the file's device identity, plan and kept replaced tokens kept. Held 30 days without
+  account's computers end it by their own release), until a release or a mark without it; one of
+  this computer's own never shared (neither `carried_in` nor `carried_out`) is released to end once
+  due instead, as no other computer holds it to end it; `for` tags an entry an earlier build held
+  for none. `POST /v8/management/credentials/carry/restore` (`name`, `made_at`, `digest`) puts the
+  newest such held token back into its file where the carried token that replaced it ended before
+  it served (409 `not_ended` otherwise, 404 `not_held`, as for one marked `forget`), the file's
+  device identity, plan and kept replaced tokens kept. Held 30 days without
   a word at most, never ended at that backstop in the first hour of a run. One whose end got no
   answer is asked again as a replaced token is; one whose end an answer did not prove, or that got
   none for 7 days, is listed as left 30 days, its token let go of. A token a sign-in here replaced,
@@ -653,8 +655,9 @@ holds it to the others (`internal/api/handlers/management/devyre_carry.go`):
   cannot keep, or whose making is unknown, stays in the file (`replaced_tokens` `waits`) and still
   waits for its replacement to serve before the backstop ends it. While the ledger cannot be read,
   what it would hold goes to `.devyre-held-tokens-pending` beside it (sealed too), read again each
-  minute and moved in once it reads; a damaged ledger is set aside (`.damaged-<time>`), never
-  written over.
+  minute and moved in once it reads; a damaged ledger, or one sealed with a key the router no
+  longer has (a keychain reset), is set aside (`.damaged-<time>`), never written over, and a new
+  one begun from what waited; one sealed while the router runs with no key waits for it.
 - `POST /v8/management/credentials/carry/refused` (`name`, `made_at`, `digest`, `refusal`, `since`)
   tells the router what another computer holding the same token found: `revoked` or `ended` ends
   its sign-in here as the API's own words would (`DevyreEndCarried`), and `terms` holds it for its

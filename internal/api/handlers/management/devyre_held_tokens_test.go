@@ -1,6 +1,7 @@
 package management
 
 import (
+	"bytes"
 	"context"
 	"net/http"
 	"net/url"
@@ -841,5 +842,115 @@ func TestDevyreTheTokenACarriedOneReplacedGoesBackOnceThatOneEnded(t *testing.T)
 	}
 	if status, _ := restore(); status != http.StatusConflict && status != http.StatusNotFound {
 		t.Fatalf("put back twice: %d", status)
+	}
+}
+
+// The carry's fourth attack, minor 2: a ledger sealed with a key the router no longer has (a
+// keychain reset) never read again, and every hold after it waited in the pending file for good:
+// never listed, released or ended. It is set aside as a damaged one is, and a new ledger begun from
+// what waited; one sealed while the router runs with no key at all waits for the key.
+func TestDevyreALedgerSealedWithAnotherKeyIsSetAside(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	devyreEndings(t)
+	if err := authseal.SetKey(bytes.Repeat([]byte{7}, authseal.KeySize)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = authseal.SetKey(nil) })
+	authDir := t.TempDir()
+	made := time.Now().Add(-time.Hour)
+	if first := devyreHeldFile(t, authDir, "devyre-test-new", made, "devyre-test-old", made.Add(-24*time.Hour)); len(first.devyreHeld().listed()) != 1 {
+		t.Fatal("not held")
+	}
+	// No key at all (a router run without its supervisor): the ledger waits for it.
+	if err := authseal.SetKey(nil); err != nil {
+		t.Fatal(err)
+	}
+	keyless := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, nil)
+	if listed := keyless.devyreHeld().listed(); len(listed) != 0 || !keyless.devyreState().held.unreadable {
+		t.Fatalf("listed %v: want the ledger left for the key", listed)
+	}
+	if _, err := os.Stat(filepath.Join(authDir, devyreHeldTokensFile)); err != nil {
+		t.Fatalf("the ledger was moved while the router had no key: %v", err)
+	}
+	// Another key (a keychain reset): set aside, and a removal's hold is in the new ledger.
+	if err := authseal.SetKey(bytes.Repeat([]byte{9}, authseal.KeySize)); err != nil {
+		t.Fatal(err)
+	}
+	name := devyreCarryFileName()
+	shared := devyreCarryMetadata("devyre-test-shared", made)
+	shared[coreauth.MetadataCarriedOut] = true
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: authDir}, devyreLongLivedFile(t, authDir, name, shared))
+	h.tokenStore = &memoryAuthStore{}
+	if answer := devyreRemove(t, h, "hold_token=1&"); answer["long_lived_token"] != "held" {
+		t.Fatalf("answered %v, want the token held", answer)
+	}
+	listed := h.devyreHeld().listed()
+	if len(listed) != 1 || listed[0]["removed"] != true {
+		t.Fatalf("held %v, want the removal's token in a new ledger", listed)
+	}
+	asides, _ := filepath.Glob(filepath.Join(authDir, devyreHeldTokensFile+".damaged-*"))
+	if len(asides) != 1 {
+		t.Fatalf("set aside %v, want the old ledger kept beside it", asides)
+	}
+	if _, err := os.Stat(filepath.Join(authDir, devyreHeldPendingFile)); !os.IsNotExist(err) {
+		t.Fatalf("a hold waits in the pending file: %v", err)
+	}
+	// A release reaches it.
+	status, answer := devyreCarryCall(t, h.DevyreCarryRelease, http.MethodPost, "/v8/management/credentials/carry/release",
+		map[string]any{"name": name, "made_at": claude.SignedInAtText(made), "end": true})
+	if status != http.StatusOK || answer["released"] != float64(1) {
+		t.Fatalf("%d %v, want it released", status, answer)
+	}
+}
+
+// The carry's fourth attack: a token of this computer's own, never shared (neither carried in nor
+// given out), held for an account this computer then left, was forgotten at the backstop, never
+// ended: no other computer holds it, so none would ever end it. Marked so, it is released to end
+// once due; one shared is forgotten, as before.
+func TestDevyreAForgottenTokenNeverSharedIsEnded(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	ended := devyreEndings(t)
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	made := time.Now().Add(-48 * time.Hour)
+	now := time.Now()
+	ledger := h.devyreHeld()
+	held := func(token string, madeAt time.Time, carriedIn bool) devyreHeldToken {
+		return devyreHeldToken{Name: devyreCarryFileName(), AccessToken: token, MadeAt: claude.SignedInAtText(madeAt),
+			HeldAt: now.UTC().Format(time.RFC3339), DueAt: now.Add(devyreReplacedHeldFor).UTC().Format(time.RFC3339),
+			For: []string{"acct-1"}, CarriedIn: carriedIn}
+	}
+	if !ledger.hold(held("devyre-test-own", made, false), held("devyre-test-carried", made.Add(time.Hour), true)) {
+		t.Fatal("not held")
+	}
+	for _, at := range []time.Time{made, made.Add(time.Hour)} {
+		if n, err := ledger.mark(devyreCarryFileName(), at, "", true, ""); err != nil || n != 1 {
+			t.Fatalf("mark %d %v", n, err)
+		}
+	}
+	h.devyreSettleHeld(context.Background(), now.Add(devyreReplacedTokenGrace+time.Minute))
+	if len(*ended) != 1 || (*ended)[0] != "devyre-test-own" {
+		t.Fatalf("ended %v, want the own token ended once due", *ended)
+	}
+	h.devyreSettleHeld(context.Background(), now.Add(devyreReplacedHeldFor+time.Hour))
+	if len(*ended) != 1 || len(ledger.listed()) != 0 {
+		t.Fatalf("ended %v, held %v: want the carried one forgotten at the backstop, never ended", *ended, ledger.listed())
+	}
+}
+
+// The carry's fourth attack (a nit): the ledger gave a token held for an account this computer
+// left back into its file as readily as any; only the app kept it from asking. It refuses.
+func TestDevyreATokenHeldForAnAccountLeftIsNeverPutBack(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "")
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	made := time.Now().Add(-48 * time.Hour)
+	ledger := h.devyreHeld()
+	ledger.hold(devyreHeldToken{Name: devyreCarryFileName(), AccessToken: "devyre-test-forget",
+		MadeAt: claude.SignedInAtText(made), HeldAt: time.Now().UTC().Format(time.RFC3339),
+		DueAt: time.Now().Add(devyreReplacedHeldFor).UTC().Format(time.RFC3339), For: []string{"acct-1"}, Forget: true})
+	if _, ok := ledger.take(devyreCarryFileName(), made, ""); ok {
+		t.Fatal("a token held for an account this computer left was taken to be put back")
+	}
+	if len(ledger.listed()) != 1 {
+		t.Fatalf("held %v, want it held still", ledger.listed())
 	}
 }
