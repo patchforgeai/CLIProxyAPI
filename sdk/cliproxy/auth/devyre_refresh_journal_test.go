@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/authseal"
 )
 
 // devyre: round 4 of Anvil's convenience audit, A3: a sign-out after an answer that never landed
@@ -17,7 +19,7 @@ import (
 
 func journalEntries(t *testing.T, dir string) map[string]journalEntry {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(dir, RefreshJournalName))
+	data, err := authseal.ReadFile(filepath.Join(dir, RefreshJournalName))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -155,5 +157,139 @@ func TestDevyreALostAnswerStaysKnownThroughARefreshThatDidNotGetOut(t *testing.T
 	manager.refreshAuth(context.Background(), auth.ID)
 	if status := SignInStatusOf(currentAuth(t, manager, auth.ID)); status.State != SignInEnded || status.Cause != SignInCauseAnswerLost {
 		t.Fatalf("J2: sign-in = %+v, want ended with its answer lost", status)
+	}
+}
+
+// sealAuthFiles gives the process a key for the auth files, as Anvil's router always has.
+func sealAuthFiles(t *testing.T) {
+	t.Helper()
+	if err := authseal.SetKey(bytes.Repeat([]byte{9}, authseal.KeySize)); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = authseal.SetKey(nil) })
+}
+
+// noSaveRetries keeps a failed save from being tried again on its own: the router "ends" first.
+func noSaveRetries(t *testing.T) {
+	t.Helper()
+	base, ceiling := saveRetryBase, saveRetryMax
+	saveRetryBase, saveRetryMax = time.Hour, time.Hour
+	t.Cleanup(func() { saveRetryBase, saveRetryMax = base, ceiling })
+}
+
+// Round 8 of Anvil's convenience audit, A3's F5: rotated tokens whose save failed (a locked token
+// file, a full disk) were held in memory alone, and the journal kept a digest: a crash or a kill
+// before a save landed lost the sign-in, its file holding the spent refresh token. The answer is
+// journaled, sealed, before its save is asked for, and the next start puts it back and saves it.
+func TestDevyreAnAnswerWhoseSaveNeverLandedIsPutBackAtTheNextStart(t *testing.T) {
+	sealAuthFiles(t)
+	noSaveRetries(t)
+	dir := t.TempDir()
+	store := newFlakyStore(0)
+	manager := NewManager(store, &RoundRobinSelector{}, nil)
+	manager.RegisterExecutor(&followingExecutor{schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: "claude"}, store: &store.memoryAuthTestStore})
+	if _, err := manager.Register(context.Background(), refreshableAuth("claude-a.json")); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetRefreshJournal(dir)
+	store.mu.Lock()
+	store.failures = 100
+	store.mu.Unlock()
+	manager.refreshAuth(context.Background(), "claude-a.json")
+	if got := savedRefreshToken(&store.memoryAuthTestStore, "claude-a.json"); got != "spent-refresh" {
+		t.Fatalf("the file holds %q, want the spent token while every save fails", got)
+	}
+	// Sealed as the token files are: no token reads in the journal.
+	raw, err := os.ReadFile(filepath.Join(dir, RefreshJournalName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !authseal.IsSealed(raw) || bytes.Contains(raw, []byte("rotated")) {
+		t.Fatalf("the journal is not sealed: %q", raw)
+	}
+
+	// The router is killed (no flush); the next one loads the file with the spent token.
+	next := newMemoryAuthTestStore()
+	store.mu.Lock()
+	for id, auth := range store.auths {
+		next.auths[id] = auth.Clone()
+	}
+	store.mu.Unlock()
+	manager2 := NewManager(next, &RoundRobinSelector{}, nil)
+	if err := manager2.Load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	manager2.SetRefreshJournal(dir)
+	got := currentAuth(t, manager2, "claude-a.json")
+	if authRefreshToken(got) != "rotated-refresh" || authAccessToken(got) != "rotated-access" {
+		t.Fatalf("after the start the credential holds %q, want the answer put back", authRefreshToken(got))
+	}
+	if saved := savedRefreshToken(next, "claude-a.json"); saved != "rotated-refresh" {
+		t.Fatalf("the file holds %q after the start, want the answer saved", saved)
+	}
+	// Saved, nothing of it is left, nor is its refresh an answer lost.
+	if entries := journalEntries(t, dir); len(entries) != 0 {
+		t.Fatalf("journal once the answer landed = %v", entries)
+	}
+}
+
+// Without a key the journal holds digests alone, as before: no token in a plaintext file.
+func TestDevyreWithoutAKeyTheJournalKeepsNoTokens(t *testing.T) {
+	noSaveRetries(t)
+	dir := t.TempDir()
+	store := newFlakyStore(0)
+	manager := NewManager(store, &RoundRobinSelector{}, nil)
+	manager.RegisterExecutor(&followingExecutor{schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: "claude"}, store: &store.memoryAuthTestStore})
+	if _, err := manager.Register(context.Background(), refreshableAuth("claude-a.json")); err != nil {
+		t.Fatal(err)
+	}
+	manager.SetRefreshJournal(dir)
+	store.mu.Lock()
+	store.failures = 100
+	store.mu.Unlock()
+	manager.refreshAuth(context.Background(), "claude-a.json")
+	raw, err := os.ReadFile(filepath.Join(dir, RefreshJournalName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte("rotated")) || bytes.Contains(raw, []byte("answer")) {
+		t.Fatalf("an unsealed journal holds tokens: %q", raw)
+	}
+}
+
+// An answer is put back only over a token it replaced: a file that holds another sign-in's, or the
+// answer's own, keeps what it holds, and the answer goes.
+func TestDevyreAJournaledAnswerNeverReplacesAnotherSignIn(t *testing.T) {
+	sealAuthFiles(t)
+	for name, held := range map[string]string{"another sign-in": "a-newer-sign-in", "the answer's own": "rotated-refresh"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			store := newMemoryAuthTestStore()
+			auth := refreshableAuth("claude-a.json")
+			auth.Metadata["refresh_token"] = held
+			store.auths[auth.ID] = auth
+			manager := NewManager(store, &RoundRobinSelector{}, nil)
+			if err := manager.Load(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			index := currentAuth(t, manager, auth.ID).SignInIndex()
+			data, err := json.Marshal(map[string]journalEntry{index: {Answer: &journalAnswer{
+				Tokens:   map[string]any{"access_token": "rotated-access", "refresh_token": "rotated-refresh"},
+				Replaces: []string{tokenDigest("spent-refresh")},
+			}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := authseal.WriteFile(filepath.Join(dir, RefreshJournalName), data); err != nil {
+				t.Fatal(err)
+			}
+			manager.SetRefreshJournal(dir)
+			if got := authRefreshToken(currentAuth(t, manager, auth.ID)); got != held {
+				t.Fatalf("the credential holds %q, want %q kept", got, held)
+			}
+			if entries := journalEntries(t, dir); len(entries) != 0 {
+				t.Fatalf("journal = %v, want the answer dropped", entries)
+			}
+		})
 	}
 }

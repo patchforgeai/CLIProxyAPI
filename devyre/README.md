@@ -217,7 +217,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/auth/devyre_terms_try.go` | At a terms hold's end the router asks itself whether the account's terms were accepted (`devyreTryTerms`), one request through its executor, marked as any request's |
 | `sdk/cliproxy/auth/devyre_carry.go` | A carried long-lived token's name among the computers (`LongLivedMadeAt`, `CarriedIn`), and what another computer found of it told the manager (`DevyreEndCarried`, `DevyreHoldTermsFrom`) |
 | `sdk/cliproxy/auth/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token: `LongLived`, a Claude credential that `SetupTokenMarked` (its mark, `setup_token`, or a scope without the profile; the executor's reading too), `keepsSignIn` (its 401 a passing refusal), `longLivedEnd` (ended past its end), and the API's words that end it (`devyreLongLivedRefusal`, `devyreEndLongLivedSignIn`) |
-| `sdk/cliproxy/auth/devyre_refresh_journal.go` | The journal of the refreshes whose answer has not reached the token file (`.devyre-refreshes`, `SetRefreshJournal`): what an ended sign-in's `cause` `answer_lost` is told by |
+| `sdk/cliproxy/auth/devyre_refresh_journal.go` | The journal of the refreshes whose answer has not reached the token file (`.devyre-refreshes`, `SetRefreshJournal`, sealed with the auth files): what an ended sign-in's `cause` `answer_lost` is told by, and the answers whose save never landed, put back at the next start |
 | `sdk/cliproxy/auth/devyre_sign_in_test.go` | A refresh keeps the earlier end and learns none it had not kept; a new sign-in takes nothing of the old one's end |
 | `internal/logging/devyre_redact.go`, `devyre_redact_test.go` | The log's redaction ("The log names no address"): `NameCredential`, `CredentialGone`, `Redact`, `AddressesIn`; tested for each form of a name (a Windows path quoted and with forward slashes, a lower-cased ID, URL-escaped), a shared address naming neither, a credential gone keeping its label until 256 others went, a bare word, a short name and a module's version left as they are |
 | `internal/logging/devyre_sent_with.go` | Which token the last upstream request of a client request carried: `NoteSentWith`, `TakeSentWith`, kept in its response holder (`requestmeta.go` has the field) |
@@ -769,6 +769,17 @@ router ended before the entry went) and is no lost answer. The sign-in that then
 cause in its token file and lists it (`sign_in.cause` `answer_lost`, beside its `reason`, which
 still says what the provider answered and whether the last access token serves on), unless it
 ended at the provider's own time limit, which would have ended it all the same.
+
+An answer that arrived is journaled too, before its save is asked for (`journalAnswered`; round 8
+of Anvil's convenience audit, A3's F5): its tokens and the refresh tokens it replaces, until a save
+of the credential lands. Before, a save that kept failing (a locked token file, a full disk) held
+the rotated tokens in memory alone, and a crash or a kill meanwhile lost the sign-in. A router that
+starts puts each such answer back in its credential where the token file still holds a refresh
+token the answer replaced, logs it (`step` `restore`), and saves it as a refresh's save is, tried
+again until it lands; the refresh it answered is then no lost answer. A file that holds the answer's
+own tokens, or another sign-in's, keeps them, and the answer goes. Answers are kept only while the
+auth files are sealed: the journal is then sealed as they are (`authseal.WriteFile`, its name bound
+in); a router without a key keeps digests alone, as before.
 
 ### Refreshes spread out
 

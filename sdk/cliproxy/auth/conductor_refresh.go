@@ -726,6 +726,9 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if spent := authRefreshToken(base); spent != "" && spent != authRefreshToken(updated) {
 		m.noteSpentRefreshToken(id, spent)
 	}
+	// devyre: the answer is journaled, sealed, before its save is asked for: a save that does not
+	// land before a crash or a kill is put back at the next start (devyre_refresh_journal.go).
+	m.journalAnswered(base, updated)
 	saved, errUpdate := m.UpdateRefreshedAuth(saveCtx, base, updated)
 	if errUpdate != nil {
 		if errors.Is(errUpdate, errRefreshSuperseded) {

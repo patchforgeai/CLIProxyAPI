@@ -9,15 +9,26 @@ package auth
 // never landed, across a restart; one whose answer was lost on the wire in this run says the same,
 // and both stay known through refreshes that fail in passing until one is answered. A sign-in that
 // then ends is listed with the cause (`cause` "answer_lost", noteSignInEndCause), so the app can say
-// why, unless it ended at the provider's own time limit, which would have ended it all the same. Credentials are named by their index (SignInIndex), never by their file's
-// name, which holds the address.
+// why, unless it ended at the provider's own time limit, which would have ended it all the same.
+// Credentials are named by their index (SignInIndex), never by their file's name, which holds the
+// address.
+//
+// An answer that arrived keeps its tokens there too, before its save is asked for, until a save
+// lands (round 8 of the audit, A3's F5): a token file that cannot be written (a locked file, a full
+// disk) left the rotated tokens in memory alone, and a crash or a kill meanwhile lost the sign-in.
+// The next start puts them back in the credential whose file still holds a refresh token they
+// replace, and writes them. They are kept only while the router seals its auth files (authseal:
+// the journal is then sealed as they are, with its own name bound in); without a key the journal
+// holds digests alone, as before.
 
 import (
+	"context"
 	"encoding/json"
-	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/authseal"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -26,11 +37,39 @@ import (
 const RefreshJournalName = ".devyre-refreshes"
 
 // journalEntry is one credential's refresh whose answer has not landed: the digest of the refresh
-// token it was sent with, and whether its answer is known lost (the router ended before it landed,
-// or it was lost on the wire).
+// token it was sent with (empty once that refresh is settled), and whether its answer is known lost
+// (the router ended before it landed, or it was lost on the wire); and the newest answer whose save
+// has not landed, while the auth files are sealed.
 type journalEntry struct {
-	Token string `json:"token"`
-	Lost  bool   `json:"lost,omitempty"`
+	Token  string         `json:"token,omitempty"`
+	Lost   bool           `json:"lost,omitempty"`
+	Answer *journalAnswer `json:"answer,omitempty"`
+}
+
+// journalAnswer is a refresh's answer whose save has not landed: its tokens (the credential's
+// metadata that IsAuthTokenPayloadKey names), and the digests of the refresh tokens it replaces,
+// its refresh's and those of earlier answers that never landed either, newest first: a token file
+// holding one of them is older than the answer.
+type journalAnswer struct {
+	Tokens   map[string]any `json:"tokens"`
+	Replaces []string       `json:"replaces"`
+}
+
+// journalAnswerReplacesKept is how many replaced refresh tokens an answer remembers.
+const journalAnswerReplacesKept = 4
+
+// empty reports whether the entry holds nothing: no refresh unsettled, no answer unsaved.
+func (e journalEntry) empty() bool {
+	return e.Token == "" && !e.Lost && e.Answer == nil
+}
+
+// put stores entry at index, or removes it when it holds nothing.
+func putJournalEntry(entries map[string]journalEntry, index string, entry journalEntry) {
+	if entry.empty() {
+		delete(entries, index)
+		return
+	}
+	entries[index] = entry
 }
 
 type refreshJournal struct {
@@ -40,32 +79,153 @@ type refreshJournal struct {
 }
 
 // SetRefreshJournal keeps the journal in dir (the auth folder), and reads what a router before
-// left in it: each entry there is an answer that never landed.
+// left in it: each refresh there is an answer that never landed, and each answer kept there whose
+// save never landed is put back in its credential and saved (restoreJournaledAnswers). The
+// credentials are loaded first (Manager.Load).
 func (m *Manager) SetRefreshJournal(dir string) {
 	if m == nil || dir == "" {
 		return
 	}
 	j := &m.devyre.journal
 	j.mu.Lock()
-	defer j.mu.Unlock()
 	j.path = filepath.Join(dir, RefreshJournalName)
 	j.entries = make(map[string]journalEntry)
-	data, err := os.ReadFile(j.path)
-	if err != nil {
-		return
-	}
 	var kept map[string]journalEntry
-	if json.Unmarshal(data, &kept) != nil {
-		return
+	if data, err := authseal.ReadFile(j.path); err == nil {
+		_ = json.Unmarshal(data, &kept)
 	}
+	lost := 0
 	for index, entry := range kept {
-		entry.Lost = true
-		j.entries[index] = entry
+		if entry.Token != "" {
+			entry.Lost = true
+			lost++
+		}
+		putJournalEntry(j.entries, index, entry)
 	}
-	if len(j.entries) > 0 {
-		log.WithFields(log.Fields{"credentials": len(j.entries)}).
+	if lost > 0 {
+		log.WithFields(log.Fields{"credentials": lost}).
 			Info("the last router ended before the answers of some refreshes reached their token files")
 	}
+	answers := make(map[string]journalAnswer)
+	for index, entry := range j.entries {
+		if entry.Answer != nil {
+			answers[index] = *entry.Answer
+		}
+	}
+	j.mu.Unlock()
+	m.restoreJournaledAnswers(answers)
+}
+
+// restoreJournaledAnswers puts each answer the journal kept back in its credential (by index),
+// where the credential's token file still holds a refresh token the answer replaces: the answer
+// arrived and its save never landed. The refresh it answered was no lost answer, and the save is
+// asked for as a refresh's is, tried again until it lands. An answer whose credential is gone, or
+// whose file holds its tokens or another sign-in's, is dropped.
+func (m *Manager) restoreJournaledAnswers(answers map[string]journalAnswer) {
+	if len(answers) == 0 {
+		return
+	}
+	byIndex := make(map[string]*Auth)
+	m.mu.RLock()
+	for _, auth := range m.auths {
+		if auth != nil {
+			byIndex[auth.SignInIndex()] = auth.Clone()
+		}
+	}
+	m.mu.RUnlock()
+	for index, answer := range answers {
+		auth := byIndex[index]
+		held := ""
+		if auth != nil {
+			held = tokenDigest(authRefreshToken(auth))
+		}
+		answered := tokenDigest(stringOf(answer.Tokens["refresh_token"]))
+		if auth == nil || held == "" || held == answered || !slices.Contains(answer.Replaces, held) {
+			m.journalChangeIndex(index, func(entry journalEntry) journalEntry {
+				entry.Answer = nil
+				return entry
+			})
+			continue
+		}
+		// Its own refresh was answered: no answer of it is lost. One sent later with the answer's
+		// refresh token stays as it is (its token may be spent).
+		m.journalChangeIndex(index, func(entry journalEntry) journalEntry {
+			if slices.Contains(answer.Replaces, entry.Token) {
+				entry.Token, entry.Lost = "", false
+			}
+			return entry
+		})
+		updated := auth.Clone()
+		applyTokenPayload(updated, answer.Tokens)
+		// The file holds a refresh token the answer replaced: the watcher reading it back keeps
+		// the answer's (keepUnspentTokens).
+		m.noteSpentRefreshToken(auth.ID, authRefreshToken(auth))
+		fields := signInLogFields(auth)
+		fields["step"] = "restore"
+		if _, err := m.UpdateRefreshedAuth(context.Background(), auth, updated); err != nil {
+			log.WithFields(fields).Warnf("could not put back the tokens of %s that the last router refreshed and never saved: %v", signInName(auth), err)
+			continue
+		}
+		log.WithFields(fields).Infof("put back the tokens of %s that the last router refreshed and never saved", signInName(auth))
+	}
+}
+
+// applyTokenPayload makes tokens auth's token payload (IsAuthTokenPayloadKey): its own payload's
+// keys that tokens lacks go, as a refresh's answer replaces them.
+func applyTokenPayload(auth *Auth, tokens map[string]any) {
+	if auth.Metadata == nil {
+		auth.Metadata = make(map[string]any)
+	}
+	for key := range auth.Metadata {
+		if _, kept := tokens[key]; !kept && IsAuthTokenPayloadKey(key) {
+			delete(auth.Metadata, key)
+		}
+	}
+	for key, value := range tokens {
+		if IsAuthTokenPayloadKey(key) {
+			auth.Metadata[key] = value
+		}
+	}
+}
+
+// tokenPayload is auth's token payload (IsAuthTokenPayloadKey), copied.
+func tokenPayload(auth *Auth) map[string]any {
+	tokens := make(map[string]any)
+	for key, value := range auth.Metadata {
+		if IsAuthTokenPayloadKey(key) {
+			tokens[key] = value
+		}
+	}
+	return tokens
+}
+
+func stringOf(value any) string {
+	text, _ := value.(string)
+	return text
+}
+
+// journalAnswered keeps a refresh's answer (updated) until its save lands, before the save is
+// asked for: what the next start puts back if it never does. Only while the auth files are sealed,
+// and only an answer that replaced the refresh token (one that kept it loses nothing unsaved).
+func (m *Manager) journalAnswered(base, updated *Auth) {
+	spent, answered := authRefreshToken(base), authRefreshToken(updated)
+	if !authseal.Enabled() || spent == "" || answered == "" || spent == answered {
+		return
+	}
+	m.journalChange(base, func(entries map[string]journalEntry, index string) bool {
+		entry := entries[index]
+		replaces := []string{tokenDigest(spent)}
+		if entry.Answer != nil {
+			for _, each := range entry.Answer.Replaces {
+				if !slices.Contains(replaces, each) && len(replaces) < journalAnswerReplacesKept {
+					replaces = append(replaces, each)
+				}
+			}
+		}
+		entry.Answer = &journalAnswer{Tokens: tokenPayload(updated), Replaces: replaces}
+		entries[index] = entry
+		return true
+	})
 }
 
 // journalBegin notes a refresh of auth about to be sent, before it is. An entry kept for another
@@ -77,7 +237,7 @@ func (m *Manager) journalBegin(auth *Auth) {
 		token := tokenDigest(authRefreshToken(auth))
 		entry := entries[index]
 		if entry.Token != token {
-			entry = journalEntry{Token: token}
+			entry.Token, entry.Lost = token, false // an unsaved answer stays: the file is older
 		}
 		entries[index] = entry
 		return true
@@ -99,7 +259,8 @@ func (m *Manager) journalFailed(auth *Auth, lost bool) {
 		case ok && entry.Lost:
 			return false
 		default:
-			delete(entries, index)
+			entry.Token = ""
+			putJournalEntry(entries, index, entry)
 			return ok
 		}
 	})
@@ -114,16 +275,27 @@ func (m *Manager) journalSettled(auth *Auth) {
 	})
 }
 
-// journalLanded notes a save of auth that landed: its entry goes once the file holds another
-// refresh token than the one its refresh was sent with (that refresh's answer landed).
+// journalLanded notes a save of auth that landed: its refresh is settled once the file holds
+// another refresh token than the one it was sent with (that refresh's answer landed), and its
+// unsaved answer goes once the file holds none it replaces (it holds the answer's tokens, or newer).
 func (m *Manager) journalLanded(auth *Auth) {
 	m.journalChange(auth, func(entries map[string]journalEntry, index string) bool {
 		entry, ok := entries[index]
-		if !ok || entry.Token == tokenDigest(authRefreshToken(auth)) {
+		if !ok {
 			return false
 		}
-		delete(entries, index)
-		return true
+		landed := tokenDigest(authRefreshToken(auth))
+		changed := false
+		if entry.Token != "" && entry.Token != landed {
+			entry.Token, entry.Lost, changed = "", false, true
+		}
+		if entry.Answer != nil && !slices.Contains(entry.Answer.Replaces, landed) {
+			entry.Answer, changed = nil, true
+		}
+		if changed {
+			putJournalEntry(entries, index, entry)
+		}
+		return changed
 	})
 }
 
@@ -160,35 +332,28 @@ func (m *Manager) journalChange(auth *Auth, change func(entries map[string]journ
 	}
 }
 
-// writeLocked writes the journal whole, synced, then renamed over the old one and its folder
-// synced, so a crash leaves the old journal or the new one.
+// journalChangeIndex changes the entry at index, when there is one, and writes the journal.
+func (m *Manager) journalChangeIndex(index string, change func(entry journalEntry) journalEntry) {
+	j := &m.devyre.journal
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	entry, ok := j.entries[index]
+	if j.path == "" || !ok {
+		return
+	}
+	putJournalEntry(j.entries, index, change(entry))
+	j.writeLocked()
+}
+
+// writeLocked writes the journal whole, sealed while the auth files are (authseal.WriteFile: a
+// temporary file synced, renamed over the old one, its folder synced), so a crash leaves the old
+// journal or the new one.
 func (j *refreshJournal) writeLocked() {
 	data, err := json.Marshal(j.entries)
 	if err != nil {
 		return
 	}
-	temp := j.path + ".tmp"
-	file, err := os.OpenFile(temp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-	if err != nil {
+	if err := authseal.WriteFile(j.path, data); err != nil {
 		log.Warnf("could not write the refresh journal: %v", err)
-		return
-	}
-	_, errWrite := file.Write(data)
-	errSync := file.Sync()
-	errClose := file.Close()
-	if errWrite != nil || errSync != nil || errClose != nil {
-		_ = os.Remove(temp)
-		log.Warnf("could not write the refresh journal")
-		return
-	}
-	if err := os.Rename(temp, j.path); err != nil {
-		_ = os.Remove(temp)
-		log.Warnf("could not write the refresh journal: %v", err)
-		return
-	}
-	// A folder's sync is not taken everywhere (Windows): the rename stands either way.
-	if dir, err := os.Open(filepath.Dir(j.path)); err == nil {
-		_ = dir.Sync()
-		_ = dir.Close()
 	}
 }
