@@ -883,6 +883,15 @@ the only ones left. So:
   spent token over its successor's. Anvil's supervisor restarts a router on a moved port while the
   old one may still be exiting; both refreshing a credential that came due would spend its token
   twice, and one of them would get `invalid_grant`.
+- The holder says who it is in `.router.lock` (`authdir.Holder`, 2026-12-04, round 8 of Anvil's
+  convenience audit, A4's F7): its pid, the pid of the process that started it (its supervising
+  server), its program's path and since when, after the file's first byte, which the lock covers
+  on Windows; it clears them as it lets go. A router that gives up waiting names the holder in its
+  error (`another router holds the auth folder: pid …`) and exits 75 (`authdir.ExitHeld`), any
+  other failed start 1. A router whose server crashed and that
+  then hung held the folder for good, unnamed: every router after it waited, failed and was started
+  again. Anvil's supervisor reads the record once a start fails (`authdir.ReadHolder`'s format) and
+  ends a holder whose server is gone, or says what holds the folder.
 - The folder is synced after each rename (2026-11-28, `syncDir`, `internal/authseal`): without it,
   a crash or a power cut right after a save could leave the folder naming the old file, and the
   refresh token the provider already replaced would be sent again and refused for good. A file

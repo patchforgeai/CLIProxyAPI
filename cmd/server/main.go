@@ -20,6 +20,7 @@ import (
 	"github.com/joho/godotenv"
 	configaccess "github.com/router-for-me/CLIProxyAPI/v8/internal/access/config_access"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/authdir"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/buildinfo"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cmd"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -841,7 +842,12 @@ func main() {
 			misc.StartAntigravityVersionUpdater(context.Background())
 			startModelCatalogUpdaters(localModel, cfg.Home.Enabled)
 			if errRun := cmd.StartServiceWithPluginHost(cfg, configFilePath, password, pluginHost, serverOptions...); errRun != nil {
-				os.Exit(1) // devyre: a supervisor sees a failure (another router holds the auth folder)
+				// devyre: a supervisor sees a failure, and tells one whose auth folder another router
+				// holds by its code (authdir.ExitHeld), to read who holds it.
+				if errors.Is(errRun, authdir.ErrHeld) {
+					os.Exit(authdir.ExitHeld)
+				}
+				os.Exit(1)
 			}
 		}
 	}

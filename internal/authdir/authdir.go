@@ -3,13 +3,24 @@
 // use, so two routers on one folder (an old one still exiting while its replacement starts, which
 // Anvil's supervisor does on a restart) can spend the same token, and the one that loses gets
 // invalid_grant: a sign-in lost for good.
+//
+// The router that holds a folder says who it is in the lock file (Holder: its pid, its parent's,
+// its program, since when), and one that finds the folder held names that router. A router whose
+// server crashed and that then hung held the folder for good, and every router started after it
+// waited, failed and was started again, the accounts "not running" with no cause shown (round 8 of
+// Anvil's convenience audit, A4's F7): its supervisor reads the holder and ends a router left by a
+// server that is gone, or says what holds the folder.
 package authdir
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -26,6 +37,10 @@ var tryLockHook func(*os.File) (bool, error)
 
 // ErrHeld: another process holds the folder.
 var ErrHeld = errors.New("another router holds the auth folder")
+
+// ExitHeld is the code a router exits with when another holds its auth folder (EX_TEMPFAIL): its
+// supervisor reads the holder's record then (ReadHolder), and any other failure exits 1.
+const ExitHeld = 75
 
 // ErrUnsupported: the folder's filesystem takes no lock (some network and FUSE ones). A router
 // then runs without one, as before there was any.
@@ -46,6 +61,70 @@ func Unheld() bool { return unheld.Load() }
 type Lock struct {
 	file *os.File
 	path string
+}
+
+// Holder is what the router that holds a folder writes of itself in the lock file, after its
+// first byte (the byte the lock covers on Windows, which no other process may read there).
+type Holder struct {
+	// PID is the router's process.
+	PID int `json:"pid"`
+	// Parent is the process that started it: its supervising server, whose end leaves it stale.
+	Parent int `json:"parent"`
+	// Program is the router's executable, by its path (os.Executable): what tells it from a
+	// process that took its pid since.
+	Program string `json:"program"`
+	// Since is when it took the hold (RFC 3339).
+	Since string `json:"since"`
+}
+
+// holderOffset is where the holder's record starts in the lock file.
+const holderOffset = 1
+
+// String names the holder for a log line or an error.
+func (h Holder) String() string {
+	return fmt.Sprintf("pid %d (%s, started by pid %d, holding since %s)", h.PID, h.Program, h.Parent, h.Since)
+}
+
+// ReadHolder reads what the router that holds (or last held) dir wrote of itself; false when the
+// lock file holds no record (no router took it yet, or the last one let go).
+func ReadHolder(dir string) (Holder, bool) {
+	file, err := os.Open(filepath.Join(dir, FileName))
+	if err != nil {
+		return Holder{}, false
+	}
+	defer func() { _ = file.Close() }()
+	data, err := io.ReadAll(io.NewSectionReader(file, holderOffset, 4096))
+	if err != nil {
+		return Holder{}, false
+	}
+	var holder Holder
+	if json.Unmarshal(bytes.TrimSpace(data), &holder) != nil || holder.PID <= 0 {
+		return Holder{}, false
+	}
+	return holder, true
+}
+
+// writeHolder writes this process's record into the lock file it holds. A record that cannot be
+// written takes nothing from the hold: the folder is held all the same, its holder unnamed.
+func writeHolder(file *os.File) {
+	program, err := os.Executable()
+	if err != nil {
+		program = ""
+	}
+	record, err := json.Marshal(Holder{
+		PID:     os.Getpid(),
+		Parent:  os.Getppid(),
+		Program: program,
+		Since:   time.Now().UTC().Format(time.RFC3339),
+	})
+	if err != nil {
+		return
+	}
+	content := append([]byte(strings.Repeat("\n", holderOffset)), record...)
+	content = append(content, '\n')
+	if file.Truncate(0) == nil {
+		_, _ = file.WriteAt(content, 0)
+	}
 }
 
 // Acquire holds dir for this process, waiting up to wait for another process that holds it to
@@ -75,21 +154,26 @@ func Acquire(dir string, wait time.Duration) (*Lock, error) {
 			return nil, fmt.Errorf("authdir: lock %s: %w", path, errLock)
 		}
 		if held {
+			writeHolder(file)
 			return &Lock{file: file, path: path}, nil
 		}
 		if !time.Now().Before(deadline) {
 			_ = file.Close()
+			if holder, named := ReadHolder(dir); named {
+				return nil, fmt.Errorf("authdir: %s: %w: %s", dir, ErrHeld, holder)
+			}
 			return nil, fmt.Errorf("authdir: %s: %w", dir, ErrHeld)
 		}
 		time.Sleep(pollEvery)
 	}
 }
 
-// Release lets go of the folder. Exiting does too.
+// Release lets go of the folder, its record cleared first. Exiting lets go too, the record left.
 func (l *Lock) Release() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
+	_ = l.file.Truncate(0)
 	unlock(l.file)
 	err := l.file.Close()
 	l.file = nil
