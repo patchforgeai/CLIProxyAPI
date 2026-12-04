@@ -207,6 +207,8 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/api/handlers/openai/devyre_unroutable_model_test.go` | The websocket exposes the router's own answer and keeps an upstream's `model_not_found` silent; over the real socket, a model nobody serves gets an `error` event, not a closed socket |
 | `sdk/api/handlers/openai/devyre_responses_socket.go` | `devyreStartSocketReader`: the one reader of a Responses websocket client, in both modes; it hands each `response.interrupt` to `devyreInterruptResponse`, queues every other frame, and cancels the request with the read error when the client leaves |
 | `sdk/api/handlers/openai/devyre_responses_socket_test.go` | The real handler, auth manager and Codex executor against a scripted upstream websocket (the harness the interrupt tests share); a client that closes its socket mid-response closes the upstream socket, in both modes |
+| `sdk/api/handlers/openai/devyre_responses_close.go` | `closeForSilentUpstreamError`: an upstream failure the client is not shown ends its socket with a close frame (1013 for a 429 or a 503, else 1011) naming the upstream's status and error code alone, never a bare close; `isUpstreamCapacityError`: a 429 "at capacity" that is no account's usage limit, shown to the client as the upstream said it |
+| `sdk/api/handlers/openai/devyre_responses_close_test.go` | The close frame's code and reason for a capacity, a credential and a transport failure, with nothing of their messages or addresses |
 | `sdk/api/handlers/openai/devyre_responses_interrupt.go` | `devyreInterruptResponse`: the interrupt through the Codex executor, or answered locally, never with an error; the connection's live credential check |
 | `sdk/api/handlers/openai/devyre_responses_interrupt_test.go` | In both modes: what Codex does on a steer (the interrupt unchanged on the upstream socket, its zero-output end passed through, the next create on the same socket, no error); interrupts before any response, after one ended and for an unknown id, answered without reaching upstream; the disabled-credential refusal |
 | `sdk/auth/devyre_filestore_seal_test.go` | The store with a key: a sign-in's file and a refresh's written sealed and listed back, an unchanged save not written, another key's file replaced by a save, nothing sealed listed without the key |
@@ -1000,6 +1002,21 @@ scheduler and the mixed-provider scheduler decide it alike. Before the router he
 credential's 30-minute retry as a reason to answer 503, and ended such a request with the 401,
 which Claude Code reports as a sign-in to fix (checked against Anvil's live test of the router
 build, `apps/server/src/router/limitBesideSignedOut.test.ts`).
+
+### A websocket the upstream failed ends with a close frame
+
+On 2026-12-03 OpenAI refused a Codex turn over the websocket with a 429 "Codex is at capacity,
+please try again later" (type `rate_limit_error`, code `turn_rate_limit_exceeded`), for one model.
+Upstream keeps credential, quota and transport failures from the client so it reconnects and
+another credential may serve; it did so by closing the client's TCP connection with no close
+frame, which Codex reported as "Connection reset without closing handshake", retried five times
+over about 47 s and fell back to HTTPS, where the router's own retries met the same 429. Now such
+a failure ends the socket with a close frame (`closeForSilentUpstreamError`: 1013 for a 429 or a
+503, else 1011, its reason the upstream's status and error code or type alone, never a message, an
+address or a credential), and a 429 that says "at capacity" and is no account's
+`usage_limit_reached` is shown to the client as the upstream said it
+(`isUpstreamCapacityError`): no other credential and no reconnect serves it for now. Anvil reads it
+as the provider's outage, which passes (providers/codex/failures.ts).
 
 ### Every account reconnecting is a passing refusal
 

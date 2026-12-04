@@ -265,6 +265,10 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	if handlers.IsUnroutableModel(errMsg.Error) || handlers.IsModelsNotKnownYet(errMsg.Error) {
 		return true
 	}
+	// devyre: nor the service or the model at capacity (devyre_responses_close.go).
+	if isUpstreamCapacityError(errMsg) {
+		return true
+	}
 	return clienterror.IsRequestFault(responsesWebsocketErrorStatus(errMsg), errMsg.Error)
 }
 
@@ -281,7 +285,8 @@ func writeResponsesWebsocketTerminalError(
 		if wsTimelineLog != nil && errMsg != nil {
 			appendWebsocketTimelineDisconnect(wsTimelineLog, errMsg.Error, time.Now())
 		}
-		_, errClose := writer.closeWithoutError()
+		// devyre: with a close frame that says so, never a bare close (devyre_responses_close.go).
+		_, errClose := writer.closeForSilentUpstreamError(errMsg)
 		if errClose != nil {
 			return nil, false, errClose
 		}

@@ -2745,6 +2745,19 @@ func TestResponsesUpstreamErrorBodyDrivesExposure(t *testing.T) {
 		{name: "payment required", status: http.StatusPaymentRequired, body: "insufficient credits"},
 		{name: "forbidden", status: http.StatusForbidden, body: "forbidden"},
 		{name: "too many requests", status: http.StatusTooManyRequests, body: "usage limit reached"},
+		// devyre: the service at capacity, which no other account or reconnect serves for now
+		// (Codex, 2026-12-03); an account's usage limit stays silent for the failover.
+		{
+			name:   "service at capacity",
+			status: http.StatusTooManyRequests,
+			body:   `{"status":429,"error":{"type":"rate_limit_error","code":"turn_rate_limit_exceeded","message":"Codex is at capacity, please try again later"}}`,
+			want:   true,
+		},
+		{
+			name:   "usage limit worded as capacity",
+			status: http.StatusTooManyRequests,
+			body:   `{"error":{"type":"usage_limit_reached","message":"at capacity for your plan"}}`,
+		},
 		{name: "request timeout", status: http.StatusRequestTimeout, body: "timeout"},
 		{name: "bad gateway", status: http.StatusBadGateway, body: "bad gateway"},
 		{
@@ -3166,11 +3179,21 @@ func TestResponsesWebsocketHidesNonClientUpstreamDisconnectErrors(t *testing.T) 
 			if errRead == nil {
 				t.Fatalf("non-client upstream error was exposed: %s", payload)
 			}
-			// Nothing may be written downstream: no error frame and no close frame
-			// carrying proxy-internal detail, so the client just reconnects.
+			// devyre: no error frame, and a close frame that says the upstream failed with no
+			// proxy-internal detail (no address, no message), so the client just reconnects,
+			// never a bare close it reports as a reset (devyre_responses_close.go).
 			var closeErr *websocket.CloseError
-			if errors.As(errRead, &closeErr) && closeErr.Code != websocket.CloseAbnormalClosure {
-				t.Fatalf("non-client upstream error produced a close frame: %#v", closeErr)
+			if !errors.As(errRead, &closeErr) ||
+				(closeErr.Code != websocket.CloseInternalServerErr && closeErr.Code != websocket.CloseTryAgainLater) {
+				t.Fatalf("non-client upstream error ended without a close frame: %v", errRead)
+			}
+			for _, detail := range []string{"198.18", "145.223", "Invalid token", "usage limit has been"} {
+				if strings.Contains(closeErr.Text, detail) {
+					t.Fatalf("close frame carries proxy-internal detail %q: %q", detail, closeErr.Text)
+				}
+			}
+			if !strings.HasPrefix(closeErr.Text, "upstream") {
+				t.Fatalf("close frame does not say the upstream failed: %q", closeErr.Text)
 			}
 		})
 	}

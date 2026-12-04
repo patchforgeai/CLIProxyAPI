@@ -193,7 +193,8 @@ func (w *responsesWebsocketWriter) closeForUpstreamDisconnect(err error) {
 
 	errMsg := handlers.ExecutionErrorMessage(err)
 	if !shouldExposeResponsesUpstreamError(errMsg) {
-		_, _ = w.closeWithoutError()
+		// devyre: with a close frame that says so, never a bare close (devyre_responses_close.go).
+		_, _ = w.closeForSilentUpstreamError(errMsg)
 		return
 	}
 	payload, errBuild := buildResponsesWebsocketErrorPayload(errMsg)
