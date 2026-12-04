@@ -227,6 +227,12 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/auth/devyre_refresh_save.go` | Where a refresh's tokens go (`rebaseRefreshedAuth`: to a credential registered again that still holds the spent token, never over a new sign-in's), and the work after the save (`followRefresh`) |
 | `sdk/cliproxy/auth/devyre_refresh_save_test.go` | The rotated tokens on disk before the profile lookup; saved when the caller went away; carried onto a credential registered again; never over a new sign-in |
 | `internal/runtime/executor/devyre_claude_after_refresh_test.go` | Claude's profile looked up after the refresh with the new token, only a change coming back, a failed lookup erasing nothing |
+| `sdk/cliproxy/auth/devyre_read_refusal.go` | A read the API refused (a 401 on a live token) renews it once (`RenewForRead`), a 401 again held and listed as a request's (`NoteReadRefused`), a read that works clears it (`NoteReadAnswered`): "A read the API refuses" |
+| `sdk/cliproxy/auth/devyre_read_refusal_test.go` | A read renewed once and made again; refused again, retrying then refusing, never ended, nothing moved while held; a renewal the token endpoint refuses ends it; a token that ran out and an API key's 401 change nothing |
+| `internal/api/handlers/management/devyre_read_refusal.go` | `api-call`'s and the idle poll's reads through `devyreReadAnswer`; what is kept of a refusal's body (`devyreRefusalWords`) |
+| `internal/api/handlers/management/devyre_read_refusal_test.go` | `api-call` against a stand-in chatgpt.com: renewed once and asked again, refused again and listed reconnecting, a refused renewal ending the sign-in |
+| `sdk/cliproxy/devyre_lookup_refusal.go` | The model learners' lookups through `devyreLookUp`: a 401 renews once and looks again |
+| `sdk/cliproxy/devyre_lookup_refusal_test.go` | A lookup renewed once and made again; refused again and listed reconnecting |
 | `sdk/cliproxy/auth/devyre_save_retry.go` | A failed save tried again until one lands (`devyreNoteSave`), and once more at shutdown (`FlushPendingSaves`); the save watermark as the last write that landed (`admits`, `landed`); the refresh tokens spent here, and a file holding one kept from putting it back (`keepUnspentTokens`) |
 | `sdk/cliproxy/auth/devyre_save_retry_test.go` | A refresh's failed save tried until it lands, logged when it does; a shutdown's last try; the watermark against the watcher's skipped saves and a new sign-in; a file with a spent token |
 | `sdk/cliproxy/devyre_settle.go` | `devyreSettleCredentials`, `devyreFlushCredentials`: as the service stops, the refreshes in flight waited for and the unsaved credentials flushed; `devyreHoldAuthDir`, `devyreReleaseAuthDir`: the auth folder held while it runs |
@@ -754,6 +760,30 @@ sign-in: the round that listed it as ended after two tries (`api_refused`, never
 provider's incident that outlasts the 30-minute hold a sign-out of every account, with nothing to
 clear it but a request the app no longer sent. Only the provider's own answer to a refresh ends a
 sign-in.
+
+**A read the API refuses** (`devyre_read_refusal.go`; round 9 of Anvil's convenience audit,
+X-A1). An account's own reads carry its access token as a request does: its usage, usage resets and
+profile through `api-call` (`APICall`, and the idle quota poller's `pollUsage`), and its model
+catalog (the Claude and Codex learners, `devyreLookUp`). Before, only a request's 401 renewed a
+token (`tryRefreshAfterUnauthorized`) or held the credential: on 2026-12-04 chatgpt.com refused an
+account's token on every read for hours (its resets asked for every 2 minutes, its catalog every few
+minutes) while the credential was listed as fine and nothing renewed it. Now a read's 401 on a
+token that has not run out renews it once (`Manager.RenewForRead`: the one another renewal put in
+place meanwhile, else a refresh now) and is made again with the renewed token. A 401 again is the
+API refusing it, taken as a request's 401 is (`NoteReadRefused`, through `MarkResult`): held 30
+minutes, listed `retrying` `unauthorized`, then `refusing` once it refused a just-renewed token at
+two tries in a row; never ended. A read that works on the token the credential holds clears that
+(`NoteReadAnswered`): the counted refusals, the kept `api_refused_since` and a hold the refusal put
+on the credential as a whole go, as for a request that works, and a limit's hold stays. Only the
+token endpoint's own answer to the renewal ends a sign-in (a revoked ChatGPT sign-in's 401 there).
+A token that ran out says nothing by its 401: the refresh loop renews it on its schedule (after a
+start or a wake once the network answers), and no read renews it ahead of that, as at a start on
+2026-11-27, whose Claude lookups met 401s on tokens renewed a second later. Nor does an
+inference-only token's (a long-lived one's above all): a read may be outside its scope, and its
+requests alone judge it, as before. While a refusal holds
+the credential, a read's 401 renews nothing and moves nothing (its hold's end renews it), and a
+call made with another token than the credential's own (`api-call` with a token of its own) says
+nothing of it.
 
 **An answer that never landed** (`devyre_refresh_journal.go`, round 4's A3). A refresh token is
 single use, so a router that ends while a refresh is on the wire, or before its answer's save

@@ -323,7 +323,10 @@ func (l *devyreClaudeModelLearner) run() {
 func (l *devyreClaudeModelLearner) learn(auth *coreauth.Auth) {
 	ctx, cancel := context.WithTimeout(context.Background(), devyreClaudeModelsFetchTimeout)
 	defer cancel()
-	entries, errFetch := l.fetchAll(ctx, auth)
+	// A 401 renews the token once and asks again (devyre_lookup_refusal.go).
+	entries, errFetch := devyreLookUp(ctx, l.s.devyreManager(), auth, func(read *coreauth.Auth) ([]claudeaccountmodels.Entry, error) {
+		return l.fetchAll(ctx, read)
+	})
 	l.logFirstLongLivedLookup(auth, entries, errFetch)
 	acrossBackstop := l.forbidden.note(auth.ID, devyreListForbidden(errFetch), l.now())
 	definitive := errFetch != nil && devyreDefinitiveRefusal(errFetch, auth, acrossBackstop)

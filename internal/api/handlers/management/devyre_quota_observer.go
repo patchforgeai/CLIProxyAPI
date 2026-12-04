@@ -308,35 +308,47 @@ func (h *Handler) pollUsage(ctx context.Context, cache *usageCache, poll quotaPo
 		logEntry.Debug("quota observer: credential has no usable token")
 		return
 	}
-	req, errRequest := http.NewRequestWithContext(ctx, http.MethodGet, poll.url, nil)
-	if errRequest != nil {
-		logEntry.WithError(errRequest).Debug("quota observer: build usage request")
-		return
-	}
-	setQuotaPollHeaders(req.Header, auth, poll.target.endpoint, token)
 	httpClient := &http.Client{
 		Timeout:   defaultAPICallTimeout,
 		Transport: h.apiCallTransport(auth, ""),
 	}
-	resp, errDo := httpClient.Do(req)
-	if errDo != nil {
-		call.fail()
-		logEntry.WithError(errDo).Debug("quota observer: usage request failed")
-		return
-	}
-	defer func() {
-		if errClose := resp.Body.Close(); errClose != nil {
-			log.WithError(errClose).Debug("quota observer: close usage response body")
+	get := func(token string) (apiCallResponse, string, int) {
+		req, errRequest := http.NewRequestWithContext(ctx, http.MethodGet, poll.url, nil)
+		if errRequest != nil {
+			logEntry.WithError(errRequest).Debug("quota observer: build usage request")
+			return apiCallResponse{}, "build", http.StatusBadRequest
 		}
-	}()
-	body, errRead := io.ReadAll(resp.Body)
-	if errRead != nil {
-		call.fail()
-		logEntry.WithError(errRead).Debug("quota observer: read usage response")
+		setQuotaPollHeaders(req.Header, auth, poll.target.endpoint, token)
+		resp, errDo := httpClient.Do(req)
+		if errDo != nil {
+			logEntry.WithError(errDo).Debug("quota observer: usage request failed")
+			return apiCallResponse{}, "request", http.StatusBadGateway
+		}
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				log.WithError(errClose).Debug("quota observer: close usage response body")
+			}
+		}()
+		body, errRead := io.ReadAll(resp.Body)
+		if errRead != nil {
+			logEntry.WithError(errRead).Debug("quota observer: read usage response")
+			return apiCallResponse{}, "read", http.StatusBadGateway
+		}
+		return apiCallResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: string(body)}, "", 0
+	}
+	answer, failed, status := get(token)
+	if failed == "" {
+		// devyre: a 401 renews the token once and polls again (devyre_read_refusal.go).
+		answer, failed, status = h.devyreReadAnswer(ctx, auth, token, answer, get)
+	}
+	if failed != "" {
+		if status == http.StatusBadGateway {
+			call.fail()
+		}
 		return
 	}
-	out := call.complete(apiCallResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: string(body)})
-	logEntry.WithFields(log.Fields{"status": resp.StatusCode, "cache": usageCacheLabel(out)}).Debug("quota observer: polled usage")
+	out := call.complete(answer)
+	logEntry.WithFields(log.Fields{"status": answer.StatusCode, "cache": usageCacheLabel(out)}).Debug("quota observer: polled usage")
 }
 
 // setQuotaPollHeaders sets the headers the panel and the T3 Code hub send to

@@ -148,73 +148,25 @@ func (h *Handler) APICall(c *gin.Context) {
 		reqHeaders = map[string]string{}
 	}
 
-	var hostOverride string
 	var token string
-	var tokenResolved bool
-	var tokenErr error
-
-	resolveToken := func() error {
-		if !tokenResolved {
-			token, tokenErr = h.resolveTokenForAuth(c.Request.Context(), auth, requestProxyURL)
-			tokenResolved = true
-		}
+	usesToken := strings.Contains(body.Data, "$TOKEN$")
+	for _, value := range reqHeaders {
+		usesToken = usesToken || strings.Contains(value, "$TOKEN$")
+	}
+	if usesToken {
+		var tokenErr error
+		token, tokenErr = h.resolveTokenForAuth(c.Request.Context(), auth, requestProxyURL)
 		if token == "" {
-			if tokenErr != nil {
-				return errors.New("auth token refresh failed")
+			errToken := errors.New("auth token not found")
+			switch {
+			case tokenErr != nil:
+				errToken = errors.New("auth token refresh failed")
+			case authIndex != "" && auth == nil:
+				errToken = errors.New("auth credential not found for auth_index")
 			}
-			if authIndex != "" && auth == nil {
-				return errors.New("auth credential not found for auth_index")
-			}
-			return errors.New("auth token not found")
-		}
-		return nil
-	}
-
-	for key, value := range reqHeaders {
-		if !strings.Contains(value, "$TOKEN$") {
-			continue
-		}
-		if errToken := resolveToken(); errToken != nil {
 			c.JSON(http.StatusBadRequest, gin.H{"error": errToken.Error()})
 			return
 		}
-		reqHeaders[key] = strings.ReplaceAll(value, "$TOKEN$", token)
-	}
-
-	if strings.Contains(body.Data, "$TOKEN$") {
-		if errToken := resolveToken(); errToken != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": errToken.Error()})
-			return
-		}
-		replacement := token
-		if json.Valid([]byte(body.Data)) && strings.ContainsAny(token, "\"\\\r\n\t") {
-			if b, errMarshal := json.Marshal(token); errMarshal == nil && len(b) >= 2 {
-				replacement = string(b[1 : len(b)-1])
-			}
-		}
-		body.Data = strings.ReplaceAll(body.Data, "$TOKEN$", replacement)
-	}
-
-	var requestBody io.Reader
-	if body.Data != "" {
-		requestBody = strings.NewReader(body.Data)
-	}
-
-	req, errNewRequest := http.NewRequestWithContext(c.Request.Context(), method, urlStr, requestBody)
-	if errNewRequest != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "failed to build request"})
-		return
-	}
-
-	for key, value := range reqHeaders {
-		if strings.EqualFold(key, "host") {
-			hostOverride = strings.TrimSpace(value)
-			continue
-		}
-		req.Header.Set(key, value)
-	}
-	if hostOverride != "" {
-		req.Host = hostOverride
 	}
 
 	httpClient := &http.Client{
@@ -222,38 +174,80 @@ func (h *Handler) APICall(c *gin.Context) {
 	}
 	httpClient.Transport = h.apiCallTransport(auth, requestProxyURL)
 
-	resp, errDo := httpClient.Do(req)
-	if errDo != nil {
-		log.WithError(errDo).Debug("management APICall request failed")
-		if stale := usageCall.fail(); stale != nil { // devyre: answer usage GETs from cache
-			c.JSON(http.StatusOK, *stale)
-			return
+	// send makes the upstream call with token in place of $TOKEN$; failed says why there is no
+	// answer, and status how the caller is told.
+	send := func(token string) (answer apiCallResponse, failed string, status int) {
+		headers := make(map[string]string, len(reqHeaders))
+		for key, value := range reqHeaders {
+			headers[key] = strings.ReplaceAll(value, "$TOKEN$", token)
 		}
-		c.JSON(http.StatusBadGateway, gin.H{"error": "request failed"})
-		return
-	}
-	defer func() {
-		if errClose := resp.Body.Close(); errClose != nil {
-			log.Errorf("response body close error: %v", errClose)
+		data := body.Data
+		if strings.Contains(data, "$TOKEN$") {
+			replacement := token
+			if json.Valid([]byte(data)) && strings.ContainsAny(token, "\"\\\r\n\t") {
+				if b, errMarshal := json.Marshal(token); errMarshal == nil && len(b) >= 2 {
+					replacement = string(b[1 : len(b)-1])
+				}
+			}
+			data = strings.ReplaceAll(data, "$TOKEN$", replacement)
 		}
-	}()
 
-	respBody, errReadAll := io.ReadAll(resp.Body)
-	if errReadAll != nil {
-		if stale := usageCall.fail(); stale != nil { // devyre: answer usage GETs from cache
-			c.JSON(http.StatusOK, *stale)
-			return
+		var requestBody io.Reader
+		if data != "" {
+			requestBody = strings.NewReader(data)
 		}
-		c.JSON(http.StatusBadGateway, gin.H{"error": "failed to read response"})
+		req, errNewRequest := http.NewRequestWithContext(c.Request.Context(), method, urlStr, requestBody)
+		if errNewRequest != nil {
+			return apiCallResponse{}, "failed to build request", http.StatusBadRequest
+		}
+		var hostOverride string
+		for key, value := range headers {
+			if strings.EqualFold(key, "host") {
+				hostOverride = strings.TrimSpace(value)
+				continue
+			}
+			req.Header.Set(key, value)
+		}
+		if hostOverride != "" {
+			req.Host = hostOverride
+		}
+
+		resp, errDo := httpClient.Do(req)
+		if errDo != nil {
+			log.WithError(errDo).Debug("management APICall request failed")
+			return apiCallResponse{}, "request failed", http.StatusBadGateway
+		}
+		defer func() {
+			if errClose := resp.Body.Close(); errClose != nil {
+				log.Errorf("response body close error: %v", errClose)
+			}
+		}()
+		respBody, errReadAll := io.ReadAll(resp.Body)
+		if errReadAll != nil {
+			return apiCallResponse{}, "failed to read response", http.StatusBadGateway
+		}
+		return apiCallResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: string(respBody)}, "", 0
+	}
+
+	answer, failed, status := send(token)
+	if failed == "" {
+		// devyre: a read the provider's API refused renews the token once and reads again
+		// (devyre_read_refusal.go).
+		answer, failed, status = h.devyreReadAnswer(c.Request.Context(), auth, token, answer, send)
+	}
+	if failed != "" {
+		if status == http.StatusBadGateway {
+			if stale := usageCall.fail(); stale != nil { // devyre: answer usage GETs from cache
+				c.JSON(http.StatusOK, *stale)
+				return
+			}
+		}
+		c.JSON(status, gin.H{"error": failed})
 		return
 	}
 
 	// devyre: complete records usage responses and may answer an upstream error from cache.
-	c.JSON(http.StatusOK, usageCall.complete(apiCallResponse{
-		StatusCode: resp.StatusCode,
-		Header:     resp.Header,
-		Body:       string(respBody),
-	}))
+	c.JSON(http.StatusOK, usageCall.complete(answer))
 }
 
 func firstNonEmptyString(values ...*string) string {

@@ -348,7 +348,10 @@ func (l *devyreCodexModelLearner) run(version string) {
 func (l *devyreCodexModelLearner) learn(auth *coreauth.Auth, version string) {
 	ctx, cancel := context.WithTimeout(context.Background(), devyreCodexModelsFetchTimeout)
 	defer cancel()
-	body, errFetch := l.fetch(ctx, auth, version)
+	// A 401 renews the token once and asks again (devyre_lookup_refusal.go).
+	body, errFetch := devyreLookUp(ctx, l.s.devyreManager(), auth, func(read *coreauth.Auth) ([]byte, error) {
+		return l.fetch(ctx, read, version)
+	})
 	acrossBackstop := l.forbidden.note(auth.ID, devyreListForbidden(errFetch), l.now())
 	var entries []map[string]any
 	if errFetch == nil {

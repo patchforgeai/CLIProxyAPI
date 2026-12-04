@@ -1,0 +1,113 @@
+package cliproxy
+
+import (
+	"context"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+)
+
+// devyre: an account's model lookup the API refused renews its token once and looks again, and
+// what the last lookup met is the credential's (devyre_lookup_refusal.go; round 9 of Anvil's
+// convenience audit, X-A1: OpenAI refused a Mac's ChatGPT account's catalog 16 times in four hours
+// while it was listed as fine).
+
+type lookupRenewer struct {
+	mu       sync.Mutex
+	renewals int
+}
+
+func (e *lookupRenewer) Identifier() string { return "codex" }
+
+func (e *lookupRenewer) Execute(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+
+func (e *lookupRenewer) ExecuteStream(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, nil
+}
+
+func (e *lookupRenewer) Refresh(_ context.Context, auth *coreauth.Auth) (*coreauth.Auth, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.renewals++
+	auth.Metadata["access_token"] = "renewed-token"
+	return auth, nil
+}
+
+func (e *lookupRenewer) CountTokens(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+
+func (e *lookupRenewer) HttpRequest(context.Context, *coreauth.Auth, *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+func lookupFixture(t *testing.T) (*coreauth.Manager, *lookupRenewer, *coreauth.Auth) {
+	t.Helper()
+	renewer := &lookupRenewer{}
+	manager := coreauth.NewManager(nil, nil, nil)
+	manager.RegisterExecutor(renewer)
+	auth := &coreauth.Auth{ID: "codex-lookup.json", Provider: "codex", Metadata: map[string]any{
+		"access_token":  "refused-token",
+		"refresh_token": "refresh-token",
+		"expired":       time.Now().Add(5 * 24 * time.Hour).UTC().Format(time.RFC3339),
+	}}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	held, _ := manager.GetByID(auth.ID)
+	return manager, renewer, held
+}
+
+// catalog stands in for OpenAI's catalog: it answers the tokens in accepted, and refuses the rest.
+func catalog(asked *[]string, accepted ...string) func(*coreauth.Auth) ([]byte, error) {
+	return func(auth *coreauth.Auth) ([]byte, error) {
+		token, _ := auth.Metadata["access_token"].(string)
+		*asked = append(*asked, token)
+		for _, ok := range accepted {
+			if token == ok {
+				return []byte(`{"models":[]}`), nil
+			}
+		}
+		return nil, &executor.DevyreModelListRefused{What: "codex account models: the catalog", Status: http.StatusUnauthorized}
+	}
+}
+
+func TestDevyreALookupTheAPIRefusedRenewsTheTokenOnceAndLooksAgain(t *testing.T) {
+	manager, renewer, auth := lookupFixture(t)
+	var asked []string
+	body, err := devyreLookUp(context.Background(), manager, auth, catalog(&asked, "renewed-token"))
+	if err != nil || string(body) != `{"models":[]}` {
+		t.Fatalf("looked up %q, %v: want the renewed token's answer", body, err)
+	}
+	if renewer.renewals != 1 || len(asked) != 2 || asked[1] != "renewed-token" {
+		t.Fatalf("%d renewals, asked with %v", renewer.renewals, asked)
+	}
+	current, _ := manager.GetByID(auth.ID)
+	if status := coreauth.SignInListedStatusOf(current, time.Now()); status.State != coreauth.SignInFine {
+		t.Fatalf("listed %+v", status)
+	}
+}
+
+func TestDevyreALookupRefusedAgainListsTheAccountAsReconnecting(t *testing.T) {
+	manager, renewer, auth := lookupFixture(t)
+	var asked []string
+	if _, err := devyreLookUp(context.Background(), manager, auth, catalog(&asked)); devyreListStatus(err) != http.StatusUnauthorized {
+		t.Fatalf("looked up with %v, want the API's 401", err)
+	}
+	held, _ := manager.GetByID(auth.ID)
+	if status := coreauth.SignInListedStatusOf(held, time.Now()); status.State != coreauth.SignInRetrying || status.Reason != coreauth.SignInReasonUnauthorized {
+		t.Fatalf("listed %+v, want retrying unauthorized", status)
+	}
+	// Without a manager (a learner's tests), a lookup is made once as before.
+	asked = nil
+	if _, err := devyreLookUp(context.Background(), nil, auth, catalog(&asked)); err == nil || len(asked) != 1 || renewer.renewals != 1 {
+		t.Fatalf("without a manager: %v, asked %v, %d renewals", err, asked, renewer.renewals)
+	}
+}
