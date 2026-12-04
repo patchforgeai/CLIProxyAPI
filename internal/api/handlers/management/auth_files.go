@@ -149,7 +149,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 					entry["cooldowns"] = coreauth.CooldownSnapshotForAuth(auth, observedAt)
 				}
 				if signIns {
-					devyreAddSignIn(entry, auth)
+					h.devyreListSignIn(entry, auth)
 				}
 				files = append(files, entry)
 			}
@@ -168,7 +168,7 @@ func (h *Handler) ListAuthFiles(c *gin.Context) {
 				entry["cooldowns"] = coreauth.CooldownSnapshotForAuth(auth, observedAt)
 			}
 			if signIns {
-				devyreAddSignIn(entry, auth)
+				h.devyreListSignIn(entry, auth)
 			}
 			files = append(files, entry)
 		}

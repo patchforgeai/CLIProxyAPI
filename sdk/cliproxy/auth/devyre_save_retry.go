@@ -21,7 +21,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"os"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -99,6 +103,68 @@ type pendingSave struct {
 	since    time.Time
 	next     time.Time
 	lastErr  string
+	reason   string
+}
+
+// Why a save keeps failing, as the listing says it (PendingSave.Reason).
+const (
+	// SaveDiskFull: the disk holds no room for the file.
+	SaveDiskFull = "disk_full"
+	// SaveDenied: the file or its folder may not be written.
+	SaveDenied = "denied"
+	// SaveLocked: another program holds the file (Windows).
+	SaveLocked = "locked"
+	// SaveFailed: anything else.
+	SaveFailed = "failed"
+)
+
+// saveFailureReason sorts a failed save by what it means for the person: a full disk, a file that
+// may not be written, a file another program holds, or anything else.
+func saveFailureReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return SaveDiskFull
+	}
+	text := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(text, "no space left") || strings.Contains(text, "not enough space") ||
+		strings.Contains(text, "disk is full") || strings.Contains(text, "disk quota exceeded"):
+		return SaveDiskFull
+	case errors.Is(err, os.ErrPermission) || strings.Contains(text, "permission denied") ||
+		strings.Contains(text, "access is denied") || strings.Contains(text, "read-only file system"):
+		return SaveDenied
+	case strings.Contains(text, "being used by another process") || strings.Contains(text, "lock violation"):
+		return SaveLocked
+	default:
+		return SaveFailed
+	}
+}
+
+// PendingSave is a save of a credential's tokens that has failed and not landed since: since when,
+// how many tries, and why the last failed (SaveDiskFull, SaveDenied, SaveLocked, SaveFailed).
+type PendingSave struct {
+	Since  time.Time
+	Tries  int
+	Reason string
+}
+
+// PendingSaveOf is the save of id that keeps failing, while it does (devyre/README.md, "No refresh
+// is lost"): the v8 listing's `sign_in.save_pending`, which a supervising app shows on the account
+// (round 9 of Anvil's convenience audit, A3's F6: it was said in the log alone).
+func (m *Manager) PendingSaveOf(id string) (PendingSave, bool) {
+	if m == nil {
+		return PendingSave{}, false
+	}
+	r := &m.devyre.saves
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	pending := r.pending[id]
+	if pending == nil {
+		return PendingSave{}, false
+	}
+	return PendingSave{Since: pending.since, Tries: pending.failures, Reason: pending.reason}, true
 }
 
 // devyreNoteSave records how a save of auth went: a failure is tried again until one lands.
@@ -132,6 +198,7 @@ func (m *Manager) devyreNoteSave(auth *Auth, err error) {
 	}
 	pending.failures++
 	pending.lastErr = err.Error()
+	pending.reason = saveFailureReason(err)
 	wait := saveRetryBase << min(pending.failures-1, 6)
 	pending.next = now.Add(min(wait, saveRetryMax))
 	if pending.failures <= 3 || pending.failures%10 == 0 {

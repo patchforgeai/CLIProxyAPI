@@ -79,6 +79,25 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //     `unauthorized` for the API's refusal: coreauth.SignInListedStatusOf), `cause` where an ended
 //     sign-in's is known (`answer_lost`: its last refresh's answer never landed), `answer` (the
 //     provider's, in a few words) and `since`.
+// devyreListSignIn lists auth's sign-in (devyreAddSignIn) with a save of its tokens that keeps
+// failing, while it does: `save_pending`, with since when, how many tries and why the last failed
+// (`disk_full`, `denied`, `locked` or `failed`; coreauth.PendingSaveOf). The router tries it again
+// until it lands, a second doubling to a minute apart; a supervising app shows it on the account
+// (round 9 of Anvil's convenience audit, F6: a full disk was said in the log alone).
+func (h *Handler) devyreListSignIn(entry gin.H, auth *coreauth.Auth) {
+	devyreAddSignIn(entry, auth)
+	if h == nil || h.authManager == nil || auth == nil {
+		return
+	}
+	pending, ok := h.authManager.PendingSaveOf(auth.ID)
+	if !ok {
+		return
+	}
+	if signIn, isMap := entry["sign_in"].(gin.H); isMap {
+		signIn["save_pending"] = gin.H{"since": pending.Since.UTC(), "tries": pending.Tries, "reason": pending.Reason}
+	}
+}
+
 func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if entry == nil || auth == nil {
 		return

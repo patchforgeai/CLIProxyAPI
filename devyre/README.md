@@ -900,7 +900,11 @@ the only ones left. So:
 - A save that fails is tried again, after 1 s doubling to a minute, until one lands, which the log
   says; the service tries every one still unsaved once more as it stops. Before, a failed save
   was one warning, and the file kept the spent refresh token until its next write, four hours later
-  at best: a restart meanwhile (several a day on the Preview channel) loaded the dead token.
+  at best: a restart meanwhile (several a day on the Preview channel) loaded the dead token. While
+  one keeps failing, the v8 listing says so on its credential (`sign_in.save_pending`: `since`,
+  `tries`, and `reason` of the last failure, `disk_full`, `denied`, `locked` or `failed`;
+  `Manager.PendingSaveOf`), and Anvil shows it on the account's row (round 9 of its convenience
+  audit, F6: a full disk, which stops the refresh journal too, was said in the log alone).
 - One router at a time refreshes a folder's credentials: the service holds an exclusive lock on
   `.router.lock` in its auth folder while it runs (`internal/authdir`), and a second one waits up to
   15 s for it, then does not start and exits 1, so its supervisor sees a failure. Where the

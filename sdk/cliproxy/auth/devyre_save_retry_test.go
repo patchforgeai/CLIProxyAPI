@@ -3,8 +3,10 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -187,5 +189,47 @@ func TestDevyreAFileWithASpentTokenDoesNotPutItBack(t *testing.T) {
 	}
 	if got := authRefreshToken(currentAuth(t, manager, "claude-a.json")); got != "new-sign-in-refresh" {
 		t.Fatalf("in memory %q, want the new sign-in's", got)
+	}
+}
+
+// A save that keeps failing is listed while it does, with why (round 9 of Anvil's convenience
+// audit, F6: a full disk was said in the log alone), and goes once one lands.
+func TestDevyreASaveThatKeepsFailingIsListedWithWhyUntilItLands(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("write auth file: %w", syscall.ENOSPC), SaveDiskFull},
+		{errors.New("write C:\\auth\\claude-a.json: There is not enough space on the disk."), SaveDiskFull},
+		{errors.New("rename over the auth file: Access is denied"), SaveDenied},
+		{errors.New("The process cannot access the file because it is being used by another process."), SaveLocked},
+		{errors.New("seal: key unavailable"), SaveFailed},
+	} {
+		if got := saveFailureReason(tc.err); got != tc.want {
+			t.Fatalf("%v: reason %q, want %q", tc.err, got, tc.want)
+		}
+	}
+
+	// The retries' own wait (a second at first) is far longer than this test's checks.
+	store := newFlakyStore(0)
+	manager := NewManager(store, &RoundRobinSelector{}, nil)
+	manager.RegisterExecutor(&followingExecutor{schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: "claude"}, store: &store.memoryAuthTestStore})
+	if _, err := manager.Register(context.Background(), refreshableAuth("claude-a.json")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.FlushPendingSaves() })
+	if _, pending := manager.PendingSaveOf("claude-a.json"); pending {
+		t.Fatal("a save that landed is listed as pending")
+	}
+	before := time.Now()
+	manager.devyreNoteSave(&Auth{ID: "claude-a.json", Provider: "claude"}, fmt.Errorf("write: %w", syscall.ENOSPC))
+	manager.devyreNoteSave(&Auth{ID: "claude-a.json", Provider: "claude"}, fmt.Errorf("write: %w", syscall.ENOSPC))
+	pending, ok := manager.PendingSaveOf("claude-a.json")
+	if !ok || pending.Reason != SaveDiskFull || pending.Tries != 2 || pending.Since.Before(before) {
+		t.Fatalf("listed %+v (%v), want two tries on a full disk since the first", pending, ok)
+	}
+	manager.devyreNoteSave(&Auth{ID: "claude-a.json", Provider: "claude"}, nil)
+	if _, still := manager.PendingSaveOf("claude-a.json"); still {
+		t.Fatal("a save that landed is still listed")
 	}
 }
