@@ -27,7 +27,7 @@ import (
 func init() {
 	// No test reaches Anthropic: a carried token checks out as working unless a test says otherwise
 	// (devyreCarryChecks).
-	devyreCheckCarriedToken = func(context.Context, *Handler, string, string) (int, tokenrefresh.Kind) {
+	devyreCheckCarriedToken = func(context.Context, *Handler, string, string, string) (int, tokenrefresh.Kind) {
 		return http.StatusOK, ""
 	}
 }
@@ -38,7 +38,7 @@ func devyreCarryChecks(t *testing.T, status int, ended tokenrefresh.Kind) *int {
 	t.Helper()
 	checks := 0
 	previous := devyreCheckCarriedToken
-	devyreCheckCarriedToken = func(context.Context, *Handler, string, string) (int, tokenrefresh.Kind) {
+	devyreCheckCarriedToken = func(context.Context, *Handler, string, string, string) (int, tokenrefresh.Kind) {
 		checks++
 		return status, ended
 	}
@@ -232,9 +232,19 @@ func TestDevyreACarriedTokenIsKeptAndTheNewerSignInWins(t *testing.T) {
 	// A newer one replaces it, checked once with the API first; the one it replaces, carried here, is
 	// held for the other computers in the ledger, outside the file.
 	checks := devyreCarryChecks(t, http.StatusOK, "")
+	// Asked on the models of the account it would replace (round 9 of Anvil's convenience audit, F5).
+	var checkedFor []string
+	counted := devyreCheckCarriedToken
+	devyreCheckCarriedToken = func(ctx context.Context, h *Handler, account, proxyURL, token string) (int, tokenrefresh.Kind) {
+		checkedFor = append(checkedFor, account)
+		return counted(ctx, h, account, proxyURL, token)
+	}
 	newer := made.Add(time.Hour)
 	if status, answer := carry("devyre-test-newer", newer, nil); status != http.StatusOK || answer["status"] != "carried" || *checks != 1 {
 		t.Fatalf("a newer token: %d %v after %d checks, want it checked once and kept", status, answer, *checks)
+	}
+	if len(checkedFor) != 1 || checkedFor[0] != name {
+		t.Fatalf("checked for %v, want the credential it replaces (%s)", checkedFor, name)
 	}
 	if replaced := devyreReplacedTokensOf(store.items[name]); len(replaced) != 0 {
 		t.Fatalf("the file keeps %+v, want the replaced token held in the ledger alone", replaced)

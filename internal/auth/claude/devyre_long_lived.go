@@ -573,8 +573,11 @@ func (o *ClaudeAuth) CheckLongLivedToken(ctx context.Context, token string) (sta
 // counts: its body, its identity headers and its TLS. The carry's check and the proof of a
 // revocation are so one request with Claude Code's own, never a second copy of its identity (round
 // 6 of Anvil's convenience audit, F1: they went out bare, with the OAuth beta alone, a shape
-// Claude Code never sends).
-type TokenCount func(ctx context.Context, cfg *config.Config, proxyURL, token string) (status int, words string)
+// Claude Code never sends). account is the credential whose account the token is of (its ID, empty
+// where none is known): the count is asked on the cheapest model that account lists now, another
+// after a 404 for it (round 9 of the audit, F5: a fixed model, once retired, would have read every
+// check as unchecked and every revocation as left).
+type TokenCount func(ctx context.Context, cfg *config.Config, proxyURL, account, token string) (status int, words string)
 
 var tokenCount TokenCount
 
@@ -592,7 +595,16 @@ func (o *ClaudeAuth) tokenAnswerRead(ctx context.Context, token string) (int, st
 	}
 	ctx, cancel := context.WithTimeout(ctx, revokeTimeout)
 	defer cancel()
-	return count(ctx, o.cfg, o.proxyURL, token)
+	return count(ctx, o.cfg, o.proxyURL, o.countFor, token)
+}
+
+// CountingFor names the credential whose account the tokens this checks or revokes are of (its
+// ID), whose model list the count is asked on (TokenCount); without, every Claude account's.
+func (o *ClaudeAuth) CountingFor(account string) *ClaudeAuth {
+	if o != nil {
+		o.countFor = strings.TrimSpace(account)
+	}
+	return o
 }
 
 // devyreFirstAnswers are the kinds of request about a long-lived token whose first answer since

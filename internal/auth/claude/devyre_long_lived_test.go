@@ -30,7 +30,7 @@ func devyreCounts(t *testing.T, answer func(token string) (int, string)) *[]stri
 	t.Helper()
 	asked := []string{}
 	previous := tokenCount
-	RegisterTokenCount(func(_ context.Context, _ *config.Config, _ string, token string) (int, string) {
+	RegisterTokenCount(func(_ context.Context, _ *config.Config, _, _ string, token string) (int, string) {
 		asked = append(asked, token)
 		return answer(token)
 	})

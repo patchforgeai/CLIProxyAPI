@@ -29,6 +29,9 @@ type devyreLongLivedToken struct {
 	proxyURL        string
 	accessToken     string
 	revocationToken string
+	// account is the credential the token is of (its ID): the count that proves a revocation is
+	// asked on a model its account lists (claude CountingFor).
+	account string
 }
 
 // devyreLongLivedTokenFrom reads a long-lived credential's tokens; nil for any other credential.
@@ -42,6 +45,7 @@ func devyreLongLivedTokenFrom(auth *coreauth.Auth) *devyreLongLivedToken {
 	}
 	token := &devyreLongLivedToken{
 		index:           auth.SignInIndex(),
+		account:         auth.ID,
 		proxyURL:        auth.ProxyURL,
 		accessToken:     text("access_token"),
 		revocationToken: text(coreauth.MetadataRevocationToken),
@@ -66,7 +70,7 @@ func (h *Handler) devyreEndLongLivedToken(ctx context.Context, token *devyreLong
 // devyreRevokeLongLived sends a long-lived token's revocations; tests replace it, so that none
 // reaches Anthropic.
 var devyreRevokeLongLived = func(ctx context.Context, h *Handler, token *devyreLongLivedToken) claude.RevokeOutcome {
-	service := claude.NewClaudeAuthWithProxyURL(h.cfg, token.proxyURL)
+	service := claude.NewClaudeAuthWithProxyURL(h.cfg, token.proxyURL).CountingFor(token.account)
 	return service.RevokeLongLivedToken(ctx, token.index, token.accessToken, token.revocationToken)
 }
 
@@ -275,6 +279,7 @@ func (h *Handler) devyreSettleReplacedTokens(ctx context.Context, now time.Time)
 		for _, token := range due {
 			outcome := h.devyreEndLongLivedToken(ctx, &devyreLongLivedToken{
 				index:           auth.SignInIndex(),
+				account:         auth.ID,
 				proxyURL:        auth.ProxyURL,
 				accessToken:     token.AccessToken,
 				revocationToken: token.RevocationToken,
@@ -388,6 +393,7 @@ func (h *Handler) devyreDeleteAuthFileByName(ctx context.Context, name string, m
 			}
 			tokens = append(tokens, &devyreLongLivedToken{
 				index:           target.SignInIndex(),
+				account:         target.ID,
 				proxyURL:        target.ProxyURL,
 				accessToken:     replaced.AccessToken,
 				revocationToken: replaced.RevocationToken,
@@ -406,7 +412,7 @@ func (h *Handler) devyreDeleteAuthFileByName(ctx context.Context, name string, m
 				left = true
 				continue
 			}
-			tokens = append(tokens, &devyreLongLivedToken{index: each.Index, proxyURL: each.ProxyURL,
+			tokens = append(tokens, &devyreLongLivedToken{index: each.Index, account: each.Name, proxyURL: each.ProxyURL,
 				accessToken: each.AccessToken, revocationToken: each.RevocationToken})
 		}
 		log.WithField("auth_index", target.SignInIndex()).Warn("claude long-lived token: the tokens to hold could not be kept anywhere")

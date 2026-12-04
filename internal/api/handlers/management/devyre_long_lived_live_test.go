@@ -137,7 +137,7 @@ func devyreLiveAfterSignIn(t *testing.T, ctx context.Context, h *Handler, manage
 
 	// 2. The carry's check, as a computer the token is carried to asks it before it replaces a
 	// sign-in there that serves: its own, never the stand-in this package's tests check with.
-	if status, ended := devyreAskCarriedToken(ctx, h, "", token); status != http.StatusOK || ended != "" {
+	if status, ended := devyreAskCarriedToken(ctx, h, name, "", token); status != http.StatusOK || ended != "" {
 		t.Fatalf("2. the carry's check answered %d %q, want 200: a carried token would never replace a working sign-in", status, ended)
 	}
 	t.Log("2. checked: the carry's check answered 200")
@@ -175,7 +175,7 @@ func devyreLiveAfterSignIn(t *testing.T, ctx context.Context, h *Handler, manage
 
 	// 5. The carry's check after, which reads it as ended in the API's own words: a carried token
 	// that was revoked is refused, never asked again forever.
-	status, ended := devyreAskCarriedToken(ctx, h, "", token)
+	status, ended := devyreAskCarriedToken(ctx, h, name, "", token)
 	if ended != tokenrefresh.KindRevoked && ended != tokenrefresh.KindEnded {
 		_, errAfter := executor.NewClaudeExecutor(cfg).CountTokens(ctx, signIn, cliproxyexecutor.Request{
 			Model: "claude-haiku-4-5", Payload: []byte(`{"model":"claude-haiku-4-5","messages":[{"role":"user","content":"foo"}]}`),

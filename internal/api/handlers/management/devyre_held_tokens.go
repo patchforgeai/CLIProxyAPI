@@ -621,6 +621,7 @@ func (h *Handler) devyreEndHeld(ctx context.Context, ledger *devyreHeldLedger, t
 	for _, token := range tokens {
 		outcome := h.devyreEndLongLivedToken(ctx, &devyreLongLivedToken{
 			index:           token.Index,
+			account:         token.Name,
 			proxyURL:        token.ProxyURL,
 			accessToken:     token.AccessToken,
 			revocationToken: token.RevocationToken,

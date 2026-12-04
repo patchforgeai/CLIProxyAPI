@@ -92,6 +92,8 @@ type ClaudeAuth struct {
 	// TokenCount): the configuration and the proxy the router sends Claude Code's own counts with.
 	cfg      *config.Config
 	proxyURL string
+	// countFor is the credential the count's models are the account list of (CountingFor).
+	countFor string
 }
 
 // NewClaudeAuth creates a new Anthropic authentication service.

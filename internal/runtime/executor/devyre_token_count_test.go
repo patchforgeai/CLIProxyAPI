@@ -63,6 +63,8 @@ func devyreHeaderValue(header http.Header, name string) string {
 }
 
 func TestDevyreTheTokenCheckAsksAsASessionsOwnCount(t *testing.T) {
+	// No list of the accounts' models yet: the count is asked on the fixed model.
+	devyreCountStore(t, nil)
 	var asked []devyreSentCount
 	status := http.StatusOK
 	ctx := devyreCountingContext(&asked, &status)
@@ -79,7 +81,7 @@ func TestDevyreTheTokenCheckAsksAsASessionsOwnCount(t *testing.T) {
 		Metadata: map[string]any{"type": "claude", "access_token": token},
 	}
 	if _, err := NewClaudeExecutor(cfg).CountTokens(ctx, signIn, cliproxyexecutor.Request{
-		Model: devyreTokenCountModel, Payload: []byte(devyreTokenCountBody),
+		Model: devyreTokenCountModel, Payload: devyreTokenCountBody(devyreTokenCountModel),
 	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("claude")}); err != nil {
 		t.Fatalf("a session's count: %v", err)
 	}

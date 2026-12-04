@@ -596,6 +596,20 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   Code never revokes a long-lived token itself (2.1.334 names `claude.ai/settings/claude-code` for
   it), so whether this ends one is known at the first real removal, from its log line
   (`revocation answered`, with each status).
+- The count the carry's check and a revocation's proof ask (`claude.TokenCount`, registered by
+  `internal/runtime/executor/devyre_token_count.go`) is asked on the cheapest model the account
+  lists now (`claudeaccountmodels`, the list Anthropic answered for the credential the token is of:
+  `ClaudeAuth.CountingFor`, the credential a carried token would replace or a revoked one was
+  kept in), where it has none (a removed account, a list not answered yet) on the cheapest any of
+  the router's Claude accounts lists, and on `claude-haiku-4-5` only after those, at most four
+  models a count. Cheapest is by family, Haiku before Sonnet before Opus before a family whose
+  price is not known, and the newest of a family first, the one least likely to be retired soon
+  (`claudeaccountmodels.CheapestFirst`; a count spends no usage on any of them). A 404 is the
+  model's answer, never the token's: the next model is asked; any other answer is the count's. Before
+  (round 9 of Anvil's convenience audit, F5) it was asked on `claude-haiku-4-5` alone, the oldest
+  model the accounts listed: once Anthropic retired it, every check would have read as unchecked
+  (a newer token never replacing one that serves) and every removal as `left` (the person told to
+  end on claude.ai a token that may have ended).
 
 ### A long-lived token on every computer
 
@@ -627,8 +641,9 @@ holds it to the others (`internal/api/handlers/management/devyre_carry.go`):
   `last_refresh`), the one of the greater digest is the newer (`coreauth.CarriedTokenNewer`), so
   every computer settles on one. Before it replaces a sign-in here that serves, the API is asked
   once whether it takes the carried token (`claude.CheckLongLivedToken`: a count of a message's
-  tokens, no inference), and only a 200 proves it works: one it ended is refused (409 `revoked` or
-  `ended`), the app telling the computer that gave it; any other answer (a 429, which Anthropic's
+  tokens, no inference, on a model the account lists, as above), and only a 200 proves it works: one
+  it ended is refused (409 `revoked` or `ended`), the app telling the computer that gave it; any
+  other answer (a 429, which Anthropic's
   edge can give before it looks at the token, a 408, a 5xx, a refusal of the account for its terms)
   or none waits (503 `unchecked`), asked again later. Only an inference-only token of a named
   account that still serves is taken.

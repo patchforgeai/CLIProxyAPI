@@ -170,10 +170,10 @@ type devyreCarryInRequest struct {
 var devyreCheckCarriedToken = devyreAskCarriedToken
 
 // devyreAskCarriedToken asks the API once whether it takes a carried token (claude
-// CheckLongLivedToken): its status, of which only a 200 proves it works, and how it ended where it
-// did.
-func devyreAskCarriedToken(ctx context.Context, h *Handler, proxyURL, token string) (int, tokenrefresh.Kind) {
-	service := claude.NewClaudeAuthWithProxyURL(h.cfg, proxyURL)
+// CheckLongLivedToken), on a model account lists (the credential it would replace: claude
+// CountingFor): its status, of which only a 200 proves it works, and how it ended where it did.
+func devyreAskCarriedToken(ctx context.Context, h *Handler, account, proxyURL, token string) (int, tokenrefresh.Kind) {
+	service := claude.NewClaudeAuthWithProxyURL(h.cfg, proxyURL).CountingFor(account)
 	return service.CheckLongLivedToken(ctx, token)
 }
 
@@ -228,7 +228,7 @@ func (h *Handler) DevyreCarryIn(c *gin.Context) {
 		}
 	}
 	if serves {
-		status, ended := devyreCheckCarriedToken(c.Request.Context(), h, existing.ProxyURL, carried.AccessToken)
+		status, ended := devyreCheckCarriedToken(c.Request.Context(), h, existing.ID, existing.ProxyURL, carried.AccessToken)
 		index := existing.SignInIndex()
 		switch {
 		case ended != "":
