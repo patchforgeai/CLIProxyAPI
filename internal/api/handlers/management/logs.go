@@ -1311,9 +1311,18 @@ func parseLimit(raw string) (int, error) {
 	return limit, nil
 }
 
+// parseTimestamp reads the time a log line starts with: UTC with its Z as the formatter writes it
+// now (logging.LogTimeLayout), or local time with no zone as it wrote it before (devyre: a rotated
+// file keeps those lines).
 func parseTimestamp(line string) int64 {
 	if strings.HasPrefix(line, "[") {
 		line = line[1:]
+	}
+	if len(line) >= 20 && line[10] == 'T' && line[19] == 'Z' {
+		if t, err := time.Parse(logging.LogTimeLayout, line[:20]); err == nil {
+			return t.Unix()
+		}
+		return 0
 	}
 	if len(line) < 19 {
 		return 0

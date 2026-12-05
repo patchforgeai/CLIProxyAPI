@@ -61,6 +61,9 @@ var logFieldOrder = []string{
 	"media_session_id", "call_id", "peer", "state", "reason",
 }
 
+// LogTimeLayout is how a line of the log names its time: UTC, with its Z (devyre).
+const LogTimeLayout = "2006-01-02T15:04:05Z"
+
 var quotedLogFields = map[string]struct{}{
 	"credential":       {},
 	"auth_id":          {},
@@ -97,7 +100,10 @@ func (m *LogFormatter) Format(entry *log.Entry) ([]byte, error) {
 		buffer = &bytes.Buffer{}
 	}
 
-	timestamp := entry.Time.Format("2006-01-02 15:04:05")
+	// devyre: in UTC, marked so (RFC 3339), as every other time in a line is and the supervising
+	// app's own log; local time with no zone read 06:55 UTC as "23:55" the day before (round 10 of
+	// Anvil's convenience audit, A/B's F4).
+	timestamp := entry.Time.UTC().Format(LogTimeLayout)
 	message := strings.TrimRight(entry.Message, "\r\n")
 
 	reqID := "--------"
