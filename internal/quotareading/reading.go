@@ -83,6 +83,9 @@ type Window struct {
 	Model      string
 	ObservedAt time.Time
 	Source     Source
+	// Held is set by Store.Held on a window that gated its credential and whose newer readings
+	// have not cleared the gate by GateHoldMargin since: Evaluate gates on it as on one exhausted.
+	Held bool
 }
 
 // RemainingPercent returns 100 - UsedPercent, clamped to 0..100. A NaN usage,

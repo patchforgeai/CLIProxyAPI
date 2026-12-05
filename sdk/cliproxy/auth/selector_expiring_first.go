@@ -200,7 +200,8 @@ func (s *ExpiringFirstSelector) thresholds() quotareading.Thresholds {
 // viewExpiringFirst evaluates auth for model at now: its effective reading
 // (store merged with its header signals), gates, urgency and headroom.
 func viewExpiringFirst(auth *Auth, model string, store *quotareading.Store, now time.Time, thresholds quotareading.Thresholds) ExpiringFirstView {
-	reading := quotareading.Effective(store, auth.ID, auth.Provider, auth.Quota.Signals, auth.Quota.ObservedAt, now)
+	// devyre: a window that gated it holds until a newer reading clears the gate by a margin.
+	reading := store.Held(quotareading.Effective(store, auth.ID, auth.Provider, auth.Quota.Signals, auth.Quota.ObservedAt, now), now, thresholds.Gate)
 	return ExpiringFirstView{
 		Reading:    reading,
 		Evaluation: quotareading.Evaluate(reading, model, now, thresholds.Gate),
@@ -297,7 +298,7 @@ func (s *ExpiringFirstSelector) focusStore() *routingfocus.Store {
 // evaluate gates and ranks auth for model on its effective readings: store
 // merged with the credential's response-header signals.
 func (s *ExpiringFirstSelector) evaluate(store *quotareading.Store, auth *Auth, model string, now time.Time) quotareading.Evaluation {
-	reading := quotareading.Effective(store, auth.ID, auth.Provider, auth.Quota.Signals, auth.Quota.ObservedAt, now)
+	reading := store.Held(quotareading.Effective(store, auth.ID, auth.Provider, auth.Quota.Signals, auth.Quota.ObservedAt, now), now, s.GateRemainingPercent)
 	return quotareading.Evaluate(reading, model, now, s.GateRemainingPercent)
 }
 

@@ -163,13 +163,15 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/quotareading/contract_test.go` | Pins the package API the selector, cache and poller use |
 | `internal/quotareading/devyre_claude_allowance.go` | `ClaudeAllowanceFamily`: the model family whose own weekly allowance a Claude representative claim names (`seven_day_overage_included` Fable's, `seven_day_opus`, `seven_day_sonnet`) |
 | `internal/quotareading/devyre_reset_test.go` | `Store.Reset`: what was read before a quota started over is gone and stays out, later readings count, the reset goes with its credential; `ClaudeUsageUnlimited` |
-| `internal/quotareading/evaluate.go` | Gating and urgency (`Evaluate`), headroom (`EvaluateHeadroom`) |
+| `internal/quotareading/devyre_gate_hold.go` | A window that gated its credential holds it until a newer reading of it clears the gate by `GateHoldMargin`, or its period resets (`Store.Held`, `Window.Held`): "A gated window holds until it clears" |
+| `internal/quotareading/devyre_gate_hold_test.go` | The flip from two sources' readings (a reply's fraction at the gate, the usage body's percent a point under it) without the hold, and none with it; a newer reading clear of the margin, the window's reset and a cooldown reset letting go; holds kept per window |
+| `internal/quotareading/evaluate.go` | Gating and urgency (`Evaluate`, which gates a held window as one exhausted), headroom (`EvaluateHeadroom`) |
 | `internal/quotareading/evaluate_test.go` | Gating, ranking and headroom tests |
 | `internal/quotareading/helpers_test.go` | Shared test helpers |
 | `internal/quotareading/parse.go` | Shared parsing, `FromUsageBody` and `UsageSnapshot` |
 | `internal/quotareading/parse_test.go` | Parsing tests |
 | `internal/quotareading/reading.go` | Readings model: `Window`, `Kind`, `Reading`; `SourcePassed`, a reading another computer took |
-| `internal/quotareading/store.go` | Readings store: `Put`, `Replace`, `Reset`, `Effective` |
+| `internal/quotareading/store.go` | Readings store: `Put`, `Replace`, `Reset` (which lets go of the windows' holds too), `Effective` |
 | `internal/quotareading/store_test.go` | Store tests |
 | `internal/registry/devyre_catalog_retry.go` | `devyreRefreshLoop`: the remote model catalogs' download at start and then every interval, a failed one tried again after a minute, doubling up to the interval (`devyreCatalogRetry`) |
 | `internal/registry/devyre_catalog_retry_test.go` | The backoff's waits; the loop with a timer the test fires: a failed start retried in a minute, doubled, the interval after a success, the backoff starting over, the loop ending with its context |
@@ -972,7 +974,7 @@ the only ones left. So:
 With `routing.strategy: expiring-first` (the deploy template's setting), CPA places a new session on the credential whose quota would be lost soonest, among the credentials that can carry it:
 
 - **Urgency** is the remaining percent of a credential's longest window, Claude's 7-day limit, divided by the hours until that window resets. The highest urgency is picked; equal urgencies take turns.
-- **Gates.** A credential is skipped while a window that applies to the request has at most `gate-remaining-percent` (2) left and has not reset: the 5-hour window, the 7-day window, or a window scoped to the requested model family. When every credential is gated, the one whose gates reset first is picked, and upstream 429s and cooldowns take over.
+- **Gates.** A credential is skipped while a window that applies to the request has at most `gate-remaining-percent` (2) left and has not reset: the 5-hour window, the 7-day window, or a window scoped to the requested model family. When every credential is gated, the one whose gates reset first is picked, and upstream 429s and cooldowns take over. A window that gated holds its credential until a newer reading of it leaves more than the gate and 3 points (`GateHoldMargin`), or its period resets ("A gated window holds until it clears" below).
 - **Headroom.** A usable credential has headroom while its short windows (Claude's 5-hour window, Codex's primary window) have more than `headroom-short-percent` (20) left, and its long windows (the 7-day window) and the window scoped to the requested model family more than `headroom-long-percent` (5). A window whose reset is unknown or already passed does not count, and a credential without readings has headroom. A threshold at or below `gate-remaining-percent` turns its check off. Headroom comes before urgency because a session that starts on an account about to run out moves soon after, and a move rewrites the session's whole context into the next account's cache at the 1-hour write price, 40 times the read price. Under several max-effort Opus sessions a fresh 5-hour window lasted about 45 minutes.
 - **Placement order.** A usable [focus](#focus) takes every request it can serve. Otherwise a new session goes to the first of these pools that is not empty: credentials with headroom and a known urgency, highest first; credentials with headroom but no urgency, mostly those without readings, taking turns; credentials without headroom, highest urgency first; and gated credentials, earliest gate reset first.
 - **Credentials without readings** therefore come after the ones with readings and headroom. They get readings from their own traffic (response headers), from the panel or the T3 hub reading their usage, or from the idle poller (on by default with `expiring-first`). The poller checks every minute. It polls one Claude credential at a time, at least 10 minutes after any Claude usage call, so three new accounts all have readings about 20 minutes after a start; after that it re-polls a Claude credential once its weekly reading is 30 minutes old. Codex credentials are polled once their reading is 5 minutes old.
@@ -1110,6 +1112,24 @@ one the provider's API refuses (`devyreAPIRefusalHold`), the refusal names that 
 token run out: "the provider refuses its requests, accounts_refused" in its message, `reason`
 `accounts_refused` in its body (the attack on round 4's next fixes: a long refusal's turn ended on
 words that said every access token ran out).
+
+### A gated window holds until it clears
+
+`quotareading.Store.Held` (`devyre_gate_hold.go`; round 11 of Anvil's convenience audit, F4). Two
+sources read one window: a reply's headers give its use as a fraction (`utilization` 0.981), the
+usage body as a percent (97 or 98), and the newest observation of each window wins. At the gate's
+edge the two disagree by a point either way, so with no more than that the gate followed whichever
+source read last: on 2026-12-05 one Claude account went "At limit" and back 22 times between 03:13
+and 05:30 UTC, every ten minutes for 20 to 40 seconds (`TestQuotaReadingGateFlipsBetweenSourcesUnlessHeld`
+reproduces it). Now a window at or under the gate with a reset ahead is held, per credential and
+window, with the reset of the period it gated in and the observation that gated it; a reading of it
+that does not clear the gate by `GateHoldMargin` (3 points) gates as one exhausted (`Window.Held`,
+`Evaluate`), its gate's reset that period's. It lets go at a newer reading of that window that
+leaves more than the gate and the margin (a plan restored, a reset granted read back), at the reset
+of its period, at a cooldown reset (`Store.Reset`) and when the credential is forgotten. Within a
+period a window's use only grows, so a reading a point under the gate after one at it is the
+coarser source, never usage given back. The selector and `quota-readings` read the same holds
+(`viewExpiringFirst`), so the listing's `gate_reason` holds as routing does.
 
 ### A cooldown reset forgets the readings before it
 

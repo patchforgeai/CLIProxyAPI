@@ -19,6 +19,8 @@ type Store struct {
 	// resets is when each credential's quota last started over (Reset): nothing
 	// observed at or before it describes the credential any more.
 	resets map[string]time.Time
+	// holds are the windows that gated each credential and gate it still (Held).
+	holds map[string]map[string]gateHold
 }
 
 type storeEntry struct {
@@ -30,7 +32,7 @@ var defaultStore = NewStore()
 
 // NewStore returns an empty store.
 func NewStore() *Store {
-	return &Store{entries: make(map[string]*storeEntry), resets: make(map[string]time.Time)}
+	return &Store{entries: make(map[string]*storeEntry), resets: make(map[string]time.Time), holds: make(map[string]map[string]gateHold)}
 }
 
 // Default returns the process-wide store.
@@ -101,6 +103,8 @@ func (s *Store) Reset(authID string, at time.Time) {
 		return
 	}
 	s.resets[authID] = at
+	// What gated it before the reset gates it no more (Held).
+	delete(s.holds, authID)
 	entry := s.entries[authID]
 	if entry == nil {
 		return
@@ -173,6 +177,7 @@ func (s *Store) Forget(authID string) {
 	defer s.mu.Unlock()
 	delete(s.entries, authID)
 	delete(s.resets, authID)
+	delete(s.holds, authID)
 }
 
 // Snapshot returns copies of all readings sorted by AuthID. A credential kept

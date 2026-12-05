@@ -31,7 +31,8 @@ type Evaluation struct {
 // normalized by Effective; Evaluate itself does not roll resets forward.
 //
 // Gate: any window that applies to the request, with RemainingPercent() <=
-// gateRemainingPercent and ResetsAt after now. Short and long windows always
+// gateRemainingPercent, or held by an earlier reading at the gate (Window.Held, Store.Held), and
+// ResetsAt after now. Short and long windows always
 // apply; a scoped window applies when its Model equals ModelFamily(model). An
 // exhausted long window therefore gates too: the credential would only answer
 // 429 until that window resets.
@@ -49,7 +50,7 @@ func Evaluate(r Reading, model string, now time.Time, gateRemainingPercent float
 
 	var gating []string
 	for _, window := range r.Windows {
-		exhausted := window.RemainingPercent() <= gateRemainingPercent
+		exhausted := window.RemainingPercent() <= gateRemainingPercent || window.Held
 		if !appliesTo(window, family) || !exhausted || !window.ResetsAt.After(now) {
 			continue
 		}
