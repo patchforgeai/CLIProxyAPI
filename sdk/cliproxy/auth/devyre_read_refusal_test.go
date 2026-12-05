@@ -6,9 +6,10 @@ import (
 	"time"
 )
 
-// devyre: an account's own reads meet its token's refusal as a request does (devyre_read_refusal.go;
-// round 9 of Anvil's convenience audit, X-A1: ChatGPT refused a Mac's ChatGPT account's token on
-// every read for hours, while it was listed as fine and nothing renewed it).
+// devyre: an account's own reads the API refuses renew its token once and hold its reads, never its
+// requests (devyre_read_refusal.go; round 9 of Anvil's convenience audit, X-A1: ChatGPT refused a
+// Mac's ChatGPT account's token on every read for hours while nothing renewed it; round 10, A/B's
+// F3: holding the whole credential on a read's 401 kept requests off it).
 
 // devyreReadFixture is a ChatGPT credential whose token the API refuses ("stale-access-token"),
 // with an executor whose renewals hand out the tokens of renewals in turn.
@@ -70,64 +71,109 @@ func TestDevyreAReadTheAPIRefusedRenewsTheTokenOnceAndReadsAgain(t *testing.T) {
 	}
 }
 
-// A renewed token the API refuses too is held and listed as a request's refusal is: retrying
-// `unauthorized` until the next try, which renews it; refusing once it refused a just-renewed token
-// at two tries; never ended. A read that works on the token then clears it.
-func TestDevyreAReadRefusedAfterItsRenewalIsListedAsARequestsRefusalIs(t *testing.T) {
+// A renewed token the API refuses too holds the account's reads, never its requests (round 10 of
+// Anvil's convenience audit, A/B's F3: round 9 held the whole credential on a read's 401, keeping
+// requests off an account whose inference may still have worked): nothing is listed, routing does
+// not skip it, and only a request's own 401 holds it for requests. Its reads wait two minutes,
+// doubling with each read refused after a hold's end, up to an hour; a read that works ends that.
+func TestDevyreAReadRefusedAfterItsRenewalHoldsItsReadsNeverItsRequests(t *testing.T) {
 	m, executor, read := devyreReadFixture(t, "fresh-1", "fresh-2")
 	renewed, ok := m.RenewForRead(context.Background(), read)
 	if !ok {
 		t.Fatal("not renewed")
 	}
 	m.NoteReadRefused(context.Background(), renewed, invalidated)
-	held, _ := m.GetByID(read.ID)
-	status := SignInListedStatusOf(held, time.Now())
-	if status.State != SignInRetrying || status.Reason != SignInReasonUnauthorized ||
-		status.NextTryAt.Before(time.Now().Add(25*time.Minute)) || status.Answer != invalidated {
-		t.Fatalf("listed %+v, want retrying at the next try with the API's answer", status)
+	current, _ := m.GetByID(read.ID)
+	if status := SignInListedStatusOf(current, time.Now()); status.State != SignInFine {
+		t.Fatalf("listed %+v, want fine: a read proves no request's refusal", status)
 	}
-	if !held.Unavailable || hasEndedSignIn(held) {
-		t.Fatalf("unavailable %v, ended %v: want held, never ended", held.Unavailable, hasEndedSignIn(held))
+	if current.Unavailable || current.LastError != nil || current.devyreAPIRefused.count != 0 {
+		t.Fatalf("unavailable %v, error %v, refusals %d: want requests untouched", current.Unavailable, current.LastError, current.devyreAPIRefused.count)
 	}
-	if _, passing := devyreAPIRefusalHold(held, "", time.Now()); !passing {
-		t.Fatal("routing does not read the hold as a passing refusal")
+	if _, passing := devyreAPIRefusalHold(current, "", time.Now()); passing {
+		t.Fatal("routing reads a read's refusal as a hold")
 	}
-	// While held, a read's 401 renews nothing and moves nothing.
+	until, answer, held := m.ReadHold(read.ID, "fresh-1")
+	if !held || answer != invalidated || until.Before(time.Now().Add(readHoldFirst-time.Second)) || until.After(time.Now().Add(readHoldFirst+time.Second)) {
+		t.Fatalf("reads held %v until %v (%q), want two minutes with the API's answer", held, until, answer)
+	}
+	if !ReadsHeld(current, time.Now()) {
+		t.Fatal("the poller does not see the reads held")
+	}
+	// Held, a refused read moves nothing; another token's reads are not held.
+	m.NoteReadRefused(context.Background(), renewed, invalidated)
+	if again, _, _ := m.ReadHold(read.ID, "fresh-1"); !again.Equal(until) {
+		t.Fatalf("the hold moved from %v to %v", until, again)
+	}
+	if _, _, other := m.ReadHold(read.ID, "another-token"); other {
+		t.Fatal("another token's reads are held")
+	}
+
+	// Refused again after its hold's end: held twice as long, no new renewal within six hours.
+	m.mu.Lock()
+	m.auths[read.ID].devyreReadRefused.until = time.Now().Add(-time.Second)
+	m.mu.Unlock()
 	if _, ok := m.RenewForRead(context.Background(), renewed); ok || executor.RefreshCalls() != 1 {
-		t.Fatalf("renewed again while held (%d refreshes)", executor.RefreshCalls())
+		t.Fatalf("renewed again within six hours (%d refreshes)", executor.RefreshCalls())
 	}
 	m.NoteReadRefused(context.Background(), renewed, invalidated)
-	if same, _ := m.GetByID(read.ID); !same.NextRetryAfter.Equal(held.NextRetryAfter) {
-		t.Fatalf("the hold moved from %v to %v", held.NextRetryAfter, same.NextRetryAfter)
+	until, _, _ = m.ReadHold(read.ID, "fresh-1")
+	if until.Before(time.Now().Add(2*readHoldFirst - time.Second)) {
+		t.Fatalf("the second hold ends %v, want twice the first", until)
 	}
-
-	// Its next try, past the hold: renewed once more, refused again, it is refusing since the first.
+	// Doubling stops at an hour.
 	m.mu.Lock()
-	m.auths[read.ID].NextRetryAfter = time.Now().Add(-time.Second)
-	m.auths[read.ID].devyreAPIRefused.at = time.Now().Add(-apiRefusalTryGap - time.Minute)
+	m.auths[read.ID].devyreReadRefused.count = 20
+	m.auths[read.ID].devyreReadRefused.until = time.Now().Add(-time.Second)
 	m.mu.Unlock()
-	current, _ := m.GetByID(read.ID)
-	second, ok := m.RenewForRead(context.Background(), current)
+	m.NoteReadRefused(context.Background(), renewed, invalidated)
+	until, _, _ = m.ReadHold(read.ID, "fresh-1")
+	if until.After(time.Now().Add(readHoldMax + time.Second)) {
+		t.Fatalf("the hold ends %v, past an hour", until)
+	}
+	// Six hours on, a refused read renews once more.
+	m.mu.Lock()
+	m.auths[read.ID].devyreReadRefused.until = time.Now().Add(-time.Second)
+	m.auths[read.ID].devyreReadRenewedAt = time.Now().Add(-readRenewalGap - time.Minute)
+	m.mu.Unlock()
+	second, ok := m.RenewForRead(context.Background(), renewed)
 	if !ok || authAccessToken(second) != "fresh-2" || executor.RefreshCalls() != 2 {
-		t.Fatalf("the next try renewed %v with %q (%d refreshes)", ok, authAccessToken(second), executor.RefreshCalls())
-	}
-	m.NoteReadRefused(context.Background(), second, invalidated)
-	refusing, _ := m.GetByID(read.ID)
-	if status := SignInListedStatusOf(refusing, time.Now()); status.State != SignInRefusing || status.Reason != SignInReasonUnauthorized {
-		t.Fatalf("listed %+v, want refusing", status)
-	}
-	if _, kept := APIRefusedSince(refusing); !kept || hasEndedSignIn(refusing) {
-		t.Fatalf("since kept %v, ended %v", kept, hasEndedSignIn(refusing))
+		t.Fatalf("six hours on: renewed %v with %q (%d refreshes)", ok, authAccessToken(second), executor.RefreshCalls())
 	}
 
-	// A read that works on its token: the API takes it, nothing holds it.
-	m.NoteReadAnswered(context.Background(), second)
-	fine, _ := m.GetByID(read.ID)
-	if status := SignInListedStatusOf(fine, time.Now()); status.State != SignInFine || fine.Unavailable {
-		t.Fatalf("after a read that worked: listed %+v, unavailable %v", status, fine.Unavailable)
+	// A read that works on its token: its reads go again.
+	m.NoteReadRefused(context.Background(), second, invalidated)
+	if _, _, held := m.ReadHold(read.ID, "fresh-2"); !held {
+		t.Fatal("the renewed token's refused read holds nothing")
 	}
-	if _, kept := APIRefusedSince(fine); kept {
-		t.Fatal("since when it was refused is still kept")
+	m.NoteReadAnswered(context.Background(), second)
+	if _, _, held := m.ReadHold(read.ID, "fresh-2"); held {
+		t.Fatal("reads still held after a read that worked")
+	}
+}
+
+// A read that works says nothing of a request's refusal: the hold a request's 401 put on the
+// credential stays until its next try, and while it holds, a read renews nothing (its next try
+// renews it).
+func TestDevyreAReadThatWorksLeavesARequestsRefusalStanding(t *testing.T) {
+	m, executor, read := devyreReadFixture(t, "fresh-1")
+	m.MarkResult(context.Background(), Result{
+		AuthID:   read.ID,
+		Provider: "codex",
+		SentWith: tokenDigest("stale-access-token"),
+		Error:    &Error{Code: "unauthorized", Message: invalidated, HTTPStatus: 401},
+	})
+	held, _ := m.GetByID(read.ID)
+	if !held.Unavailable || !apiRefused(held.LastError) {
+		t.Fatalf("a request's 401 did not hold it: unavailable %v, %v", held.Unavailable, held.LastError)
+	}
+	if _, ok := m.RenewForRead(context.Background(), held); ok || executor.RefreshCalls() != 0 {
+		t.Fatalf("a read renewed a token a request's refusal holds (%d refreshes)", executor.RefreshCalls())
+	}
+	m.NoteReadAnswered(context.Background(), held)
+	after, _ := m.GetByID(read.ID)
+	if !after.Unavailable || !after.NextRetryAfter.Equal(held.NextRetryAfter) || after.devyreAPIRefused != held.devyreAPIRefused {
+		t.Fatalf("a read that worked moved a request's refusal: unavailable %v, next try %v", after.Unavailable, after.NextRetryAfter)
 	}
 }
 
@@ -157,8 +203,8 @@ func TestDevyreARefusedReadOfATokenThatRanOutOrAKeyChangesNothing(t *testing.T) 
 		t.Fatalf("renewed a token that ran out (%d refreshes)", executor.RefreshCalls())
 	}
 	m.NoteReadRefused(context.Background(), ran, invalidated)
-	if after, _ := m.GetByID(read.ID); after.Unavailable || after.devyreAPIRefused.count != 0 {
-		t.Fatalf("a token that ran out was held: %+v", after.devyreAPIRefused)
+	if after, _ := m.GetByID(read.ID); after.Unavailable || after.devyreReadRefused.token != "" {
+		t.Fatalf("a token that ran out was held: %+v", after.devyreReadRefused)
 	}
 
 	// An inference-only token's read may be outside its scope: its requests alone judge it.
@@ -177,8 +223,8 @@ func TestDevyreARefusedReadOfATokenThatRanOutOrAKeyChangesNothing(t *testing.T) 
 		t.Fatal("an inference-only token was renewed for a read")
 	}
 	m.NoteReadRefused(context.Background(), long, invalidated)
-	if after, _ := m.GetByID(long.ID); after.Unavailable || after.LastError != nil {
-		t.Fatalf("an inference-only token's read refusal held it: %+v", after.LastError)
+	if after, _ := m.GetByID(long.ID); after.Unavailable || after.devyreReadRefused.token != "" {
+		t.Fatalf("an inference-only token's read refusal held it: %+v", after.devyreReadRefused)
 	}
 
 	key := &Auth{ID: "key-read", Provider: "codex", Attributes: map[string]string{"api_key": "sk-test"}, Metadata: map[string]any{"access_token": "sk-test"}}
@@ -186,7 +232,7 @@ func TestDevyreARefusedReadOfATokenThatRanOutOrAKeyChangesNothing(t *testing.T) 
 		t.Fatalf("register: %v", err)
 	}
 	m.NoteReadRefused(context.Background(), key, invalidated)
-	if after, _ := m.GetByID(key.ID); after.Unavailable || after.LastError != nil {
-		t.Fatalf("an API key's read refusal held it: %+v", after.LastError)
+	if after, _ := m.GetByID(key.ID); after.Unavailable || after.devyreReadRefused.token != "" {
+		t.Fatalf("an API key's read refusal held it: %+v", after.devyreReadRefused)
 	}
 }

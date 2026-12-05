@@ -17,9 +17,9 @@ import (
 )
 
 // devyre: an account's read through api-call that the provider's API refused renews the token once
-// and is made again, and the last answer is the credential's (devyre_read_refusal.go; round 9 of
-// Anvil's convenience audit, X-A1: a Mac's ChatGPT account's resets were refused every 2 minutes
-// for hours while it was listed as fine and nothing renewed it).
+// and is made again, and a last refusal holds the account's reads (devyre_read_refusal.go; round 9
+// of Anvil's convenience audit, X-A1: a Mac's ChatGPT account's resets were refused every 2 minutes
+// for hours while nothing renewed it; round 10, A/B's F3: reads only, never its requests).
 
 // renewingExecutor stands in for a provider's executor: each renewal hands out the next token.
 type renewingExecutor struct {
@@ -108,6 +108,12 @@ func readRefusalFixture(t *testing.T, executor *renewingExecutor, accepted ...st
 // callResets asks for the credential's resets list through api-call, as Anvil's server does.
 func callResets(t *testing.T, h *Handler, authIndex, url string) int {
 	t.Helper()
+	return callResetsAnswer(t, h, authIndex, url).StatusCode
+}
+
+// callResetsAnswer is callResets' whole answer.
+func callResetsAnswer(t *testing.T, h *Handler, authIndex, url string) apiCallResponse {
+	t.Helper()
 	router := gin.New()
 	router.POST("/", h.APICall)
 	payload, _ := json.Marshal(map[string]any{
@@ -127,7 +133,7 @@ func callResets(t *testing.T, h *Handler, authIndex, url string) int {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &answer); err != nil {
 		t.Fatalf("api-call's answer: %v", err)
 	}
-	return answer.StatusCode
+	return answer
 }
 
 func TestDevyreAnAPICallTheAPIRefusedRenewsTheTokenOnceAndAsksAgain(t *testing.T) {
@@ -145,27 +151,31 @@ func TestDevyreAnAPICallTheAPIRefusedRenewsTheTokenOnceAndAsksAgain(t *testing.T
 	}
 }
 
-func TestDevyreAnAPICallRefusedAgainAfterTheRenewalListsTheAccountAsReconnecting(t *testing.T) {
+// Refused again after its renewal, the account's reads are held, never its requests (round 10 of
+// Anvil's convenience audit, A/B's F3): nothing is listed, and a read while they are held is
+// answered with the refusal at once, chatgpt.com asked nothing and nothing renewed.
+func TestDevyreAnAPICallRefusedAgainAfterTheRenewalHoldsTheAccountsReads(t *testing.T) {
 	executor := &renewingExecutor{tokens: []string{"fresh-token"}}
 	h, manager, index, url, seen := readRefusalFixture(t, executor)
 	if status := callResets(t, h, index, url); status != http.StatusUnauthorized {
 		t.Fatalf("the read answered %d, want the API's 401", status)
 	}
-	held, _ := manager.GetByID("codex-reads.json")
-	status := coreauth.SignInListedStatusOf(held, time.Now())
-	if status.State != coreauth.SignInRetrying || status.Reason != coreauth.SignInReasonUnauthorized ||
-		!strings.Contains(status.Answer, "invalidated") || status.NextTryAt.Before(time.Now().Add(25*time.Minute)) {
-		t.Fatalf("listed %+v, want retrying unauthorized until the next try", status)
+	current, _ := manager.GetByID("codex-reads.json")
+	if status := coreauth.SignInListedStatusOf(current, time.Now()); status.State != coreauth.SignInFine || current.Unavailable {
+		t.Fatalf("listed %+v (unavailable %v), want fine: a read proves no request's refusal", status, current.Unavailable)
 	}
-	// Asked again while held: the read goes, nothing is renewed, nothing moves.
-	if status := callResets(t, h, index, url); status != http.StatusUnauthorized {
-		t.Fatalf("the second read answered %d", status)
+	if !coreauth.ReadsHeld(current, time.Now()) {
+		t.Fatal("its reads are not held")
 	}
-	if executor.count() != 1 || len(*seen) != 3 {
-		t.Fatalf("%d renewals, %d upstream reads: want one renewal", executor.count(), len(*seen))
+	// Asked again while held: answered at once with the refusal and when to ask again.
+	answer := callResetsAnswer(t, h, index, url)
+	if answer.StatusCode != http.StatusUnauthorized || !strings.Contains(answer.Body, "reads_held") ||
+		!strings.Contains(answer.Body, "invalidated") || http.Header(answer.Header).Get("Retry-After") == "" ||
+		usageCacheLabel(answer) != usageCacheBackoff {
+		t.Fatalf("the held read answered %d %q (Retry-After %q)", answer.StatusCode, answer.Body, http.Header(answer.Header).Get("Retry-After"))
 	}
-	if again, _ := manager.GetByID("codex-reads.json"); !again.NextRetryAfter.Equal(held.NextRetryAfter) {
-		t.Fatalf("the hold moved from %v to %v", held.NextRetryAfter, again.NextRetryAfter)
+	if executor.count() != 1 || len(*seen) != 2 {
+		t.Fatalf("%d renewals, %d upstream reads: want one renewal and nothing asked while held", executor.count(), len(*seen))
 	}
 }
 

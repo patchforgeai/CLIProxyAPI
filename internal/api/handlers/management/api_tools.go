@@ -229,6 +229,14 @@ func (h *Handler) APICall(c *gin.Context) {
 		return apiCallResponse{StatusCode: resp.StatusCode, Header: resp.Header, Body: string(respBody)}, "", 0
 	}
 
+	// devyre: a read made while the provider's API refuses the credential's reads is answered with
+	// that refusal at once, upstream asked nothing, marked as a refusal served while backing off
+	// (devyre_read_refusal.go).
+	if held, ok := h.devyreReadHeld(method, auth, token); ok {
+		c.JSON(http.StatusOK, held.withUsageCacheLabel(usageCacheBackoff))
+		return
+	}
+
 	answer, failed, status := send(token)
 	if failed == "" {
 		// devyre: a read the provider's API refused renews the token once and reads again

@@ -12,10 +12,10 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-// devyre: an account's model lookup the API refused renews its token once and looks again, and
-// what the last lookup met is the credential's (devyre_lookup_refusal.go; round 9 of Anvil's
-// convenience audit, X-A1: OpenAI refused a Mac's ChatGPT account's catalog 16 times in four hours
-// while it was listed as fine).
+// devyre: an account's model lookup the API refused renews its token once and looks again, and a
+// last refusal holds the account's reads (devyre_lookup_refusal.go; round 9 of Anvil's convenience
+// audit, X-A1: OpenAI refused a Mac's ChatGPT account's catalog 16 times in four hours while it was
+// listed as fine; round 10, A/B's F3: reads only).
 
 type lookupRenewer struct {
 	mu       sync.Mutex
@@ -95,15 +95,20 @@ func TestDevyreALookupTheAPIRefusedRenewsTheTokenOnceAndLooksAgain(t *testing.T)
 	}
 }
 
-func TestDevyreALookupRefusedAgainListsTheAccountAsReconnecting(t *testing.T) {
+// Refused again, the lookup holds the account's reads, never its requests (round 10 of Anvil's
+// convenience audit, A/B's F3).
+func TestDevyreALookupRefusedAgainHoldsTheAccountsReadsNotItsRequests(t *testing.T) {
 	manager, renewer, auth := lookupFixture(t)
 	var asked []string
 	if _, err := devyreLookUp(context.Background(), manager, auth, catalog(&asked)); devyreListStatus(err) != http.StatusUnauthorized {
 		t.Fatalf("looked up with %v, want the API's 401", err)
 	}
 	held, _ := manager.GetByID(auth.ID)
-	if status := coreauth.SignInListedStatusOf(held, time.Now()); status.State != coreauth.SignInRetrying || status.Reason != coreauth.SignInReasonUnauthorized {
-		t.Fatalf("listed %+v, want retrying unauthorized", status)
+	if status := coreauth.SignInListedStatusOf(held, time.Now()); status.State != coreauth.SignInFine || held.Unavailable {
+		t.Fatalf("listed %+v (unavailable %v), want fine", status, held.Unavailable)
+	}
+	if !coreauth.ReadsHeld(held, time.Now()) {
+		t.Fatal("its reads are not held")
 	}
 	// Without a manager (a learner's tests), a lookup is made once as before.
 	asked = nil

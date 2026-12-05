@@ -187,7 +187,8 @@ func (c *usageCache) quotaPollCandidates(auths []*coreauth.Auth, now time.Time) 
 			oauth:      auth.AuthKind() == coreauth.AuthKindOAuth,
 			newestLong: newestLongObservation(reading),
 			lastCall:   lastCall,
-			inBackoff:  inBackoff,
+			// devyre: its reads held, as the API refuses them (devyre_read_refusal.go).
+			inBackoff: inBackoff || coreauth.ReadsHeld(auth, now),
 		})
 		polls[auth.ID] = quotaPoll{auth: auth, url: rawURL, target: target}
 	}

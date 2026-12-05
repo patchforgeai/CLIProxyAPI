@@ -477,6 +477,12 @@ func devyreKeepSignInState(existing, replacement *Auth) {
 	if replacement.devyreLongLived == (longLivedState{}) {
 		replacement.devyreLongLived = existing.devyreLongLived
 	}
+	if replacement.devyreReadRefused == (readRefusal{}) {
+		replacement.devyreReadRefused = existing.devyreReadRefused
+	}
+	if replacement.devyreReadRenewedAt.IsZero() {
+		replacement.devyreReadRenewedAt = existing.devyreReadRenewedAt
+	}
 	if hasUnauthorizedAuthFailure(existing) && !hasUnauthorizedAuthFailure(replacement) {
 		replacement.Unavailable = existing.Unavailable
 		replacement.Status = existing.Status

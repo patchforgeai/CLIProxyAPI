@@ -1,11 +1,12 @@
 package cliproxy
 
 // devyre: an account's model lookup the provider's API refused (a 401 on a token that has not run
-// out) renews the token once and looks again, and what the last lookup met is the credential's, as
-// for every read of an account (coreauth.Manager.RenewForRead; devyre/README.md, "A read the API
-// refuses"). Before, a lookup's 401 left the catalog as it was and nothing else: OpenAI refused a
-// Mac's ChatGPT account's catalog 16 times in four hours on 2026-12-04 while the account was listed
-// as fine.
+// out) renews the token once and looks again, and what the last lookup met holds or frees the
+// account's reads, never its requests, as for every read of an account (coreauth.Manager.RenewForRead;
+// devyre/README.md, "A read the API refuses"). Before, a lookup's 401 left the catalog as it was and
+// nothing else: OpenAI refused a Mac's ChatGPT account's catalog 16 times in four hours on
+// 2026-12-04 while the account was listed as fine. The lookups go on at their own pace while its
+// reads are held (every 15 minutes, `devyreCodexModelsTTL`): one that works frees them.
 
 import (
 	"context"

@@ -115,6 +115,10 @@ type Auth struct {
 	devyreAPIRefused apiRefusals
 	// devyre: a long-lived token's terms hold and first reply (devyre_long_lived.go), in memory.
 	devyreLongLived longLivedState
+	// devyre: the provider's API refusing its reads, which holds them (devyre_read_refusal.go), and
+	// when a read last renewed its token, in memory.
+	devyreReadRefused   readRefusal
+	devyreReadRenewedAt time.Time
 }
 
 const (
