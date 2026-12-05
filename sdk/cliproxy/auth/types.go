@@ -119,6 +119,9 @@ type Auth struct {
 	// when a read last renewed its token, in memory.
 	devyreReadRefused   readRefusal
 	devyreReadRenewedAt time.Time
+	// devyre: the last read that worked on its token, which says the API takes the token again
+	// after a request's refusal (devyre_read_refusal.go ReadWorksAt), in memory.
+	devyreReadAnswered readAnswered
 }
 
 const (

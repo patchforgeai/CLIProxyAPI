@@ -164,6 +164,16 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if since, ok := coreauth.APIRefusedSince(auth); ok {
 		signIn["refused_since"] = since.UTC()
 	}
+	// Since when the API has refused its reads with the token it holds (its usage, resets, catalog),
+	// held now or not, until a read works on it: how old its reading is (round 11 of Anvil's
+	// convenience audit, F5). When a read last worked on that token after the last request the API
+	// refused: the API takes the token again (round 11, A1).
+	if since, ok := coreauth.ReadsRefusedSince(auth); ok {
+		signIn["reads_refused_since"] = since.UTC()
+	}
+	if at, ok := coreauth.ReadWorksAt(auth); ok {
+		signIn["read_works_at"] = at.UTC()
+	}
 	if status.State != coreauth.SignInFine {
 		signIn["state"] = string(status.State)
 		signIn["reason"] = string(status.Reason)

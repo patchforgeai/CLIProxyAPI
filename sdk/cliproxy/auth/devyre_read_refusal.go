@@ -68,6 +68,33 @@ type readRefusal struct {
 	until  time.Time
 }
 
+// readAnswered is the last read that worked on one of the credential's tokens: its digest and when.
+type readAnswered struct {
+	token string
+	at    time.Time
+}
+
+// ReadWorksAt reports when a read last worked on the token auth holds, where that was after the
+// last request the API refused (a request's refusal, apiRefusals): the API takes the token again,
+// whatever its requests last met. A supervising app that offers a sign-in for a token refused for
+// hours withdraws it then (`sign_in.read_works_at`; Anvil's convenience audit, round 11, A1's rough
+// edge): a sign-in gives another token of the same account, which changes nothing a token the API
+// takes would, and the requests' hold ends at the next request that works, as before.
+func ReadWorksAt(auth *Auth) (time.Time, bool) {
+	if auth == nil {
+		return time.Time{}, false
+	}
+	token := authAccessToken(auth)
+	answered := auth.devyreReadAnswered
+	if token == "" || answered.token == "" || answered.token != tokenDigest(token) {
+		return time.Time{}, false
+	}
+	if refused := auth.devyreAPIRefused; refused.count > 0 && !answered.at.After(refused.at) {
+		return time.Time{}, false
+	}
+	return answered.at, true
+}
+
 // ReadRefusedStatus reports whether a read's HTTP status is the provider's API refusing the access
 // token it carried.
 func ReadRefusedStatus(status int) bool {
@@ -124,6 +151,23 @@ func ReadsHeldUntil(auth *Auth, now time.Time) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	return refused.until, true
+}
+
+// ReadsRefusedSince reports since when the provider's API has refused auth's own reads with the
+// token it holds, held now or not: kept from the first refused read of that token until a read
+// works on it, or the credential holds another token (NoteReadAnswered). The listing names it
+// (`sign_in.reads_refused_since`), so a supervising app says how old an account's reading is once
+// its reads have been refused for a while (Anvil's convenience audit, round 11, F5).
+func ReadsRefusedSince(auth *Auth) (time.Time, bool) {
+	if auth == nil {
+		return time.Time{}, false
+	}
+	token := authAccessToken(auth)
+	refused := auth.devyreReadRefused
+	if token == "" || refused.token == "" || refused.token != tokenDigest(token) || refused.since.IsZero() {
+		return time.Time{}, false
+	}
+	return refused.since, true
 }
 
 // ReadHold answers whether a read of credential id made with token is held now, until when, and the
@@ -253,7 +297,12 @@ func (m *Manager) NoteReadAnswered(_ context.Context, read *Auth) {
 	now := time.Now()
 	m.mu.Lock()
 	auth := m.auths[id]
-	if auth == nil || authAccessToken(auth) != sentToken || auth.devyreReadRefused.token == "" {
+	if auth == nil || authAccessToken(auth) != sentToken {
+		m.mu.Unlock()
+		return
+	}
+	auth.devyreReadAnswered = readAnswered{token: tokenDigest(sentToken), at: now}
+	if auth.devyreReadRefused.token == "" {
 		m.mu.Unlock()
 		return
 	}

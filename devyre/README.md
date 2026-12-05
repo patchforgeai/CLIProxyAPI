@@ -83,7 +83,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/api/devyre_t3_hub_contract_test.go` | `TestT3Hub_*`, the T3 Code hub contract |
 | `internal/api/devyre_tailnet_auth.go` | Keyless proxy API for trusted requests (`proxy-api`), the key-only `/v1/ws` wrapper and the anti-framing headers of the panel pages |
 | `internal/api/devyre_tailnet_auth_test.go` | Full-stack `tailnet-auth` tests through the real server and config loader: session endpoint, token-bearing routes, CORS, proxy principal, `/v1/ws`, framing, the tailnet name on the API port, the rendered proxy debug lines |
-| `internal/api/handlers/management/devyre_auth_files.go` | `devyreAddAccountIdentity`: the auth-file listing's `account_uuid` and `organization_uuid` (what a Claude file's name hashes, so an app tells two organizations of one address apart where the name does not say); `devyreAddSignIn`: the v8 listing's `sign_in` |
+| `internal/api/handlers/management/devyre_auth_files.go` | `devyreAddAccountIdentity`: the auth-file listing's `account_uuid` and `organization_uuid` (what a Claude file's name hashes, so an app tells two organizations of one address apart where the name does not say); `devyreAddSignIn`: the v8 listing's `sign_in`, with since when its reads are refused (`reads_refused_since`) and when a read last worked after a request's refusal (`read_works_at`) |
 | `internal/api/handlers/management/devyre_sign_in_listing_test.go` | The v8 listing's `sign_in` (its end, its access token's and whether the router renews it, how it stands; empty with nothing to say), which the v0 listing leaves out |
 | `internal/api/handlers/management/devyre_auth_seal_test.go` | With a key, through the routes: an upload stored sealed, the listing's `account_uuid` and `organization_uuid`, a download answering the JSON, a status change written sealed |
 | `internal/api/handlers/management/devyre_auth_files_test.go` | The listing's account and organization from a credential's metadata, trimmed, neither where none is known |
@@ -230,7 +230,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/auth/devyre_refresh_save_test.go` | The rotated tokens on disk before the profile lookup; saved when the caller went away; carried onto a credential registered again; never over a new sign-in |
 | `internal/runtime/executor/devyre_claude_after_refresh_test.go` | Claude's profile looked up after the refresh with the new token, only a change coming back, a failed lookup erasing nothing |
 | `sdk/cliproxy/auth/devyre_read_refusal.go` | A read the API refused (a 401 on a live token) renews it once, once in six hours for reads (`RenewForRead`); a 401 again holds its reads, never its requests, 2 minutes doubling to an hour (`NoteReadRefused`, `ReadHold`, `ReadsHeld`); a read that works frees them (`NoteReadAnswered`): "A read the API refuses" |
-| `sdk/cliproxy/auth/devyre_read_refusal_test.go` | A read renewed once and made again; refused again, its reads held and doubling to an hour, nothing listed, routing untouched, no new renewal within six hours; a read that works frees them and leaves a request's refusal standing; a renewal the token endpoint refuses ends it; a token that ran out and an API key's 401 change nothing |
+| `sdk/cliproxy/auth/devyre_read_refusal_test.go` | A read renewed once and made again; refused again, its reads held and doubling to an hour, nothing listed, routing untouched, no new renewal within six hours; a read that works frees them and leaves a request's refusal standing, saying the token works after it (`ReadWorksAt`); a renewal the token endpoint refuses ends it; a token that ran out and an API key's 401 change nothing |
 | `internal/api/handlers/management/devyre_read_refusal.go` | `api-call`'s and the idle poll's reads through `devyreReadAnswer`; a held read answered at once (`devyreReadHeld`); what is kept of a refusal's body (`devyreRefusalWords`) |
 | `internal/api/handlers/management/devyre_read_refusal_test.go` | `api-call` against a stand-in chatgpt.com: renewed once and asked again, refused again and its reads held (the next answered at once, nothing asked), a refused renewal ending the sign-in |
 | `sdk/cliproxy/devyre_lookup_refusal.go` | The model learners' lookups through `devyreLookUp`: none while the credential's reads are held (`devyreReadsHeld`); a 401 renews once and looks again; a lookup refused again holds the reads, one that works frees them |
@@ -811,6 +811,14 @@ inference-only token's (a long-lived one's above all): a read may be outside its
 requests alone judge it, as before. While a request's refusal holds the credential, a read renews
 nothing (its next try renews it), and a call made with another token than the credential's own
 (`api-call` with a token of its own) says nothing of it.
+
+The listing says what its reads meet (round 11 of Anvil's convenience audit): since when the API
+has refused its reads with the token it holds, held now or not, until a read works on it
+(`sign_in.reads_refused_since`, `ReadsRefusedSince`: a supervising app then says how old the
+account's reading is, F5), and when a read last worked on that token after the last request the API
+refused (`sign_in.read_works_at`, `ReadWorksAt`: the API takes the token again, whatever requests
+last met; a supervising app withdraws a sign-in it offered for a token refused for hours, A1). The
+requests' hold still ends at the next request that works.
 
 **An answer that never landed** (`devyre_refresh_journal.go`, round 4's A3). A refresh token is
 single use, so a router that ends while a refresh is on the wire, or before its answer's save

@@ -170,10 +170,26 @@ func TestDevyreAReadThatWorksLeavesARequestsRefusalStanding(t *testing.T) {
 	if _, ok := m.RenewForRead(context.Background(), held); ok || executor.RefreshCalls() != 0 {
 		t.Fatalf("a read renewed a token a request's refusal holds (%d refreshes)", executor.RefreshCalls())
 	}
+	if _, works := ReadWorksAt(held); works {
+		t.Fatal("a read works before any read was answered")
+	}
 	m.NoteReadAnswered(context.Background(), held)
 	after, _ := m.GetByID(read.ID)
 	if !after.Unavailable || !after.NextRetryAfter.Equal(held.NextRetryAfter) || after.devyreAPIRefused != held.devyreAPIRefused {
 		t.Fatalf("a read that worked moved a request's refusal: unavailable %v, next try %v", after.Unavailable, after.NextRetryAfter)
+	}
+	// It says the API takes the token again (round 11 of Anvil's convenience audit, A1's rough
+	// edge): a sign-in offered for a token refused for hours is withdrawn.
+	if at, works := ReadWorksAt(after); !works || at.Before(held.devyreAPIRefused.at) {
+		t.Fatalf("read works at %v (%v), want after the request's refusal", at, works)
+	}
+	// A request refused after it says the token is refused again.
+	m.mu.Lock()
+	m.auths[read.ID].devyreAPIRefused.at = time.Now().Add(time.Second)
+	m.mu.Unlock()
+	again, _ := m.GetByID(read.ID)
+	if _, works := ReadWorksAt(again); works {
+		t.Fatal("a read before the last request's refusal still says the token works")
 	}
 }
 

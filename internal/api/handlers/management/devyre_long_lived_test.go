@@ -271,6 +271,43 @@ func TestDevyreTheListingSaysALongLivedToken(t *testing.T) {
 	if _, said := entry["sign_in"].(gin.H)["long_lived"]; said {
 		t.Fatal("a four-week sign-in is listed as long-lived")
 	}
+	for _, field := range []string{"reads_refused_since", "read_works_at"} {
+		if _, said := entry["sign_in"].(gin.H)[field]; said {
+			t.Fatalf("%s listed of a sign-in whose reads nobody refused or answered", field)
+		}
+	}
+}
+
+// Since when its reads are refused, and when a read last worked after a request's refusal, are
+// listed (round 11 of Anvil's convenience audit, F5 and A1).
+func TestDevyreTheListingSaysWhatItsReadsMeet(t *testing.T) {
+	manager := coreauth.NewManager(nil, nil, nil)
+	auth := &coreauth.Auth{ID: "codex-reads.json", Provider: "codex", Metadata: map[string]any{
+		"access_token": "a", "refresh_token": "r",
+		"expired": time.Now().Add(5 * 24 * time.Hour).UTC().Format(time.RFC3339),
+	}}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	held, _ := manager.GetByID(auth.ID)
+	manager.NoteReadRefused(context.Background(), held, "token invalidated")
+	refused, _ := manager.GetByID(auth.ID)
+	entry := gin.H{}
+	devyreAddSignIn(entry, refused)
+	since, ok := entry["sign_in"].(gin.H)["reads_refused_since"].(time.Time)
+	if !ok || since.After(time.Now()) {
+		t.Fatalf("reads_refused_since %v, want since its read was refused", entry["sign_in"].(gin.H)["reads_refused_since"])
+	}
+	manager.NoteReadAnswered(context.Background(), refused)
+	answered, _ := manager.GetByID(auth.ID)
+	entry = gin.H{}
+	devyreAddSignIn(entry, answered)
+	if _, said := entry["sign_in"].(gin.H)["reads_refused_since"]; said {
+		t.Fatal("reads_refused_since listed after a read worked")
+	}
+	if _, ok := entry["sign_in"].(gin.H)["read_works_at"].(time.Time); !ok {
+		t.Fatalf("read_works_at %v, want the read that worked", entry["sign_in"].(gin.H)["read_works_at"])
+	}
 }
 
 // The attack's finding 7: a reading another computer took reaches this computer's routing, as

@@ -141,6 +141,9 @@ func TestDevyreALookupWhileItsReadsAreHeldAsksNothing(t *testing.T) {
 	if len(asked) != refusedAsks {
 		t.Fatalf("asked again while held: %v", asked)
 	}
+	if since, ok := coreauth.ReadsRefusedSince(held); !ok || since.After(time.Now()) {
+		t.Fatalf("reads refused since %v (%v)", since, ok)
+	}
 }
 
 // The Codex catalog's lookups of a refused token say so once a hold, and ask nothing until it ends.
