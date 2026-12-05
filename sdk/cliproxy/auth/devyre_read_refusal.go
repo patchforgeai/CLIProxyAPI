@@ -109,10 +109,21 @@ func readsHeld(auth *Auth, token string, now time.Time) (readRefusal, bool) {
 }
 
 // ReadsHeld reports whether auth's own reads, with the token it holds, are held at now: the
-// provider's API refused them and the hold has not ended. The idle quota poller passes it by.
+// provider's API refused them and the hold has not ended. The idle quota poller passes it by, and
+// so do the router's model lookups (cliproxy's devyreLookUp).
 func ReadsHeld(auth *Auth, now time.Time) bool {
 	_, held := readsHeld(auth, authAccessToken(auth), now)
 	return held
+}
+
+// ReadsHeldUntil reports until when auth's own reads, with the token it holds, are held at now
+// (ReadsHeld).
+func ReadsHeldUntil(auth *Auth, now time.Time) (time.Time, bool) {
+	refused, held := readsHeld(auth, authAccessToken(auth), now)
+	if !held {
+		return time.Time{}, false
+	}
+	return refused.until, true
 }
 
 // ReadHold answers whether a read of credential id made with token is held now, until when, and the

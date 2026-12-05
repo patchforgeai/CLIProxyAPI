@@ -354,7 +354,11 @@ func (l *devyreClaudeModelLearner) learn(auth *coreauth.Auth) {
 		l.mu.Lock()
 		l.failedAt[auth.ID] = l.now()
 		l.mu.Unlock()
-		if !definitive {
+		// One its reads' hold kept from asking waits with them, said by the hold itself.
+		var held *devyreReadsHeld
+		if errors.As(errFetch, &held) {
+			log.WithField("auth_index", auth.Index).Debugf("claude account models: its reads are held until %s; keeping what it had", held.Until.UTC().Format(time.RFC3339))
+		} else if !definitive {
 			log.WithError(errFetch).WithField("auth_index", auth.Index).Warn("claude account models: could not ask Anthropic for a credential; keeping what it had")
 		}
 		return

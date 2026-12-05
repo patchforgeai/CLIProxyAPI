@@ -2,14 +2,19 @@ package cliproxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexaccountmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 // devyre: an account's model lookup the API refused renews its token once and looks again, and a
@@ -114,5 +119,80 @@ func TestDevyreALookupRefusedAgainHoldsTheAccountsReadsNotItsRequests(t *testing
 	asked = nil
 	if _, err := devyreLookUp(context.Background(), nil, auth, catalog(&asked)); err == nil || len(asked) != 1 || renewer.renewals != 1 {
 		t.Fatalf("without a manager: %v, asked %v, %d renewals", err, asked, renewer.renewals)
+	}
+}
+
+// A lookup made while the account's reads are held asks nothing: it waits with them (round 11 of
+// Anvil's convenience audit, F9: a refused ChatGPT token's catalog was asked every 15 minutes
+// through every hold).
+func TestDevyreALookupWhileItsReadsAreHeldAsksNothing(t *testing.T) {
+	manager, _, auth := lookupFixture(t)
+	var asked []string
+	if _, err := devyreLookUp(context.Background(), manager, auth, catalog(&asked)); devyreListStatus(err) != http.StatusUnauthorized {
+		t.Fatalf("looked up with %v, want the API's 401", err)
+	}
+	refusedAsks := len(asked)
+	held, _ := manager.GetByID(auth.ID)
+	_, err := devyreLookUp(context.Background(), manager, held, catalog(&asked))
+	var waits *devyreReadsHeld
+	if !errors.As(err, &waits) || waits.Until.Before(time.Now()) {
+		t.Fatalf("looked up with %v, want its reads' hold", err)
+	}
+	if len(asked) != refusedAsks {
+		t.Fatalf("asked again while held: %v", asked)
+	}
+}
+
+// The Codex catalog's lookups of a refused token say so once a hold, and ask nothing until it ends.
+func TestDevyreCodexModels_ARefusedTokensLookupsFollowItsReadHold(t *testing.T) {
+	saved := make(log.LevelHooks)
+	for level, hooks := range log.StandardLogger().Hooks {
+		saved[level] = append([]log.Hook(nil), hooks...)
+	}
+	hook := logtest.NewLocal(log.StandardLogger())
+	level := log.GetLevel()
+	log.SetLevel(log.InfoLevel)
+	t.Cleanup(func() {
+		log.SetLevel(level)
+		log.StandardLogger().ReplaceHooks(saved)
+	})
+	manager, _, auth := lookupFixture(t)
+	learner := newDevyreCodexModelLearner(&Service{coreManager: manager})
+	learner.store = codexaccountmodels.NewStore()
+	learner.register = func(*coreauth.Auth) {}
+	learner.credentials = func() []*coreauth.Auth {
+		current, _ := manager.GetByID(auth.ID)
+		return []*coreauth.Auth{current}
+	}
+	var asked []string
+	refused := catalog(&asked)
+	learner.fetch = func(_ context.Context, read *coreauth.Auth, _ string) ([]byte, error) {
+		return refused(read)
+	}
+	for range 4 {
+		learner.learn(learner.credentials()[0], codexaccountmodels.FloorClientVersion)
+	}
+	// The first lookup asks (and once more with the renewed token); the rest wait with its reads.
+	if len(asked) != 2 {
+		t.Fatalf("asked %v, want the first lookup's two asks alone", asked)
+	}
+	said, warned := 0, 0
+	for _, entry := range hook.AllEntries() {
+		if !strings.Contains(entry.Message, "codex account models") {
+			continue
+		}
+		if strings.Contains(entry.Message, "catalog lookups wait") {
+			said++
+		}
+		if entry.Level == log.WarnLevel {
+			warned++
+		}
+	}
+	if said != 1 || warned != 0 {
+		t.Fatalf("said the hold %d times and warned %d times, want once and none", said, warned)
+	}
+	// Answered for the list (its catalog stands), so nothing waits on it.
+	if _, ok := learner.store.Get(auth.ID); !ok {
+		t.Fatal("a held credential left the list unanswered")
 	}
 }
