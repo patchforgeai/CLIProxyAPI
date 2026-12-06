@@ -83,7 +83,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/api/devyre_t3_hub_contract_test.go` | `TestT3Hub_*`, the T3 Code hub contract |
 | `internal/api/devyre_tailnet_auth.go` | Keyless proxy API for trusted requests (`proxy-api`), the key-only `/v1/ws` wrapper and the anti-framing headers of the panel pages |
 | `internal/api/devyre_tailnet_auth_test.go` | Full-stack `tailnet-auth` tests through the real server and config loader: session endpoint, token-bearing routes, CORS, proxy principal, `/v1/ws`, framing, the tailnet name on the API port, the rendered proxy debug lines |
-| `internal/api/handlers/management/devyre_auth_files.go` | `devyreAddAccountIdentity`: the auth-file listing's `account_uuid` and `organization_uuid` (what a Claude file's name hashes, so an app tells two organizations of one address apart where the name does not say); `devyreAddSignIn`: the v8 listing's `sign_in`, with since when its reads are refused (`reads_refused_since`) and when a read last worked after a request's refusal (`read_works_at`) |
+| `internal/api/handlers/management/devyre_auth_files.go` | `devyreAddAccountIdentity`: the auth-file listing's `account_uuid` and `organization_uuid` (what a Claude file's name hashes, so an app tells two organizations of one address apart where the name does not say); `devyreAddSignIn`: the v8 listing's `sign_in`, with since when its reads are refused (`reads_refused_since`), when a read last worked after a request's refusal (`read_works_at`) and when a read renewed its token in this hold of reads (`read_renewed_at`) |
 | `internal/api/handlers/management/devyre_sign_in_listing_test.go` | The v8 listing's `sign_in` (its end, its access token's and whether the router renews it, how it stands; empty with nothing to say), which the v0 listing leaves out |
 | `internal/api/handlers/management/devyre_auth_seal_test.go` | With a key, through the routes: an upload stored sealed, the listing's `account_uuid` and `organization_uuid`, a download answering the JSON, a status change written sealed |
 | `internal/api/handlers/management/devyre_auth_files_test.go` | The listing's account and organization from a credential's metadata, trimmed, neither where none is known |
@@ -791,7 +791,10 @@ that failed in passing, a 5xx, a 429 or no answer at all, spends nothing, `readR
 and is made again with the renewed token. Round 10 allowed one in six hours for reads; through a refusal that
 lasted days that spent a single-use refresh token four times a day, each a chance to lose an answer,
 where the first renewal had shown a new token changes nothing (round 12 of Anvil's convenience
-audit, A/B's F4). A request's own 401 renews it on its own path, as before. A 401 again
+audit, A/B's F4). That once-a-hold mark is kept in the token file (`read_renewed_at`,
+`MetadataReadRenewedAt`), as `api_refused_since` is, and a read that works clears it there: until
+round 13 (A/B's F3) it was in memory, and every restart through a refusal that lasted days spent
+another single-use refresh token. A request's own 401 renews it on its own path, as before. A 401 again
 is the API refusing the account's reads (`NoteReadRefused`): its reads with that token are held, 2
 minutes after the first refusal, doubled with each read refused after a hold's end, up to an hour.
 While they are held, a GET through `api-call` made with the credential's own token is answered at
@@ -824,7 +827,10 @@ has refused its reads with the token it holds, held now or not, until a read wor
 (`sign_in.reads_refused_since`, `ReadsRefusedSince`: a supervising app then says how old the
 account's reading is, F5), and when a read last worked on that token after the last request the API
 refused (`sign_in.read_works_at`, `ReadWorksAt`: the API takes the token again, whatever requests
-last met; a supervising app withdraws a sign-in it offered for a token refused for hours, A1). The
+last met; a supervising app withdraws a sign-in it offered for a token refused for hours, A1), and
+when a read renewed its token in this hold of reads (`sign_in.read_renewed_at`, kept until a read
+works: a read refusal listed with it outlasted a renewal, which a supervising app counts toward the
+hours before it offers a sign-in once a request is refused too; round 13, A/B's F8). The
 requests' hold still ends at the next request that works.
 
 **An answer that never landed** (`devyre_refresh_journal.go`, round 4's A3). A refresh token is

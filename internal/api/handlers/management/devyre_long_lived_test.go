@@ -271,7 +271,7 @@ func TestDevyreTheListingSaysALongLivedToken(t *testing.T) {
 	if _, said := entry["sign_in"].(gin.H)["long_lived"]; said {
 		t.Fatal("a four-week sign-in is listed as long-lived")
 	}
-	for _, field := range []string{"reads_refused_since", "read_works_at"} {
+	for _, field := range []string{"reads_refused_since", "read_works_at", "read_renewed_at"} {
 		if _, said := entry["sign_in"].(gin.H)[field]; said {
 			t.Fatalf("%s listed of a sign-in whose reads nobody refused or answered", field)
 		}
@@ -297,6 +297,15 @@ func TestDevyreTheListingSaysWhatItsReadsMeet(t *testing.T) {
 	since, ok := entry["sign_in"].(gin.H)["reads_refused_since"].(time.Time)
 	if !ok || since.After(time.Now()) {
 		t.Fatalf("reads_refused_since %v, want since its read was refused", entry["sign_in"].(gin.H)["reads_refused_since"])
+	}
+	// A read renewed its token in this hold (kept in its file): listed with it (A/B's F8 of round 13).
+	entry = gin.H{}
+	renewedAt := time.Date(2026, 12, 6, 8, 0, 0, 0, time.UTC)
+	marked := refused.Clone()
+	marked.Metadata[coreauth.MetadataReadRenewedAt] = renewedAt.Format(time.RFC3339Nano)
+	devyreAddSignIn(entry, marked)
+	if at, ok := entry["sign_in"].(gin.H)["read_renewed_at"].(time.Time); !ok || !at.Equal(renewedAt) {
+		t.Fatalf("read_renewed_at %v, want the hold's renewal", entry["sign_in"].(gin.H)["read_renewed_at"])
 	}
 	manager.NoteReadAnswered(context.Background(), refused)
 	answered, _ := manager.GetByID(auth.ID)

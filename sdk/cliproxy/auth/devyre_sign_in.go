@@ -480,8 +480,10 @@ func devyreKeepSignInState(existing, replacement *Auth) {
 	if replacement.devyreReadRefused == (readRefusal{}) {
 		replacement.devyreReadRefused = existing.devyreReadRefused
 	}
-	if replacement.devyreReadRenewedAt.IsZero() {
-		replacement.devyreReadRenewedAt = existing.devyreReadRenewedAt
+	if _, kept := ReadRenewedAt(replacement); !kept {
+		if at, renewed := ReadRenewedAt(existing); renewed {
+			setReadRenewedAt(replacement, at)
+		}
 	}
 	if replacement.devyreReadAnswered == (readAnswered{}) {
 		replacement.devyreReadAnswered = existing.devyreReadAnswered

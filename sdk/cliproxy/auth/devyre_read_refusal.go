@@ -20,7 +20,10 @@ package auth
 // endpoint, spends nothing): no read renews it again before a read has worked (round 12 of
 // Anvil's convenience audit, A/B's F4: one renewal in six hours spent a refresh token four times a
 // day through a refusal that lasted days, the first renewal having shown a new token changes
-// nothing); a 401 on the renewed token too is the API refusing the account's reads
+// nothing), a mark kept in the token file (MetadataReadRenewedAt), as `api_refused_since` is, so a
+// restart within a hold of reads spends no other single-use refresh token (round 13, A/B's F3:
+// kept in memory, every restart through a refusal that lasted days renewed it again); a 401 on the
+// renewed token too is the API refusing the account's reads
 // (NoteReadRefused): its reads with that token are held, first for
 // readHoldFirst, doubling with each refused read after a hold's end up to readHoldMax, a held read
 // through api-call answered at once with the refusal and the poller passing it by (ReadHold). Its
@@ -50,6 +53,13 @@ import (
 
 // maxReadAnswer bounds what is kept of a read's refusal: the API's message, never its whole body.
 const maxReadAnswer = 200
+
+// MetadataReadRenewedAt is the token file's key for when a read last renewed the credential's token,
+// kept until a read works on one of its tokens (readRenewalSpent): the once-a-hold-of-reads mark,
+// which a restart keeps (round 13 of Anvil's convenience audit, A/B's F3). Listed as
+// `sign_in.read_renewed_at`, so a supervising app tells a read refusal that outlasted a renewal.
+// A sign-in's own: never merged into the next one (IsAuthTokenPayloadKey).
+const MetadataReadRenewedAt = "read_renewed_at"
 
 // How long a refused read holds the account's reads: readHoldFirst after the first refusal of a
 // token, doubled with each refused read after a hold's end, up to readHoldMax.
@@ -116,11 +126,37 @@ func readRefusalHeld(auth *Auth, now time.Time) bool {
 }
 
 // readRenewalSpent reports whether a read renewed auth's token already in this hold of reads: a
-// read renewed it (devyreReadRenewedAt) and no read has worked on any of its tokens since
-// (devyreReadAnswered). A refusal that lasts days then renews it once, not four times a day.
+// read renewed it (ReadRenewedAt, kept in its file) and no read has worked on any of its tokens
+// since (devyreReadAnswered in this run; one that worked clears the mark). A refusal that lasts
+// days then renews it once, not four times a day, nor once more at every restart.
 func readRenewalSpent(auth *Auth) bool {
-	renewed := auth.devyreReadRenewedAt
-	return !renewed.IsZero() && !auth.devyreReadAnswered.at.After(renewed)
+	renewed, ok := ReadRenewedAt(auth)
+	return ok && !auth.devyreReadAnswered.at.After(renewed)
+}
+
+// ReadRenewedAt reports when a read renewed auth's token in its hold of reads, as its token file
+// keeps it (MetadataReadRenewedAt): from that renewal until a read works on one of its tokens,
+// across restarts.
+func ReadRenewedAt(auth *Auth) (time.Time, bool) {
+	if auth == nil || auth.Metadata == nil {
+		return time.Time{}, false
+	}
+	text, _ := auth.Metadata[MetadataReadRenewedAt].(string)
+	at, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(text))
+	return at, err == nil && !at.IsZero()
+}
+
+// setReadRenewedAt keeps at as auth's read renewal mark (MetadataReadRenewedAt); the zero time
+// clears it.
+func setReadRenewedAt(auth *Auth, at time.Time) {
+	if at.IsZero() {
+		delete(auth.Metadata, MetadataReadRenewedAt)
+		return
+	}
+	if auth.Metadata == nil {
+		auth.Metadata = make(map[string]any)
+	}
+	auth.Metadata[MetadataReadRenewedAt] = at.UTC().Format(time.RFC3339Nano)
 }
 
 // readRenewalAnswered reports whether a renewal for a read that failed got the token endpoint's
@@ -246,24 +282,46 @@ func (m *Manager) RenewForRead(ctx context.Context, read *Auth) (*Auth, bool) {
 	// Held while it is tried, so no other read renews it alongside; spent only once the token
 	// endpoint answered (readRenewalAnswered), whatever it answered: one that failed in passing (no
 	// answer, a 5xx, a 429) leaves this hold's renewal to the next refused read.
-	before := auth.devyreReadRenewedAt
-	auth.devyreReadRenewedAt = now
+	before, _ := ReadRenewedAt(auth)
+	setReadRenewedAt(auth, now)
 	m.mu.Unlock()
 	refreshed, err := m.refreshAuthForRequest(ctx, id, refusedToken)
 	if err != nil && !readRenewalAnswered(err) {
 		m.mu.Lock()
-		if current := m.auths[id]; current != nil && current.devyreReadRenewedAt.Equal(now) {
-			current.devyreReadRenewedAt = before
+		if current := m.auths[id]; current != nil {
+			if at, ok := ReadRenewedAt(current); ok && at.Equal(now) {
+				setReadRenewedAt(current, before)
+			}
 		}
 		m.mu.Unlock()
 		return nil, false
 	}
+	m.keepReadRenewal(ctx, id, now)
 	if err != nil || refreshed == nil || authAccessToken(refreshed) == refusedToken {
 		return nil, false
 	}
 	log.WithFields(signInLogFields(refreshed)).
 		Infof("%s: the API refused its token on a read; renewed it to read again", signInName(refreshed))
 	return refreshed, true
+}
+
+// keepReadRenewal writes the hold's spent renewal (at) into the credential's token file, so a
+// restart before a read works renews nothing more (readRenewalSpent): once a hold of reads, a
+// write of its own, whatever the refresh's save kept of it.
+func (m *Manager) keepReadRenewal(ctx context.Context, id string, at time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	current := m.auths[id]
+	if current == nil {
+		return
+	}
+	if kept, ok := ReadRenewedAt(current); ok && kept.After(at) {
+		return
+	}
+	setReadRenewedAt(current, at)
+	current.Generation++
+	current.UpdatedAt = time.Now()
+	_ = m.persist(ctx, current)
 }
 
 // NoteReadRefused takes a read's 401 on the token of read (answer: the API's message, safe for a
@@ -322,7 +380,7 @@ func (m *Manager) NoteReadRefused(_ context.Context, read *Auth, answer string) 
 // as proof that the API takes it for reads: a hold a refused read put on its reads ends. A request's
 // refusal stays as it is: a request proves its own (MarkResult). Nothing for a token it no longer
 // holds.
-func (m *Manager) NoteReadAnswered(_ context.Context, read *Auth) {
+func (m *Manager) NoteReadAnswered(ctx context.Context, read *Auth) {
 	if m == nil || read == nil || read.ID == "" {
 		return
 	}
@@ -338,6 +396,14 @@ func (m *Manager) NoteReadAnswered(_ context.Context, read *Auth) {
 		return
 	}
 	auth.devyreReadAnswered = readAnswered{token: tokenDigest(sentToken), at: now}
+	// The hold of reads is over: the next refused read may renew the token once more, after a
+	// restart too.
+	if _, renewed := ReadRenewedAt(auth); renewed {
+		setReadRenewedAt(auth, time.Time{})
+		auth.Generation++
+		auth.UpdatedAt = now
+		_ = m.persist(ctx, auth)
+	}
 	if auth.devyreReadRefused.token == "" {
 		m.mu.Unlock()
 		return

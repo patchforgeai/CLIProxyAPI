@@ -171,6 +171,13 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if since, ok := coreauth.ReadsRefusedSince(auth); ok {
 		signIn["reads_refused_since"] = since.UTC()
 	}
+	// When a read renewed its token in this hold of reads, kept in its file until a read works: a
+	// read refusal listed with it outlasted a renewal, which a new token did not change, and counts
+	// toward the hours before a supervising app offers a sign-in once a request is refused too
+	// (round 13 of Anvil's convenience audit, A/B's F8).
+	if at, ok := coreauth.ReadRenewedAt(auth); ok {
+		signIn["read_renewed_at"] = at.UTC()
+	}
 	if at, ok := coreauth.ReadWorksAt(auth); ok {
 		signIn["read_works_at"] = at.UTC()
 	}

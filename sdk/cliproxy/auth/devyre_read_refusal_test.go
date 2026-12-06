@@ -140,7 +140,7 @@ func TestDevyreAReadRefusedAfterItsRenewalHoldsItsReadsNeverItsRequests(t *testi
 	// a refusal that lasted days, the first renewal having shown a new token changes nothing).
 	m.mu.Lock()
 	m.auths[read.ID].devyreReadRefused.until = time.Now().Add(-time.Second)
-	m.auths[read.ID].devyreReadRenewedAt = time.Now().Add(-72 * time.Hour)
+	setReadRenewedAt(m.auths[read.ID], time.Now().Add(-72*time.Hour))
 	m.mu.Unlock()
 	if _, ok := m.RenewForRead(context.Background(), renewed); ok || executor.RefreshCalls() != 1 {
 		t.Fatalf("days on: renewed again in the same hold of reads (%d refreshes)", executor.RefreshCalls())
@@ -321,5 +321,73 @@ func TestDevyreARefusedReadOfATokenThatRanOutOrAKeyChangesNothing(t *testing.T) 
 	m.NoteReadRefused(context.Background(), key, invalidated)
 	if after, _ := m.GetByID(key.ID); after.Unavailable || after.devyreReadRefused.token != "" {
 		t.Fatalf("an API key's read refusal held it: %+v", after.devyreReadRefused)
+	}
+}
+
+// A restart within a hold of reads spends no other refresh token: the hold's one renewal is kept in
+// the token file, as since when a request was refused is, and a read that works clears it there
+// (round 13 of Anvil's convenience audit, A/B's F3: kept in memory, every restart through a refusal
+// that lasted days renewed the token again, each a single-use refresh token spent).
+func TestDevyreAReadsRenewalOutlastsARestartWithinItsHold(t *testing.T) {
+	previous := quotaCooldownDisabled.Load()
+	quotaCooldownDisabled.Store(false)
+	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
+	start := func(store *savingStore, metadata map[string]any, renewals ...string) (*Manager, *unauthorizedRefreshExecutor, *Auth) {
+		t.Helper()
+		executor := &unauthorizedRefreshExecutor{id: "codex", refreshTokens: map[string]string{}}
+		if len(renewals) > 0 {
+			executor.refreshTokens["chatgpt-read"] = renewals[0]
+		}
+		m := NewManager(store, nil, nil)
+		m.RegisterExecutor(executor)
+		// What the token file holds, and nothing of the run before: a restart.
+		auth := &Auth{ID: "chatgpt-read", Provider: "codex", Metadata: metadata}
+		if _, err := m.Register(context.Background(), auth); err != nil {
+			t.Fatalf("register: %v", err)
+		}
+		held, _ := m.GetByID(auth.ID)
+		return m, executor, held
+	}
+	store := &savingStore{}
+	m, executor, read := start(store, map[string]any{
+		"access_token":  "stale-access-token",
+		"refresh_token": "read-refresh-token",
+		"expired":       time.Now().Add(6 * 24 * time.Hour).UTC().Format(time.RFC3339),
+	}, "fresh-1")
+	renewed, ok := m.RenewForRead(context.Background(), read)
+	if !ok || executor.RefreshCalls() != 1 {
+		t.Fatalf("renewed %v after %d refreshes, want one renewal", ok, executor.RefreshCalls())
+	}
+	m.NoteReadRefused(context.Background(), renewed, invalidated)
+	saved := store.last(read.ID)
+	if _, kept := ReadRenewedAt(saved); !kept || authAccessToken(saved) != "fresh-1" {
+		t.Fatalf("the token file keeps %v, want the renewed token and the hold's renewal", saved.Metadata)
+	}
+
+	// The router restarts mid-hold: the renewed token's reads are refused again.
+	restarted, again, read := start(store, saved.Clone().Metadata, "fresh-2")
+	if _, ok := restarted.RenewForRead(context.Background(), read); ok || again.RefreshCalls() != 0 {
+		t.Fatalf("a restart renewed the token again in the same hold of reads (%d refreshes)", again.RefreshCalls())
+	}
+	restarted.NoteReadRefused(context.Background(), read, invalidated)
+	if _, _, held := restarted.ReadHold(read.ID, "fresh-1"); !held {
+		t.Fatal("the refused read after the restart holds nothing")
+	}
+
+	// A read that works ends the hold, in the file too: after another restart, a refusal renews once.
+	restarted.NoteReadAnswered(context.Background(), read)
+	if _, kept := ReadRenewedAt(store.last(read.ID)); kept {
+		t.Fatalf("the token file keeps a renewal after a read worked: %v", store.last(read.ID).Metadata)
+	}
+	third, executor3, read := start(store, store.last(read.ID).Clone().Metadata, "fresh-3")
+	if renewed, ok := third.RenewForRead(context.Background(), read); !ok || authAccessToken(renewed) != "fresh-3" || executor3.RefreshCalls() != 1 {
+		t.Fatalf("a new hold after a read worked: renewed %v (%d refreshes)", ok, executor3.RefreshCalls())
+	}
+}
+
+// The hold's renewal mark is a sign-in's own: a new sign-in of the account never takes it over.
+func TestDevyreAReadsRenewalMarkIsASignInsOwn(t *testing.T) {
+	if !IsAuthTokenPayloadKey(MetadataReadRenewedAt) {
+		t.Fatal("a new sign-in would take over the old one's read renewal")
 	}
 }
