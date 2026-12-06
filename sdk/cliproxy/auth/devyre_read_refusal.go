@@ -16,8 +16,12 @@ package auth
 // an answer (round 10's F3).
 //
 // Now a read whose 401 met a token that has not run out renews it once (RenewForRead) and reads
-// again, at most once in readRenewalGap for reads; a 401 on the renewed token too is the API
-// refusing the account's reads (NoteReadRefused): its reads with that token are held, first for
+// again, once a hold of reads (a renewal that failed in passing, with no answer from the token
+// endpoint, spends nothing): no read renews it again before a read has worked (round 12 of
+// Anvil's convenience audit, A/B's F4: one renewal in six hours spent a refresh token four times a
+// day through a refusal that lasted days, the first renewal having shown a new token changes
+// nothing); a 401 on the renewed token too is the API refusing the account's reads
+// (NoteReadRefused): its reads with that token are held, first for
 // readHoldFirst, doubling with each refused read after a hold's end up to readHoldMax, a held read
 // through api-call answered at once with the refusal and the poller passing it by (ReadHold). Its
 // requests go on: only a request's own 401 holds the credential for requests (MarkResult), as it
@@ -35,6 +39,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -52,10 +57,6 @@ const (
 	readHoldFirst = 2 * time.Minute
 	readHoldMax   = time.Hour
 )
-
-// readRenewalGap is how far apart two renewals made for reads are at the least: one in six hours, at
-// most four a day, where a hold's end renewed it every half hour before (round 10's F3).
-const readRenewalGap = 6 * time.Hour
 
 // readRefusal is the provider's API refusing a credential's reads with the token they carried: its
 // digest, since when, how many refused reads in a row, the API's answer and until when its reads are
@@ -112,6 +113,30 @@ func tokenLive(auth *Auth, now time.Time) bool {
 // a next try that has not come yet, which renews it.
 func readRefusalHeld(auth *Auth, now time.Time) bool {
 	return auth.Unavailable && apiRefused(auth.LastError) && auth.NextRetryAfter.After(now)
+}
+
+// readRenewalSpent reports whether a read renewed auth's token already in this hold of reads: a
+// read renewed it (devyreReadRenewedAt) and no read has worked on any of its tokens since
+// (devyreReadAnswered). A refusal that lasts days then renews it once, not four times a day.
+func readRenewalSpent(auth *Auth) bool {
+	renewed := auth.devyreReadRenewedAt
+	return !renewed.IsZero() && !auth.devyreReadAnswered.at.After(renewed)
+}
+
+// readRenewalAnswered reports whether a renewal for a read that failed got the token endpoint's
+// own answer (a grant error or another 4xx), which spends the hold's one renewal: one that never
+// left, got no readable answer, a 5xx, a 429 or a page in place of the endpoint's answer failed
+// in passing and spends nothing (round 12 of Anvil's convenience audit, the review of A/B's F4).
+func readRenewalAnswered(err error) bool {
+	if errors.Is(err, context.Canceled) || errors.Is(err, tokenrefresh.ErrNotSent) {
+		return false
+	}
+	switch refreshOutcomeOf(err).kind {
+	case tokenrefresh.KindUnreachable, tokenrefresh.KindLost, tokenrefresh.KindRateLimited,
+		tokenrefresh.KindServer, tokenrefresh.KindBlocked:
+		return false
+	}
+	return true
 }
 
 // readRefusalCounts reports whether a read's 401 on sentToken says anything of auth's reads at now:
@@ -188,11 +213,12 @@ func (m *Manager) ReadHold(id, token string) (time.Time, string, bool) {
 
 // RenewForRead answers the credential a read the API refused (a 401 on the token of read, the
 // credential as the read was made with it) is made again with: the one another renewal put in place
-// meanwhile, or its token renewed now, once, and once in readRenewalGap for reads. False where there
+// meanwhile, or its token renewed now, once a hold of reads (readRenewalSpent). False where there
 // is nothing to read again with: a long-lived token (nothing renews it), a sign-in that ended, a
 // token that ran out (the refresh loop renews it), one a request's refusal holds already (its next
-// try renews it), one renewed for a read within readRenewalGap, or a renewal that failed (its
-// outcome says what became of the sign-in).
+// try renews it), one a read renewed already with no read working since, or a renewal that failed
+// (its outcome says what became of the sign-in). A request's own 401 renews it on its own path
+// (tryRefreshAfterUnauthorized), whatever this says.
 func (m *Manager) RenewForRead(ctx context.Context, read *Auth) (*Auth, bool) {
 	if m == nil || read == nil || read.ID == "" {
 		return nil, false
@@ -213,15 +239,25 @@ func (m *Manager) RenewForRead(ctx context.Context, read *Auth) (*Auth, bool) {
 		m.mu.Unlock()
 		return renewed, true
 	}
-	if !readRefusalCounts(auth, refusedToken, now) || readRefusalHeld(auth, now) ||
-		(!auth.devyreReadRenewedAt.IsZero() && now.Sub(auth.devyreReadRenewedAt) < readRenewalGap) {
+	if !readRefusalCounts(auth, refusedToken, now) || readRefusalHeld(auth, now) || readRenewalSpent(auth) {
 		m.mu.Unlock()
 		return nil, false
 	}
-	// Counted as it is tried, whatever its outcome: a token endpoint that fails is asked no sooner.
+	// Held while it is tried, so no other read renews it alongside; spent only once the token
+	// endpoint answered (readRenewalAnswered), whatever it answered: one that failed in passing (no
+	// answer, a 5xx, a 429) leaves this hold's renewal to the next refused read.
+	before := auth.devyreReadRenewedAt
 	auth.devyreReadRenewedAt = now
 	m.mu.Unlock()
 	refreshed, err := m.refreshAuthForRequest(ctx, id, refusedToken)
+	if err != nil && !readRenewalAnswered(err) {
+		m.mu.Lock()
+		if current := m.auths[id]; current != nil && current.devyreReadRenewedAt.Equal(now) {
+			current.devyreReadRenewedAt = before
+		}
+		m.mu.Unlock()
+		return nil, false
+	}
 	if err != nil || refreshed == nil || authAccessToken(refreshed) == refusedToken {
 		return nil, false
 	}

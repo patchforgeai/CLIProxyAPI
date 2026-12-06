@@ -229,8 +229,8 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/auth/devyre_refresh_save.go` | Where a refresh's tokens go (`rebaseRefreshedAuth`: to a credential registered again that still holds the spent token, never over a new sign-in's), and the work after the save (`followRefresh`) |
 | `sdk/cliproxy/auth/devyre_refresh_save_test.go` | The rotated tokens on disk before the profile lookup; saved when the caller went away; carried onto a credential registered again; never over a new sign-in |
 | `internal/runtime/executor/devyre_claude_after_refresh_test.go` | Claude's profile looked up after the refresh with the new token, only a change coming back, a failed lookup erasing nothing |
-| `sdk/cliproxy/auth/devyre_read_refusal.go` | A read the API refused (a 401 on a live token) renews it once, once in six hours for reads (`RenewForRead`); a 401 again holds its reads, never its requests, 2 minutes doubling to an hour (`NoteReadRefused`, `ReadHold`, `ReadsHeld`); a read that works frees them (`NoteReadAnswered`): "A read the API refuses" |
-| `sdk/cliproxy/auth/devyre_read_refusal_test.go` | A read renewed once and made again; refused again, its reads held and doubling to an hour, nothing listed, routing untouched, no new renewal within six hours; a read that works frees them and leaves a request's refusal standing, saying the token works after it (`ReadWorksAt`); a renewal the token endpoint refuses ends it; a token that ran out and an API key's 401 change nothing |
+| `sdk/cliproxy/auth/devyre_read_refusal.go` | A read the API refused (a 401 on a live token) renews it once, once a hold of reads: again only after a read works, a renewal that failed in passing spending nothing (`RenewForRead`, `readRenewalSpent`, `readRenewalAnswered`); a 401 again holds its reads, never its requests, 2 minutes doubling to an hour (`NoteReadRefused`, `ReadHold`, `ReadsHeld`); a read that works frees them (`NoteReadAnswered`): "A read the API refuses" |
+| `sdk/cliproxy/auth/devyre_read_refusal_test.go` | A read renewed once and made again; refused again, its reads held and doubling to an hour, nothing listed, routing untouched, no new renewal in that hold of reads, days on included, and one more once a read worked; a renewal that failed in passing (a 5xx, a 429, no answer) spending nothing, one the token endpoint answered spending it; a read that works frees them and leaves a request's refusal standing, saying the token works after it (`ReadWorksAt`); a renewal the token endpoint refuses ends it; a token that ran out and an API key's 401 change nothing |
 | `internal/api/handlers/management/devyre_read_refusal.go` | `api-call`'s and the idle poll's reads through `devyreReadAnswer`; a held read answered at once (`devyreReadHeld`); what is kept of a refusal's body (`devyreRefusalWords`) |
 | `internal/api/handlers/management/devyre_read_refusal_test.go` | `api-call` against a stand-in chatgpt.com: renewed once and asked again, refused again and its reads held (the next answered at once, nothing asked), a refused renewal ending the sign-in |
 | `sdk/cliproxy/devyre_lookup_refusal.go` | The model learners' lookups through `devyreLookUp`: none while the credential's reads are held (`devyreReadsHeld`); a 401 renews once and looks again; a lookup refused again holds the reads, one that works frees them |
@@ -785,8 +785,13 @@ usage, usage resets and profile through `api-call` (`APICall`, and the idle quot
 request's 401 renewed a token (`tryRefreshAfterUnauthorized`): on 2026-12-04 chatgpt.com refused an
 account's token on every read for hours (its resets asked for every 2 minutes, its catalog every few
 minutes) while nothing renewed it. A read's 401 on a token that has not run out renews it once
-(`Manager.RenewForRead`: the one another renewal put in place meanwhile, else a refresh now, at most
-once in six hours for reads, `readRenewalGap`) and is made again with the renewed token. A 401 again
+(`Manager.RenewForRead`: the one another renewal put in place meanwhile, else a refresh now, once a
+hold of reads: no read renews it again before a read has worked, `readRenewalSpent`; a renewal
+that failed in passing, a 5xx, a 429 or no answer at all, spends nothing, `readRenewalAnswered`)
+and is made again with the renewed token. Round 10 allowed one in six hours for reads; through a refusal that
+lasted days that spent a single-use refresh token four times a day, each a chance to lose an answer,
+where the first renewal had shown a new token changes nothing (round 12 of Anvil's convenience
+audit, A/B's F4). A request's own 401 renews it on its own path, as before. A 401 again
 is the API refusing the account's reads (`NoteReadRefused`): its reads with that token are held, 2
 minutes after the first refusal, doubled with each read refused after a hold's end, up to an hour.
 While they are held, a GET through `api-call` made with the credential's own token is answered at

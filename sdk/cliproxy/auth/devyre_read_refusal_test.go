@@ -2,8 +2,12 @@ package auth
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
 )
 
 // devyre: an account's own reads the API refuses renew its token once and hold its reads, never its
@@ -109,12 +113,12 @@ func TestDevyreAReadRefusedAfterItsRenewalHoldsItsReadsNeverItsRequests(t *testi
 		t.Fatal("another token's reads are held")
 	}
 
-	// Refused again after its hold's end: held twice as long, no new renewal within six hours.
+	// Refused again after its hold's end: held twice as long, and no new renewal.
 	m.mu.Lock()
 	m.auths[read.ID].devyreReadRefused.until = time.Now().Add(-time.Second)
 	m.mu.Unlock()
 	if _, ok := m.RenewForRead(context.Background(), renewed); ok || executor.RefreshCalls() != 1 {
-		t.Fatalf("renewed again within six hours (%d refreshes)", executor.RefreshCalls())
+		t.Fatalf("renewed again in the same hold of reads (%d refreshes)", executor.RefreshCalls())
 	}
 	m.NoteReadRefused(context.Background(), renewed, invalidated)
 	until, _, _ = m.ReadHold(read.ID, "fresh-1")
@@ -131,24 +135,91 @@ func TestDevyreAReadRefusedAfterItsRenewalHoldsItsReadsNeverItsRequests(t *testi
 	if until.After(time.Now().Add(readHoldMax + time.Second)) {
 		t.Fatalf("the hold ends %v, past an hour", until)
 	}
-	// Six hours on, a refused read renews once more.
+	// Days on, a refused read still renews nothing: once a hold of reads (round 12 of Anvil's
+	// convenience audit, A/B's F4: once in six hours spent a refresh token four times a day through
+	// a refusal that lasted days, the first renewal having shown a new token changes nothing).
 	m.mu.Lock()
 	m.auths[read.ID].devyreReadRefused.until = time.Now().Add(-time.Second)
-	m.auths[read.ID].devyreReadRenewedAt = time.Now().Add(-readRenewalGap - time.Minute)
+	m.auths[read.ID].devyreReadRenewedAt = time.Now().Add(-72 * time.Hour)
 	m.mu.Unlock()
-	second, ok := m.RenewForRead(context.Background(), renewed)
-	if !ok || authAccessToken(second) != "fresh-2" || executor.RefreshCalls() != 2 {
-		t.Fatalf("six hours on: renewed %v with %q (%d refreshes)", ok, authAccessToken(second), executor.RefreshCalls())
+	if _, ok := m.RenewForRead(context.Background(), renewed); ok || executor.RefreshCalls() != 1 {
+		t.Fatalf("days on: renewed again in the same hold of reads (%d refreshes)", executor.RefreshCalls())
 	}
 
 	// A read that works on its token: its reads go again.
+	m.NoteReadAnswered(context.Background(), renewed)
+	if _, _, held := m.ReadHold(read.ID, "fresh-1"); held {
+		t.Fatal("reads still held after a read that worked")
+	}
+	// A refusal after it is another hold of reads: it renews once more, and once only.
+	second, ok := m.RenewForRead(context.Background(), renewed)
+	if !ok || authAccessToken(second) != "fresh-2" || executor.RefreshCalls() != 2 {
+		t.Fatalf("a read worked, then refused: renewed %v with %q (%d refreshes)", ok, authAccessToken(second), executor.RefreshCalls())
+	}
 	m.NoteReadRefused(context.Background(), second, invalidated)
 	if _, _, held := m.ReadHold(read.ID, "fresh-2"); !held {
 		t.Fatal("the renewed token's refused read holds nothing")
 	}
+	m.mu.Lock()
+	m.auths[read.ID].devyreReadRefused.until = time.Now().Add(-time.Second)
+	m.mu.Unlock()
+	if _, ok := m.RenewForRead(context.Background(), second); ok || executor.RefreshCalls() != 2 {
+		t.Fatalf("renewed twice in one hold of reads (%d refreshes)", executor.RefreshCalls())
+	}
 	m.NoteReadAnswered(context.Background(), second)
 	if _, _, held := m.ReadHold(read.ID, "fresh-2"); held {
 		t.Fatal("reads still held after a read that worked")
+	}
+}
+
+// A renewal for a read that failed in passing (no answer, a 5xx, a 429) spends nothing: the next
+// refused read renews it, once; one the token endpoint answered spends the hold's renewal, whatever
+// it answered (round 12 of Anvil's convenience audit, the review of A/B's F4).
+func TestDevyreAReadsRenewalThatFailedInPassingSpendsNothing(t *testing.T) {
+	m, executor, read := devyreReadFixture(t, "fresh-1")
+	for _, passing := range []error{
+		&tokenrefresh.Failure{Provider: "codex", Kind: tokenrefresh.KindServer, Status: http.StatusBadGateway},
+		&tokenrefresh.Failure{Provider: "codex", Kind: tokenrefresh.KindRateLimited, Status: http.StatusTooManyRequests},
+		&tokenrefresh.Failure{Provider: "codex", Kind: tokenrefresh.KindUnreachable, Err: errors.New("dial tcp: no such host")},
+	} {
+		executor.mu.Lock()
+		executor.refreshErr = passing
+		executor.mu.Unlock()
+		if _, ok := m.RenewForRead(context.Background(), read); ok {
+			t.Fatalf("%v: read again after a renewal that failed", passing)
+		}
+		current, _ := m.GetByID(read.ID)
+		if readRenewalSpent(current) {
+			t.Fatalf("%v: a renewal that failed in passing spent the hold's renewal", passing)
+		}
+	}
+	// The token endpoint answers: the renewal is made, and spent.
+	executor.mu.Lock()
+	executor.refreshErr = nil
+	executor.mu.Unlock()
+	renewed, ok := m.RenewForRead(context.Background(), read)
+	if !ok || authAccessToken(renewed) != "fresh-1" {
+		t.Fatalf("renewed %v with %q, want the fresh token", ok, authAccessToken(renewed))
+	}
+	m.NoteReadRefused(context.Background(), renewed, invalidated)
+	m.mu.Lock()
+	m.auths[read.ID].devyreReadRefused.until = time.Now().Add(-time.Second)
+	m.mu.Unlock()
+	calls := executor.RefreshCalls()
+	if _, ok := m.RenewForRead(context.Background(), renewed); ok || executor.RefreshCalls() != calls {
+		t.Fatalf("renewed twice in one hold of reads (%d refreshes)", executor.RefreshCalls())
+	}
+	// An answer that refuses it (another 4xx) spends it as well.
+	m2, executor2, read2 := devyreReadFixture(t, "fresh-1")
+	executor2.mu.Lock()
+	executor2.refreshErr = &tokenrefresh.Failure{Provider: "codex", Kind: tokenrefresh.KindRejected, Status: http.StatusBadRequest}
+	executor2.mu.Unlock()
+	if _, ok := m2.RenewForRead(context.Background(), read2); ok {
+		t.Fatal("read again after a refused renewal")
+	}
+	rejected, _ := m2.GetByID(read2.ID)
+	if !readRenewalSpent(rejected) {
+		t.Fatal("a renewal the token endpoint answered spent nothing")
 	}
 }
 
