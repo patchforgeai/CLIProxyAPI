@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/claudeaccountmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexaccountmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -25,9 +26,16 @@ import (
 type lookupRenewer struct {
 	mu       sync.Mutex
 	renewals int
+	// provider is the one it renews for ("codex" where empty).
+	provider string
 }
 
-func (e *lookupRenewer) Identifier() string { return "codex" }
+func (e *lookupRenewer) Identifier() string {
+	if e.provider == "" {
+		return "codex"
+	}
+	return e.provider
+}
 
 func (e *lookupRenewer) Execute(context.Context, *coreauth.Auth, cliproxyexecutor.Request, cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	return cliproxyexecutor.Response{}, nil
@@ -55,10 +63,16 @@ func (e *lookupRenewer) HttpRequest(context.Context, *coreauth.Auth, *http.Reque
 
 func lookupFixture(t *testing.T) (*coreauth.Manager, *lookupRenewer, *coreauth.Auth) {
 	t.Helper()
-	renewer := &lookupRenewer{}
+	return lookupFixtureOf(t, "codex")
+}
+
+// lookupFixtureOf is lookupFixture's credential of provider.
+func lookupFixtureOf(t *testing.T, provider string) (*coreauth.Manager, *lookupRenewer, *coreauth.Auth) {
+	t.Helper()
+	renewer := &lookupRenewer{provider: provider}
 	manager := coreauth.NewManager(nil, nil, nil)
 	manager.RegisterExecutor(renewer)
-	auth := &coreauth.Auth{ID: "codex-lookup.json", Provider: "codex", Metadata: map[string]any{
+	auth := &coreauth.Auth{ID: provider + "-lookup.json", Provider: provider, Metadata: map[string]any{
 		"access_token":  "refused-token",
 		"refresh_token": "refresh-token",
 		"expired":       time.Now().Add(5 * 24 * time.Hour).UTC().Format(time.RFC3339),
@@ -197,5 +211,90 @@ func TestDevyreCodexModels_ARefusedTokensLookupsFollowItsReadHold(t *testing.T) 
 	// Answered for the list (its catalog stands), so nothing waits on it.
 	if _, ok := learner.store.Get(auth.ID); !ok {
 		t.Fatal("a held credential left the list unanswered")
+	}
+}
+
+// Claude's learner follows the same hold as Codex's (round 12 of Anvil's convenience audit, A/B's
+// F2: it kept a credential whose reads were held pending, Claude's lists not known all launch):
+// its lookups say the hold once and ask nothing until it ends, the credential counts as answered
+// with no models of its own, and a Claude model no list names goes to it on trial.
+func TestDevyreClaudeModels_ARefusedTokensLookupsFollowItsReadHold(t *testing.T) {
+	saved := make(log.LevelHooks)
+	for level, hooks := range log.StandardLogger().Hooks {
+		saved[level] = append([]log.Hook(nil), hooks...)
+	}
+	hook := logtest.NewLocal(log.StandardLogger())
+	level := log.GetLevel()
+	log.SetLevel(log.InfoLevel)
+	t.Cleanup(func() {
+		log.SetLevel(level)
+		log.StandardLogger().ReplaceHooks(saved)
+	})
+	manager, _, auth := lookupFixtureOf(t, "claude")
+	learner := newDevyreClaudeModelLearner(&Service{coreManager: manager})
+	learner.store = claudeaccountmodels.NewStore()
+	learner.trials = newDevyreClaudeTrials()
+	learner.register = func(*coreauth.Auth) {}
+	learner.served = func(string) bool { return false }
+	learner.credentials = func() []*coreauth.Auth {
+		current, _ := manager.GetByID(auth.ID)
+		return []*coreauth.Auth{current}
+	}
+	var asked []string
+	refused := catalog(&asked)
+	learner.fetch = func(_ context.Context, read *coreauth.Auth, _ string) ([]byte, error) {
+		_, err := refused(read)
+		return nil, err
+	}
+	for range 4 {
+		learner.learn(learner.credentials()[0])
+	}
+	// The first lookup asks (and once more with the renewed token); the rest wait with its reads.
+	if len(asked) != 2 {
+		t.Fatalf("asked %v, want the first lookup's two asks alone", asked)
+	}
+	said, warned := 0, 0
+	for _, entry := range hook.AllEntries() {
+		if !strings.Contains(entry.Message, "claude account models") {
+			continue
+		}
+		if strings.Contains(entry.Message, "lookups wait with them") {
+			said++
+		}
+		if entry.Level == log.WarnLevel {
+			warned++
+		}
+	}
+	if said != 1 || warned != 0 {
+		t.Fatalf("said the hold %d times and warned %d times, want once and none", said, warned)
+	}
+	if pending, _ := learner.Pending(); pending {
+		t.Fatal("a held credential left Claude's lists not known")
+	}
+	if learned, ok := learner.store.Get(auth.ID); !ok || len(learned.Entries) != 0 {
+		t.Fatalf("learned %+v (%v), want an answer with no models of its own", learned, ok)
+	}
+	if !learner.devyreTryUnlisted("claude-fable-6-0") {
+		t.Fatal("a Claude model no list names is not sent on trial to the held credential")
+	}
+}
+
+// An inference-only Claude token (a long-lived one's `user:inference`) may read no list of its
+// account: Claude Code itself asks none with such a token, and its scope reaches none of the
+// account's reads. Its lookup's 401 or 403 is its answer at the first lookup, its catalog standing
+// and a model no list names sent to it on trial: no start waits out the backstop for it.
+func TestDevyreClaudeModels_AnInferenceOnlyTokensRefusedListIsItsAnswerAtOnce(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		f := newFakeClaudeModels("claude-a.json")
+		f.credentials[0].Metadata = map[string]any{"access_token": "devyre-test-long-lived", coreauth.MetadataLongLived: true}
+		f.fail["claude-a.json"] = &executor.DevyreModelListRefused{What: "claude account models: the list", Status: status}
+		l := f.learner()
+		l.Ensure(context.Background())
+		if pending, _ := l.Pending(); pending {
+			t.Fatalf("%d: an inference-only token's refused list keeps Claude's lists pending", status)
+		}
+		if !l.listRefused("claude-a.json") {
+			t.Fatalf("%d: its catalog does not stand alone", status)
+		}
 	}
 }

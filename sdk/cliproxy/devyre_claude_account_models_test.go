@@ -490,20 +490,26 @@ func TestDevyreClaudeModels_AListForbiddenToACredentialThatServesIsItsAnswer(t *
 	if learned, ok := l.store.Get("claude-b.json"); !ok || len(learned.Entries) != 0 {
 		t.Fatalf("learned=%+v ok=%v, want an empty answer", learned, ok)
 	}
-	// A 401 stays no answer however the credential has served: its sign-in is in question.
+	// A 401 of a credential that served is its answer too (round 12 of Anvil's convenience audit,
+	// A/B's F2: a Claude list refused 401 while its requests worked kept Claude's lists not known
+	// for the whole launch).
 	f2 := newFakeClaudeModels("claude-a.json")
 	f2.credentials[0].Success = 3
 	f2.fail["claude-a.json"] = fmt.Errorf("claude account models: %w", &executor.DevyreModelListRefused{What: "claude account models: the list", Status: 401})
 	l2 := f2.learner()
 	l2.Ensure(context.Background())
-	if pending, _ := l2.Pending(); !pending {
-		t.Fatal("a 401 is no answer for a credential not known to be signed out")
+	if pending, _ := l2.Pending(); pending {
+		t.Fatal("a 401 of a credential whose requests work is no answer")
+	}
+	if !l2.listRefused("claude-a.json") {
+		t.Fatal("a credential whose list is refused 401 is sent no model on trial")
 	}
 }
 
 // The F5 account of Anvil's round 3 audit answered 403 to every lookup from 2026-11-26 on and may
 // never serve a request: its 403 from the first lookup on, again once the backstop has passed, is
-// its answer. A 401 so never is, nor a 403 that did not start at the first lookup.
+// its answer, and a 401 so too (round 12 of Anvil's convenience audit, A/B's F2: no credential is
+// pending for a whole launch). Not a refusal that did not start at the first lookup.
 func TestDevyreClaudeModels_AListForbiddenFromTheFirstLookupAcrossTheBackstopIsItsAnswer(t *testing.T) {
 	refusal := func(status int) error {
 		return fmt.Errorf("claude account models: %w", &executor.DevyreModelListRefused{What: "claude account models: the list", Status: status})
@@ -535,13 +541,18 @@ func TestDevyreClaudeModels_AListForbiddenFromTheFirstLookupAcrossTheBackstopIsI
 		t.Fatalf("learned=%+v ok=%v, want an empty answer", learned, ok)
 	}
 
-	// A 401 across the backstop stays no answer.
+	// A 401 across the backstop is an answer too.
 	f401 := newFakeClaudeModels("claude-a.json")
 	f401.fail["claude-a.json"] = refusal(401)
 	l401 := f401.learner()
-	lookAcross(f401, l401)
+	l401.Ensure(context.Background())
+	idleClaude(t, l401)
 	if pending, _ := l401.Pending(); !pending {
-		t.Fatal("a 401 is never an answer for a credential not known to be signed out")
+		t.Fatal("a 401 at the first lookup alone is no answer")
+	}
+	lookAcross(f401, l401)
+	if pending, _ := l401.Pending(); pending {
+		t.Fatal("refused 401 from the first lookup across the backstop: still pending")
 	}
 
 	// A 403 that did not start at the first lookup (a network failure first) stays no answer.

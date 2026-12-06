@@ -139,7 +139,8 @@ func (t *devyreClaudeTrials) retain(keep map[string]struct{}) {
 	}
 }
 
-// devyreTryUnlisted sends model on trial to the credentials whose list Anthropic forbids, where no
+// devyreTryUnlisted sends model on trial to the credentials whose list Anthropic refuses for good
+// (a 401 or 403 counted as its answer, or its reads held: devyreDefinitiveRefusal), where no
 // registration serves it, the accounts' lists are known (none is pending: a pending one may still
 // list it, and the router's passing refusal waits for it) and it is of Claude's family. It reports
 // whether it did, so the request is routed to them.

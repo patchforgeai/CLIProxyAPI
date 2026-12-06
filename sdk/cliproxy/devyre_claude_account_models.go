@@ -77,11 +77,11 @@ type devyreClaudeModelLearner struct {
 	lastEnded time.Time
 	// failedAt is when each credential's last lookup failed.
 	failedAt map[string]time.Time
-	// forbidden follows the credentials whose list has been forbidden from their first lookup on.
-	forbidden *devyreForbiddenLookups
-	// refusedLists holds the credentials whose last lookup was refused for good, with its status:
-	// their registration stands on the catalog alone, and a model no list names goes to them on
-	// trial (devyre_claude_model_trials.go).
+	// lookups follows what each credential's lookups met in this launch (devyreJudgeLookup).
+	lookups *devyreRefusedLookups
+	// refusedLists holds the credentials whose last lookup was refused for good, with its status
+	// (401 for one whose reads are held): their registration stands on the catalog alone, and a
+	// model no list names goes to them on trial (devyre_claude_model_trials.go).
 	refusedLists map[string]int
 	// said holds the credentials whose refusal for good was warned of in this launch: a lookup
 	// refused so again is said at debug (round 5 of Anvil's convenience audit: one account's 403
@@ -101,7 +101,7 @@ func newDevyreClaudeModelLearner(s *Service) *devyreClaudeModelLearner {
 		store:        claudeaccountmodels.Default(),
 		now:          time.Now,
 		failedAt:     make(map[string]time.Time),
-		forbidden:    newDevyreForbiddenLookups(),
+		lookups:      newDevyreRefusedLookups(),
 		refusedLists: make(map[string]int),
 		said:         make(map[string]bool),
 		looked:       make(map[string]bool),
@@ -328,26 +328,40 @@ func (l *devyreClaudeModelLearner) learn(auth *coreauth.Auth) {
 		return l.fetchAll(ctx, read)
 	})
 	l.logFirstLongLivedLookup(auth, entries, errFetch)
-	acrossBackstop := l.forbidden.note(auth.ID, devyreListForbidden(errFetch), l.now())
-	definitive := errFetch != nil && devyreDefinitiveRefusal(errFetch, auth, acrossBackstop)
-	if definitive {
+	judged := devyreJudgeLookup(l.s.devyreManager(), l.lookups, auth, errFetch, l.now())
+	// Its reads held, or refused into a hold now: said once a hold, and nothing more until it ends,
+	// as Codex's learner says it (round 12 of Anvil's convenience audit, A/B's F2: Claude's kept
+	// such a credential pending, its lists not known, for the whole launch).
+	if judged.newHold {
+		log.WithField("auth_index", auth.Index).Infof("claude account models: Anthropic refuses the reads of a credential; its lookups wait with them until %s, its catalog stands, and a model no list names is sent to it on trial", judged.heldUntil.UTC().Format(time.RFC3339))
+	}
+	if judged.answered {
+		status := devyreListStatus(errFetch)
+		if judged.held {
+			status = http.StatusUnauthorized
+		}
 		l.mu.Lock()
-		l.refusedLists[auth.ID] = devyreListStatus(errFetch)
-		first := !l.said[auth.ID]
-		l.said[auth.ID] = true
+		l.refusedLists[auth.ID] = status
+		first := !l.said[auth.ID] && !judged.held
+		if !judged.held {
+			l.said[auth.ID] = true
+		}
 		l.mu.Unlock()
 		// Said once a launch: asked again, it answers the same (about 380 times a day for one
-		// account before).
-		entry := log.WithError(errFetch).WithField("auth_index", auth.Index)
-		if first {
-			entry.Warn("claude account models: Anthropic refused the lookup for a credential; its catalog stands, and a model no list names is sent to it on trial")
-		} else {
-			entry.Debug("claude account models: Anthropic refused the lookup for a credential again")
+		// account before); a hold of its reads is said by the hold itself.
+		if !judged.held {
+			entry := log.WithError(errFetch).WithField("auth_index", auth.Index)
+			if first {
+				entry.Warn("claude account models: Anthropic refused the lookup for a credential; its catalog stands, and a model no list names is sent to it on trial")
+			} else {
+				entry.Debug("claude account models: Anthropic refused the lookup for a credential again")
+			}
 		}
 	}
-	if _, had := l.store.Get(auth.ID); !had && definitive {
-		// Asking again soon cannot change it: answered, with no models of its own, so the
-		// account's list is known (Pending). One that answered before keeps that answer.
+	if _, had := l.store.Get(auth.ID); !had && judged.answered {
+		// Asking again soon cannot change it (devyreDefinitiveRefusal, the rule Codex's learner
+		// follows too): answered, with no models of its own, so the account's list is known
+		// (Pending). One that answered before keeps that answer.
 		entries, errFetch = nil, nil
 	}
 	if errFetch != nil {
@@ -355,10 +369,9 @@ func (l *devyreClaudeModelLearner) learn(auth *coreauth.Auth) {
 		l.failedAt[auth.ID] = l.now()
 		l.mu.Unlock()
 		// One its reads' hold kept from asking waits with them, said by the hold itself.
-		var held *devyreReadsHeld
-		if errors.As(errFetch, &held) {
-			log.WithField("auth_index", auth.Index).Debugf("claude account models: its reads are held until %s; keeping what it had", held.Until.UTC().Format(time.RFC3339))
-		} else if !definitive {
+		if judged.held {
+			log.WithField("auth_index", auth.Index).Debugf("claude account models: its reads are held until %s; keeping what it had", judged.heldUntil.UTC().Format(time.RFC3339))
+		} else if !judged.answered {
 			log.WithError(errFetch).WithField("auth_index", auth.Index).Warn("claude account models: could not ask Anthropic for a credential; keeping what it had")
 		}
 		return

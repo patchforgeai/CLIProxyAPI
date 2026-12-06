@@ -2,8 +2,6 @@ package cliproxy
 
 import (
 	"context"
-	"errors"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -71,21 +69,18 @@ type devyreCodexModelLearner struct {
 	lastEnded time.Time
 	// failedAt is when each credential's last lookup failed.
 	failedAt map[string]time.Time
-	// forbidden follows the credentials whose list has been forbidden from their first lookup on.
-	forbidden *devyreForbiddenLookups
-	// heldUntil is, by credential, the end of the read hold its lookups last said they wait for.
-	heldUntil map[string]time.Time
+	// lookups follows what each credential's lookups met in this launch (devyreJudgeLookup).
+	lookups *devyreRefusedLookups
 }
 
 func newDevyreCodexModelLearner(s *Service) *devyreCodexModelLearner {
 	l := &devyreCodexModelLearner{
-		s:         s,
-		store:     codexaccountmodels.Default(),
-		now:       time.Now,
-		version:   codexaccountmodels.FloorClientVersion,
-		failedAt:  make(map[string]time.Time),
-		forbidden: newDevyreForbiddenLookups(),
-		heldUntil: make(map[string]time.Time),
+		s:        s,
+		store:    codexaccountmodels.Default(),
+		now:      time.Now,
+		version:  codexaccountmodels.FloorClientVersion,
+		failedAt: make(map[string]time.Time),
+		lookups:  newDevyreRefusedLookups(),
 	}
 	l.fetch = l.executorFetch
 	l.credentials = l.serviceCredentials
@@ -357,28 +352,27 @@ func (l *devyreCodexModelLearner) learn(auth *coreauth.Auth, version string) {
 	body, errFetch := devyreLookUp(ctx, l.s.devyreManager(), auth, func(read *coreauth.Auth) ([]byte, error) {
 		return l.fetch(ctx, read, version)
 	})
+	judged := devyreJudgeLookup(l.s.devyreManager(), l.lookups, auth, errFetch, l.now())
 	// Its reads held, or refused into a hold now: said once a hold, and nothing more until it ends
 	// (round 11 of Anvil's convenience audit, F9: 96 warnings a day of one refused token).
-	if until, held := l.heldReads(auth, errFetch); held {
-		if l.noteHold(auth.ID, until) {
-			log.WithField("auth_index", auth.Index).Infof("codex account models: OpenAI refuses the reads of a credential; its catalog lookups wait with them until %s, and its catalog stands", until.UTC().Format(time.RFC3339))
-		}
-		if _, had := l.store.Get(auth.ID); had {
-			return
-		}
-		// Not asked again before the hold's end: answered, with no models of its own, so the
-		// account's list is known (Pending) and its catalog stands.
-		errFetch = nil
+	if judged.newHold {
+		log.WithField("auth_index", auth.Index).Infof("codex account models: OpenAI refuses the reads of a credential; its catalog lookups wait with them until %s, and its catalog stands", judged.heldUntil.UTC().Format(time.RFC3339))
 	}
-	acrossBackstop := l.forbidden.note(auth.ID, devyreListForbidden(errFetch), l.now())
 	var entries []map[string]any
 	_, had := l.store.Get(auth.ID)
+	if judged.held && had {
+		// Not asked again before the hold's end: it keeps what it had, said by the hold itself.
+		return
+	}
 	if errFetch == nil && body != nil {
 		entries, errFetch = codexaccountmodels.ParseCatalog(body)
-	} else if errFetch != nil && !had && devyreDefinitiveRefusal(errFetch, auth, acrossBackstop) {
-		// Asking again soon cannot change it: answered, with no models of its own, so the
-		// account's list is known (Pending). One that answered before keeps that answer.
-		log.WithError(errFetch).Warnf("codex account models: OpenAI refused the lookup for a credential (index=%s); its catalog stands", auth.Index)
+	} else if !had && judged.answered {
+		// Asking again soon cannot change it (devyreDefinitiveRefusal, the rule Claude's learner
+		// follows too): answered, with no models of its own, so the account's list is known
+		// (Pending) and its catalog stands. One that answered before keeps that answer.
+		if !judged.held {
+			log.WithError(errFetch).Warnf("codex account models: OpenAI refused the lookup for a credential (index=%s); its catalog stands", auth.Index)
+		}
 		entries, errFetch = nil, nil
 	}
 	if errFetch != nil {
@@ -397,35 +391,6 @@ func (l *devyreCodexModelLearner) learn(auth *coreauth.Auth, version string) {
 	}
 	log.Infof("codex account models: auth=%s client_version=%s models=%s", auth.ID, version, strings.Join(learned.Slugs(), ","))
 	l.register(auth)
-}
-
-// heldReads reports whether auth's reads are held after its lookup (err: a lookup not made while
-// they were, or one refused into a hold now), and until when.
-func (l *devyreCodexModelLearner) heldReads(auth *coreauth.Auth, err error) (time.Time, bool) {
-	var held *devyreReadsHeld
-	if errors.As(err, &held) {
-		return held.Until, true
-	}
-	if devyreListStatus(err) != http.StatusUnauthorized || l.s == nil || l.s.coreManager == nil {
-		return time.Time{}, false
-	}
-	current, ok := l.s.coreManager.GetByID(auth.ID)
-	if !ok {
-		return time.Time{}, false
-	}
-	return coreauth.ReadsHeldUntil(current, l.now())
-}
-
-// noteHold reports whether a hold until until is one this credential's lookups have not said yet:
-// a refused read never lengthens a hold under way, so each hold has an end of its own.
-func (l *devyreCodexModelLearner) noteHold(authID string, until time.Time) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if said, ok := l.heldUntil[authID]; ok && said.Equal(until) {
-		return false
-	}
-	l.heldUntil[authID] = until
-	return true
 }
 
 func (l *devyreCodexModelLearner) executorFetch(ctx context.Context, auth *coreauth.Auth, clientVersion string) ([]byte, error) {
