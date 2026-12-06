@@ -90,7 +90,7 @@ type devyreClaudeModelLearner struct {
 	// looked holds the inference-only credentials whose first lookup in this launch was logged.
 	looked map[string]bool
 	// trials are the models sent on trial (devyreTrials; tests replace it).
-	trials *devyreClaudeTrials
+	trials *devyreModelTrials
 	// served reports whether a registration serves model (tests replace it).
 	served func(model string) bool
 }
@@ -140,7 +140,12 @@ func (s *Service) devyreStartClaudeAccountModels() {
 func devyreWithAccountClaudeModels(authID string, models []*ModelInfo) []*ModelInfo {
 	learned, _ := claudeaccountmodels.Default().Get(authID)
 	// And the models no list names that are sent to it on trial (devyre_claude_model_trials.go).
-	adding := append(claudeaccountmodels.ModelInfos(learned), devyreTrials.infos(authID)...)
+	return devyreAddModels(models, append(claudeaccountmodels.ModelInfos(learned), devyreTrials.infos(authID)...))
+}
+
+// devyreAddModels adds to models each of adding they lack (by lower-cased id): an account's own
+// models, and the ones sent to it on trial.
+func devyreAddModels(models, adding []*ModelInfo) []*ModelInfo {
 	if len(adding) == 0 {
 		return models
 	}

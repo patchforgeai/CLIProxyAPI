@@ -8,6 +8,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexaccountmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -39,6 +40,9 @@ const (
 	devyreCodexModelsPendingGap = 10 * time.Second
 	// devyreCodexModelsWorkers bounds the credentials asked at once.
 	devyreCodexModelsWorkers = 4
+	// devyreCodexCatalogLook is how soon a model refused as passing while the remote catalog is on
+	// its way is worth asking for again (Pending): it lands in seconds where the network is up.
+	devyreCodexCatalogLook = 5 * time.Second
 )
 
 // devyreCodexModelsFetcher is the Codex executor's lookup
@@ -71,16 +75,30 @@ type devyreCodexModelLearner struct {
 	failedAt map[string]time.Time
 	// lookups follows what each credential's lookups met in this launch (devyreJudgeLookup).
 	lookups *devyreRefusedLookups
+	// trials are the models sent on trial (devyreCodexTrials; tests replace it).
+	trials *devyreModelTrials
+	// served reports whether a registration serves model (tests replace it).
+	served func(model string) bool
+	// catalogLoading reports whether the remote catalog is on its way
+	// (registry.RemoteCatalogLoading; tests replace it).
+	catalogLoading func() bool
+	// startedAt is when the learner was made, with the router's start: what devyreCodexCatalogWait
+	// counts from.
+	startedAt time.Time
 }
 
 func newDevyreCodexModelLearner(s *Service) *devyreCodexModelLearner {
 	l := &devyreCodexModelLearner{
-		s:        s,
-		store:    codexaccountmodels.Default(),
-		now:      time.Now,
-		version:  codexaccountmodels.FloorClientVersion,
-		failedAt: make(map[string]time.Time),
-		lookups:  newDevyreRefusedLookups(),
+		s:              s,
+		store:          codexaccountmodels.Default(),
+		now:            time.Now,
+		version:        codexaccountmodels.FloorClientVersion,
+		failedAt:       make(map[string]time.Time),
+		lookups:        newDevyreRefusedLookups(),
+		trials:         devyreCodexTrials,
+		served:         func(model string) bool { return len(util.GetProviderName(model)) > 0 },
+		catalogLoading: registry.RemoteCatalogLoading,
+		startedAt:      time.Now(),
 	}
 	l.fetch = l.executorFetch
 	l.credentials = l.serviceCredentials
@@ -100,6 +118,8 @@ func (s *Service) devyreStartCodexAccountModels() {
 	}
 	learner := newDevyreCodexModelLearner(s)
 	codexaccountmodels.SetLearner(learner)
+	// OpenAI's answers to the models sent on trial (devyre_codex_model_trials.go).
+	s.coreManager.SetResultPolicy(devyreChainResultPolicy(s.coreManager.ResultPolicy(), learner.devyreTrialResult))
 	go learner.Ensure(context.Background(), "")
 }
 
@@ -114,11 +134,12 @@ func (s *Service) devyreStartCodexAccountModels() {
 // gpt-6.1-terra, which OpenAI refuses for a free account ("The 'gpt-6.1-terra'
 // model is not supported when using Codex with a ChatGPT account."), so Codex
 // offered it, and every turn on it failed. Before OpenAI has answered, or when
-// its answer lists nothing, the catalog stands.
+// its answer lists nothing, the catalog stands, with the models of OpenAI's
+// families no list names that are sent to it on trial (devyre_codex_model_trials.go).
 func devyreWithAccountCodexModels(authID string, models []*ModelInfo) []*ModelInfo {
 	learned, ok := codexaccountmodels.Default().Get(authID)
 	if !ok || len(learned.Entries) == 0 {
-		return models
+		return devyreAddModels(models, devyreCodexTrials.infos(authID))
 	}
 	listed := make(map[string]struct{}, len(learned.Entries))
 	for _, slug := range learned.Slugs() {
@@ -207,13 +228,19 @@ func (l *devyreCodexModelLearner) Resolve(ctx context.Context, model string) boo
 	done := l.running
 	recent := !l.lastEnded.IsZero() && l.now().Sub(l.lastEnded) < gap
 	l.mu.Unlock()
-	if done == nil {
-		if recent {
-			return false
+	ended := false
+	if done != nil || !recent {
+		if done == nil {
+			done = l.start(version)
 		}
-		done = l.start(version)
+		ended = l.wait(ctx, done)
 	}
-	return l.wait(ctx, done)
+	// A model of OpenAI's families no list names goes on trial to the accounts standing on the
+	// catalog alone (devyre_codex_model_trials.go).
+	if l.devyreTryUnlisted(model) {
+		return true
+	}
+	return ended
 }
 
 // noteVersion keeps the newest client version named and returns it.
@@ -251,9 +278,15 @@ func (l *devyreCodexModelLearner) unanswered(credentials []*coreauth.Auth, versi
 
 // Pending reports whether an enabled credential has no answer from OpenAI in
 // this launch for a Codex client of clientVersion (codexaccountmodels.Pending),
-// and how soon a lookup is asked again.
+// and how soon a lookup is asked again; or, answered, stands on the catalog
+// alone while the remote catalog is on its way, devyreCodexCatalogWait at most
+// from the start (awaitsCatalog), looked at again within a few seconds.
 func (l *devyreCodexModelLearner) Pending(clientVersion string) (bool, time.Duration) {
-	if !l.unanswered(l.credentials(), strings.TrimSpace(clientVersion)) {
+	credentials := l.credentials()
+	if !l.unanswered(credentials, strings.TrimSpace(clientVersion)) {
+		if awaits, left := l.awaitsCatalog(credentials); awaits {
+			return true, max(min(left, devyreCodexCatalogLook), time.Second)
+		}
 		return false, 0
 	}
 	l.mu.Lock()
@@ -320,6 +353,7 @@ func (l *devyreCodexModelLearner) run(version string) {
 		keep[auth.ID] = struct{}{}
 	}
 	l.store.Retain(keep)
+	l.trials.retain(keep)
 	if len(credentials) == 0 {
 		return
 	}

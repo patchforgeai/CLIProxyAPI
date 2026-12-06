@@ -103,7 +103,7 @@ func IsModelsNotKnownYet(err error) bool {
 // ModelsPending reports whether a credential of the accounts that may serve model
 // has no answer from its provider in this launch, and how soon the soonest of
 // them is asked again: Claude's for a Claude model, Codex's for an OpenAI one,
-// Antigravity's for a Gemini one (modelProviderOf), every provider's for a model
+// Antigravity's for a Gemini one (ModelFamily), every provider's for a model
 // of no family they name. Another provider's credential that has no answer says
 // nothing of model: a Codex lookup that keeps failing never holds a Claude model
 // as passing.
@@ -115,7 +115,7 @@ func ModelsPending(model string) (bool, time.Duration) {
 	}
 	pending := false
 	soonest := time.Duration(0)
-	for _, ask := range pendingAsks(modelProviderOf(model)) {
+	for _, ask := range pendingAsks(ModelFamily(model)) {
 		if each, retryIn := ask(); each {
 			if !pending || retryIn < soonest {
 				soonest = retryIn
@@ -144,9 +144,10 @@ func DevyreAccountsModelsStarting() { accountsModelsStarting.Store(true) }
 // each learner's own pending state says the rest (claudeaccountmodels.Pending).
 func DevyreAccountsModelsStarted() { accountsModelsStarting.Store(false) }
 
-// The providers whose accounts learn their own models, by the family a model id
-// names (ModelsPending); "" for one none of them names.
-func modelProviderOf(model string) string {
+// ModelFamily is the provider whose accounts learn their own models that a model id's family names
+// (ModelsPending; the learners' models sent on trial): "claude" for Claude's, "codex" for OpenAI's
+// (gpt…, codex…, o3 and the like), "antigravity" for Gemini's; "" for one none of them names.
+func ModelFamily(model string) string {
 	id := strings.ToLower(strings.TrimSpace(model))
 	switch {
 	case strings.HasPrefix(id, "claude"):

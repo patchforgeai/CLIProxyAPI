@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -36,6 +37,20 @@ type modelStore struct {
 var modelsCatalogStore = &modelStore{}
 
 var updaterOnce sync.Once
+
+// devyre: whether the remote catalog was asked for at this start (StartModelsUpdater) and whether
+// it landed (tryRefreshModels), which RemoteCatalogLoading says.
+var remoteCatalogStarted, remoteCatalogLoaded atomic.Bool
+
+// RemoteCatalogLoading reports whether the remote model catalog is on its way: its updater runs
+// and no download of it has been taken yet, so the embedded catalog, which lacks every model
+// released after the build, still stands (devyre). A Codex account standing on the catalog alone
+// stays pending meanwhile, for a bounded time (sdk/cliproxy devyre_codex_model_trials.go; round 13
+// of Anvil's convenience audit, A/B's F2: a restart before it landed refused a model the remote
+// catalog lists as unknown, for good). False where no updater runs (--local-model, Home mode).
+func RemoteCatalogLoading() bool {
+	return remoteCatalogStarted.Load() && !remoteCatalogLoaded.Load()
+}
 
 // ModelRefreshCallback is invoked when startup or periodic model refresh detects changes.
 // changedProviders contains the provider names whose model definitions changed.
@@ -77,6 +92,7 @@ func init() {
 // Safe to call multiple times; only one updater will run.
 func StartModelsUpdater(ctx context.Context) {
 	updaterOnce.Do(func() {
+		remoteCatalogStarted.Store(true)
 		go runModelsUpdater(ctx)
 	})
 }
@@ -110,6 +126,7 @@ func tryRefreshModels(ctx context.Context, label string) bool {
 	modelsCatalogStore.mu.Lock()
 	modelsCatalogStore.data = parsed
 	modelsCatalogStore.mu.Unlock()
+	remoteCatalogLoaded.Store(true)
 
 	if len(changed) == 0 {
 		log.Infof("%s completed from %s, no changes detected", label, url)
