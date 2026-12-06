@@ -687,7 +687,7 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		m.mu.Unlock()
 		logSignInChange(failure.auth, "refresh", failure.from, failure.to)
 		if failure.persist != nil {
-			m.persistEndedSignIn(ctx, failure.persist)
+			m.persistSignIn(ctx, failure.persist)
 		}
 		if failure.reschedule {
 			m.queueRefreshReschedule(id)

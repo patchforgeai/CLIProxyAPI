@@ -19,7 +19,7 @@ func IsAuthTokenPayloadKey(key string) bool {
 		// token, which a four-week sign-in after it must not take.
 		MetadataSignInEndsAt, MetadataSignInEnded, MetadataSignInEndAnswered,
 		MetadataLongLived, MetadataRevocationToken, MetadataReplacedTokens, MetadataAPIRefusedSince,
-		MetadataLongLivedRefused, MetadataReadRenewedAt,
+		MetadataLongLivedRefused, MetadataReadRenewedAt, MetadataRefreshRefused,
 		// devyre: when a sign-in was made, that another computer's sign-in made it, that it was
 		// given to another computer, and under which accounts (devyre_carry.go): a sign-in's own,
 		// which the next one never takes over.

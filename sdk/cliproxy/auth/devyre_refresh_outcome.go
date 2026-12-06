@@ -31,27 +31,30 @@ type refreshOutcome struct {
 	kind   tokenrefresh.Kind
 	answer string
 	wait   time.Duration
+	// status is the token endpoint's HTTP status; 0 where no answer came, or none is known.
+	status int
 }
 
 // refreshOutcomeOf reads a refresh error: a tokenrefresh.Failure says it all; another provider's
 // error is read by its text, an invalid grant or a 401 refusing the sign-in for good.
 func refreshOutcomeOf(err error) refreshOutcome {
 	if failure, ok := tokenrefresh.AsFailure(err); ok {
-		return refreshOutcome{kind: failure.Kind, answer: failure.Answer(), wait: failure.Wait}
+		return refreshOutcome{kind: failure.Kind, answer: failure.Answer(), wait: failure.Wait, status: failure.Status}
 	}
 	answer := tokenrefresh.Cut(safeErrorDiagnosticForLog(err), maxUntypedAnswer)
+	status := statusCodeFromError(err)
 	switch {
 	case isInvalidGrantError(err) || isUnauthorizedError(err):
-		return refreshOutcome{kind: tokenrefresh.KindRefused, answer: answer}
-	case statusCodeFromError(err) == http.StatusTooManyRequests:
+		return refreshOutcome{kind: tokenrefresh.KindRefused, answer: answer, status: status}
+	case status == http.StatusTooManyRequests:
 		wait := time.Duration(0)
 		if retryAfter := retryAfterFromError(err); retryAfter != nil {
 			wait = *retryAfter
 		}
-		return refreshOutcome{kind: tokenrefresh.KindRateLimited, answer: answer, wait: wait}
+		return refreshOutcome{kind: tokenrefresh.KindRateLimited, answer: answer, wait: wait, status: status}
 	default:
 		// Whether the request left is not known: it may have spent the token.
-		return refreshOutcome{kind: tokenrefresh.KindLost, answer: answer}
+		return refreshOutcome{kind: tokenrefresh.KindLost, answer: answer, status: status}
 	}
 }
 
@@ -78,7 +81,8 @@ func passingRefreshBackoff(outcome refreshOutcome, failures int) time.Duration {
 type refreshFailure struct {
 	reschedule bool
 	unschedule bool
-	// persist: the token file must say the sign-in ended.
+	// persist: the token file must say what the refresh found: that the sign-in ended, or since
+	// when the token endpoint refuses its refreshes (noteRefreshRefusal).
 	persist  *Auth
 	from, to SignInStatus
 	auth     *Auth
@@ -92,7 +96,8 @@ type refreshFailure struct {
 //     serving until it does.
 //   - A passing failure: the sign-in is retrying, tried again by passingRefreshBackoff, never
 //     after the access token runs out while it runs. Without a usable access token the credential
-//     is unavailable meanwhile.
+//     is unavailable meanwhile. A refusal of the token endpoint's own (tokenrefresh.Kind.Refuses)
+//     is counted toward its run of them, which the token file keeps (noteRefreshRefusal).
 //
 // A disabled credential stays disabled either way.
 func applyRefreshFailure(current *Auth, err error, failedAccessToken string, now time.Time) refreshFailure {
@@ -143,6 +148,9 @@ func applyRefreshFailure(current *Auth, err error, failedAccessToken string, now
 	}
 	current.RefreshFailures = failures
 	current.devyreSignIn = signInRetry{reason: outcome.kind, answer: outcome.answer, since: since, failures: failures}
+	if noteRefreshRefusal(current, outcome, now) {
+		result.persist = current.Clone()
+	}
 	nextTry := now.Add(passingRefreshBackoff(outcome, failures))
 	switch {
 	case isDisabled:
@@ -287,13 +295,14 @@ func signInStateWord(state SignInState) string {
 	return string(state)
 }
 
-// persistEndedSignIn writes that the sign-in ended to the token file, so a restart never sends
-// the dead refresh token again.
-func (m *Manager) persistEndedSignIn(ctx context.Context, auth *Auth) {
+// persistSignIn writes what a refresh found of the sign-in to the token file: that it ended, so a
+// restart never sends the dead refresh token again; or since when the token endpoint refuses its
+// refreshes, so the hours a supervising app counts go on across restarts.
+func (m *Manager) persistSignIn(ctx context.Context, auth *Auth) {
 	if auth == nil {
 		return
 	}
 	if errPersist := m.persist(ctx, auth); errPersist != nil {
-		log.WithFields(signInLogFields(auth)).Warnf("could not write that the sign-in of %s ended: %v", signInName(auth), errPersist)
+		log.WithFields(signInLogFields(auth)).Warnf("could not write how the sign-in of %s stands: %v", signInName(auth), errPersist)
 	}
 }

@@ -422,6 +422,7 @@ func markSignInEnded(auth *Auth, outcome refreshOutcome, now time.Time) {
 		"at":     tokenrefresh.FormatEnd(now),
 	}
 	auth.devyreSignIn = signInRetry{}
+	forgetRefreshRefusal(auth)
 }
 
 // clearSignInState forgets what failed refreshes said: the sign-in works again.
@@ -431,6 +432,7 @@ func clearSignInState(auth *Auth) {
 	}
 	delete(auth.Metadata, MetadataSignInEnded)
 	auth.devyreSignIn = signInRetry{}
+	forgetRefreshRefusal(auth)
 }
 
 // signInEndedMessage is the status message of a sign-in its provider ended, by why.
@@ -483,6 +485,11 @@ func devyreKeepSignInState(existing, replacement *Auth) {
 	if _, kept := ReadRenewedAt(replacement); !kept {
 		if at, renewed := ReadRenewedAt(existing); renewed {
 			setReadRenewedAt(replacement, at)
+		}
+	}
+	if _, _, kept := RefreshRefusedOf(replacement); !kept {
+		if refused, ok := existing.Metadata[MetadataRefreshRefused]; ok && replacement.Metadata != nil {
+			replacement.Metadata[MetadataRefreshRefused] = refused
 		}
 	}
 	if replacement.devyreReadAnswered == (readAnswered{}) {

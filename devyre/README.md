@@ -215,6 +215,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/api/handlers/openai/devyre_responses_interrupt_test.go` | In both modes: what Codex does on a steer (the interrupt unchanged on the upstream socket, its zero-output end passed through, the next create on the same socket, no error); interrupts before any response, after one ended and for an unknown id, answered without reaching upstream; the disabled-credential refusal |
 | `sdk/auth/devyre_filestore_seal_test.go` | The store with a key: a sign-in's file and a refresh's written sealed and listed back, an unchanged save not written, another key's file replaced by a save, nothing sealed listed without the key |
 | `sdk/cliproxy/auth/devyre_codex_recovery_test.go` | ChatGPT recovery lifts the credential-wide usage-limit block for every model, several models rejected together in either order, and a model-scoped usage limit; it needs new evidence and a response with room, keeps a per-minute rate limit, a model at capacity and a rejection that raced the usage call, and each provider's response lifts its own holds alone |
+| `sdk/cliproxy/auth/devyre_refresh_refused.go` | The run of the token endpoint's refusals of a credential's refreshes with one 4xx that names no end (`MetadataRefreshRefused`, `RefreshRefusedOf`, `noteRefreshRefusal`), kept in its token file and listed (`sign_in.refresh_refused`), so a supervising app offers a new sign-in once it lasts (see [A refresh that failed in passing](#a-refresh-that-failed-in-passing)) |
 | `sdk/cliproxy/auth/devyre_sign_in.go` | A sign-in's life: its end in the token file (`MetadataSignInEndsAt`, `SignInEndsAt`, `NoteSignInEnd`, learned from two answers that agree through `MetadataSignInEndAnswered`), how it stands (`SignInStatusOf`: fine, retrying or ended), the ended mark the token file keeps (`MetadataSignInEnded`, with its `cause`), what the same tokens read again keep of it (`devyreKeepSignInState`), and how it is listed and decided on while the API refuses its access token (`SignInListedStatusOf`, `devyreAPIRefusalHold`, `apiRefusals`) |
 | `sdk/cliproxy/auth/devyre_terms_try.go` | At a terms hold's end the router asks itself whether the account's terms were accepted (`devyreTryTerms`), one request through its executor, marked as any request's |
 | `sdk/cliproxy/auth/devyre_carry.go` | A carried long-lived token's name among the computers (`LongLivedMadeAt`, `CarriedIn`), and what another computer found of it told the manager (`DevyreEndCarried`, `DevyreHoldTermsFrom`) |
@@ -407,7 +408,13 @@ have spent the token, and the replay then fails for good. Now, for both:
 - The failure says what it means for the sign-in (`tokenrefresh.Kind`): ended, reused, revoked,
   on hold or refused, which no retry can change; unreachable (the request never left: no
   connection, by the HTTP trace, or a DNS or dial error), lost (it left and no readable answer
-  came), rate limited, a server error, blocked (a Cloudflare page), or another 4xx.
+  came), rate limited, a server error, blocked (a Cloudflare page), forbidden (a 403 of the
+  endpoint's own, not Cloudflare's page: read as Cloudflare's before round 14 of Anvil's
+  convenience audit, A/B's F2), or another 4xx. Anthropic's words for a token ended
+  (`tokenrefresh.EndedWords`: "OAuth token has been revoked", an organization's access revoked,
+  "OAuth token has expired", and the rest Claude Code classes so) end the sign-in at the token
+  endpoint in a 400, a 401 or a 403 as they do on the API (revoked, or ended at its time limit):
+  before that round, a refresh refused in them was retried every five minutes for good.
 
 ### When a sign-in ends
 
@@ -717,12 +724,24 @@ Any other failure leaves the sign-in retrying (`state: retrying`, `next_try_at` 
 |---|---|
 | The request never left (`unreachable`: DNS, dial, TLS handshake) | 10 s, doubling to 5 min |
 | A 429 (`rate_limited`) | its Retry-After, at least a minute |
-| No readable answer (`lost`), a 5xx (`server_error`), a Cloudflare page (`blocked`), another 4xx (`rejected`: Claude's 401 without an `invalid_grant` among them) | 5 min |
+| No readable answer (`lost`), a 5xx (`server_error`), a Cloudflare page (`blocked`), a 403 of the endpoint's own (`forbidden`), another 4xx (`rejected`: Claude's 401 without an `invalid_grant` among them) | 5 min |
 
 The access token serves while it runs, and the next try never comes after it runs out. Once it has
 run out the credential is unavailable meanwhile, with the status `refresh retrying (<why>)`; before,
 that read `token expired`, which Anvil showed as "Sign in again" while the router tried again by
 itself. A refresh that works clears it and logs how long it lasted.
+
+A refusal of the endpoint's own that names no end (`forbidden`, `rejected`; never a 408 or a 429:
+`tokenrefresh.Kind.Refuses`) does not pass by itself where it comes again and again (round 14 of
+Anvil's convenience audit, A/B's F2: such a sign-in read "Reconnecting" for good, its sessions
+waiting with no sign-in offered). So the credential keeps since when every refusal its refreshes
+met has been the same 4xx (`refresh_refused`: its `status` and `since`, `devyre_refresh_refused.go`),
+in its token file, written as the run starts or its 4xx changes, so the count goes on across
+restarts, and lists it (`sign_in.refresh_refused`). An answer that refuses nothing (a 5xx, a 429, a
+408, Cloudflare's page) or none at all leaves the run as it was; another 4xx starts it again; a
+refresh that works, a sign-in that ends, or new tokens (a new sign-in takes none of it) forget it.
+Anvil offers a new sign-in once it has lasted six hours with the access token run out, as it does
+for a token the API keeps refusing. The router goes on trying every five minutes all the same.
 
 After a wake the refreshes due wait for the network (`devyre_wake.go`): a pass of the refresh
 loop more than two minutes later than its 30-second timer allows, by the monotonic or the wall

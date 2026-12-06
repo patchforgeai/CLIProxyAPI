@@ -498,3 +498,24 @@ func TestDevyreAnAccountsKeyIsAnvils(t *testing.T) {
 		t.Fatalf("key %q, want Anvil's", key)
 	}
 }
+
+// Since when the token endpoint refuses its refreshes with one 4xx, as its file keeps it, is listed
+// (round 14 of Anvil's convenience audit, A/B's F2): a supervising app offers a new sign-in once
+// it has lasted for hours with the access token run out.
+func TestDevyreTheListingSaysSinceWhenItsRefreshesAreRefused(t *testing.T) {
+	entry := gin.H{}
+	devyreAddSignIn(entry, &coreauth.Auth{Provider: "claude", Metadata: map[string]any{
+		"access_token": "a", "refresh_token": "r", "expired": "2026-12-06T08:00:00Z",
+		// As a token file read back gives it: a JSON number.
+		coreauth.MetadataRefreshRefused: map[string]any{"status": float64(403), "since": "2026-12-06T02:00:00Z"},
+	}})
+	refused, ok := entry["sign_in"].(gin.H)["refresh_refused"].(gin.H)
+	if !ok || refused["status"] != 403 || !refused["since"].(time.Time).Equal(time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)) {
+		t.Fatalf("refresh_refused %v, want the file's 403 since 02:00", entry["sign_in"].(gin.H)["refresh_refused"])
+	}
+	entry = gin.H{}
+	devyreAddSignIn(entry, &coreauth.Auth{Provider: "claude", Metadata: map[string]any{"access_token": "a", "refresh_token": "r"}})
+	if _, said := entry["sign_in"].(gin.H)["refresh_refused"]; said {
+		t.Fatal("a sign-in whose refreshes are not refused lists a refusal")
+	}
+}

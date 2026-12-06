@@ -130,27 +130,8 @@ func longLivedEnd(auth *Auth, now time.Time) (SignInStatus, bool) {
 	return SignInStatus{State: SignInEnded, Reason: tokenrefresh.KindEnded, Since: ends}, true
 }
 
-// longLivedRefusals are the API's words for a token refused for good, each with the kind of end
-// it is, as Claude Code classes them (its server-denial reasons, read in its 2.1.296 bundle):
-// "OAuth token has been revoked" (a 403 with it is its revoked token too), "OAuth access token has
-// been revoked", "OAuth token has expired", an organization's or workspace's access revoked, and
-// the OAuth application deactivated. Anything else, "OAuth access token is invalid" included, is a
-// refusal in passing: only an answer that the token ended or was revoked ends it.
-var longLivedRefusals = []struct {
-	words string
-	kind  tokenrefresh.Kind
-}{
-	{"oauth token has been revoked", tokenrefresh.KindRevoked},
-	{"oauth access token has been revoked", tokenrefresh.KindRevoked},
-	{"organization access has been revoked", tokenrefresh.KindRevoked},
-	{"workspace access has been revoked", tokenrefresh.KindRevoked},
-	{"oauth token application has been deactivated", tokenrefresh.KindRevoked},
-	{"oauth token has expired", tokenrefresh.KindEnded},
-	{"oauth access token has expired", tokenrefresh.KindEnded},
-}
-
 // devyreLongLivedRefusal reports whether err is the API refusing a long-lived token for good
-// (longLivedRefusals: a 401, or a 403, that says so), and as what kind of end.
+// (tokenrefresh.EndedWords: a 401, or a 403, that says so), and as what kind of end.
 func devyreLongLivedRefusal(err *Error) (tokenrefresh.Kind, bool) {
 	if err == nil || isInvalidGrantResultError(err) {
 		return "", false
@@ -159,13 +140,7 @@ func devyreLongLivedRefusal(err *Error) (tokenrefresh.Kind, bool) {
 	if status != http.StatusUnauthorized && status != http.StatusForbidden {
 		return "", false
 	}
-	message := strings.ToLower(err.Message)
-	for _, refusal := range longLivedRefusals {
-		if strings.Contains(message, refusal.words) {
-			return refusal.kind, true
-		}
-	}
-	return "", false
+	return tokenrefresh.EndedWords(err.Message)
 }
 
 // devyreEndLongLivedSignIn ends a long-lived token's sign-in the API refused for good, which its

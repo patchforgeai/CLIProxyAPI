@@ -87,6 +87,20 @@ func TestAnswersSayWhatTheyMeanForTheSignIn(t *testing.T) {
 		{"cloudflare's challenge", "claude", 403, `<html><head><title>Just a moment...</title></head><body>cloudflare challenge-platform</body></html>`, nil, KindBlocked, false, 1},
 		{"cloudflare's challenge on a 503", "codex", 503, `<html>Just a moment... cloudflare</html>`, http.Header{"Cf-Mitigated": []string{"challenge"}}, KindBlocked, false, 1},
 		{"another 400", "claude", 400, `{"error":"invalid_request","error_description":"bad body"}`, nil, KindRejected, false, 1},
+		// Round 14 of Anvil's convenience audit, A/B's F2: a 403 of the endpoint's own was read as
+		// Cloudflare's page, and an app said "sent a check page" of a disabled organization.
+		{"a 403 of the endpoint's own", "claude", 403, `{"type":"error","error":{"type":"permission_error","message":"This organization has been disabled."}}`, nil, KindForbidden, false, 1},
+		{"an empty 403", "claude", 403, ``, nil, KindForbidden, false, 1},
+		// And Anthropic's words for a token ended at the token endpoint end the sign-in, as the
+		// API's do of a long-lived token: before, they were retried every five minutes for good.
+		{"claude's revoked token, a 401", "claude", 401, `{"type":"error","error":{"type":"authentication_error","message":"OAuth token has been revoked. Please obtain a new token."}}`, nil, KindRevoked, true, 1},
+		{"claude's revoked token, a 403", "claude", 403, `{"type":"error","error":{"type":"permission_error","message":"OAuth token has been revoked."}}`, nil, KindRevoked, true, 1},
+		{"claude's revoked grant", "claude", 400, `{"error":"invalid_grant","error_description":"OAuth token has been revoked"}`, nil, KindRevoked, true, 1},
+		{"claude's organization's access revoked", "claude", 403, `{"error":{"type":"permission_error","message":"Your organization access has been revoked."}}`, nil, KindRevoked, true, 1},
+		{"claude's expired token", "claude", 401, `{"type":"error","error":{"type":"authentication_error","message":"OAuth token has expired."}}`, nil, KindEnded, true, 1},
+		// A 429 or a 5xx is what it is, whatever its words.
+		{"a 429 that says revoked", "claude", 429, `{"error":{"message":"OAuth token has been revoked"}}`, nil, KindRateLimited, false, 1},
+		{"a 408", "claude", 408, `{"error":"timeout"}`, nil, KindRejected, false, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -106,6 +120,34 @@ func TestAnswersSayWhatTheyMeanForTheSignIn(t *testing.T) {
 				t.Fatalf("status = %d, want %d", failure.StatusCode(), tc.status)
 			}
 		})
+	}
+}
+
+// Only the endpoint's own 4xx refusal, never a 408 or a 429, nor Cloudflare's page, counts toward a
+// run of the same refusal (Kind.Refuses).
+func TestOnlyTheEndpointsOwnRefusalRefusesTheRefresh(t *testing.T) {
+	cases := []struct {
+		kind   Kind
+		status int
+		want   bool
+	}{
+		{KindRejected, 400, true},
+		{KindRejected, 401, true},
+		{KindForbidden, 403, true},
+		{KindRejected, 404, true},
+		{KindRejected, 408, false},
+		{KindRateLimited, 429, false},
+		{KindRejected, 429, false},
+		{KindBlocked, 403, false},
+		{KindServer, 503, false},
+		{KindLost, 0, false},
+		{KindRefused, 400, false},
+		{KindRejected, 0, false},
+	}
+	for _, tc := range cases {
+		if got := tc.kind.Refuses(tc.status); got != tc.want {
+			t.Errorf("%s with %d refuses the refresh: %t, want %t", tc.kind, tc.status, got, tc.want)
+		}
 	}
 }
 

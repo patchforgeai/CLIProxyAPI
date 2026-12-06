@@ -78,7 +78,14 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //     ended the sign-in), absent while it is fine, with `reason` (a tokenrefresh.Kind, or
 //     `unauthorized` for the API's refusal: coreauth.SignInListedStatusOf), `cause` where an ended
 //     sign-in's is known (`answer_lost`: its last refresh's answer never landed), `answer` (the
-//     provider's, in a few words) and `since`.
+//     provider's, in a few words) and `since`;
+//   - `refresh_refused`: since when (`since`) the token endpoint has refused its refreshes with one
+//     4xx it answered itself (`status`: an unknown 4xx, Claude's 401 without an invalid grant, a
+//     403 that is not Cloudflare's page; never a 408 or a 429), every refusal they met since then
+//     that one, as its token file keeps it across restarts until a refresh works or the sign-in
+//     ends (coreauth.RefreshRefusedOf). A supervising app offers a new sign-in once it has lasted
+//     for hours with the access token run out (round 14 of Anvil's convenience audit, A/B's F2).
+//
 // devyreListSignIn lists auth's sign-in (devyreAddSignIn) with a save of its tokens that keeps
 // failing, while it does: `save_pending`, with since when, how many tries and why the last failed
 // (`disk_full`, `denied`, `locked` or `failed`; coreauth.PendingSaveOf). The router tries it again
@@ -180,6 +187,9 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	}
 	if at, ok := coreauth.ReadWorksAt(auth); ok {
 		signIn["read_works_at"] = at.UTC()
+	}
+	if refused, since, ok := coreauth.RefreshRefusedOf(auth); ok {
+		signIn["refresh_refused"] = gin.H{"status": refused, "since": since.UTC()}
 	}
 	if status.State != coreauth.SignInFine {
 		signIn["state"] = string(status.State)

@@ -74,9 +74,25 @@ const (
 	KindServer Kind = "server_error"
 	// A Cloudflare challenge or another page in place of the token endpoint's answer.
 	KindBlocked Kind = "blocked"
+	// A 403 the token endpoint gave itself, not Cloudflare's page in its place: the provider
+	// refuses this refresh in words no end above names (an organization disabled, say). Before
+	// round 14 of Anvil's convenience audit (A/B's F2) it was read as Cloudflare's, and a
+	// supervising app said "sent a check page" of it.
+	KindForbidden Kind = "forbidden"
 	// Another 4xx the provider named no grant error for (Claude's 401 without one included).
 	KindRejected Kind = "rejected"
 )
+
+// Refuses reports whether a failed refresh with status was the token endpoint's own refusal of
+// it: a 4xx it answered itself, which no end above names (KindRejected, KindForbidden), never a
+// 408 or a 429, which say nothing of the token. The same one again and again is a refusal that
+// does not pass by itself: a supervising app offers a new sign-in once it has lasted for hours
+// with the access token run out (round 14 of Anvil's convenience audit, A/B's F2: such a sign-in
+// read "Reconnecting" for good, retried every five minutes).
+func (k Kind) Refuses(status int) bool {
+	return (k == KindRejected || k == KindForbidden) && status >= 400 && status < 500 &&
+		status != http.StatusRequestTimeout && status != http.StatusTooManyRequests
+}
 
 // Terminal reports whether the provider will never take this refresh token again: only a new
 // sign-in, or a token file another writer replaced, can bring the credential back.
@@ -622,6 +638,40 @@ const (
 	claudeOnHold = "account_on_hold"
 )
 
+// endedWords are Anthropic's words for a token refused for good, each with the kind of end it is,
+// as Claude Code classes them (its server-denial reasons, read in its 2.1.296 bundle): "OAuth token
+// has been revoked" (a 403 with it is its revoked token too), "OAuth access token has been
+// revoked", "OAuth token has expired", an organization's or workspace's access revoked, and the
+// OAuth application deactivated. Anything else, "OAuth access token is invalid" included, is a
+// refusal in passing: only an answer that the token ended or was revoked ends it. Read of the API's
+// answers (a long-lived token's, sdk/cliproxy/auth devyre_long_lived.go) and of the token
+// endpoint's alike (answerFailure): round 14 of Anvil's convenience audit (A/B's F2) found a
+// refresh refused in them retried every five minutes for good.
+var endedWords = []struct {
+	words string
+	kind  Kind
+}{
+	{"oauth token has been revoked", KindRevoked},
+	{"oauth access token has been revoked", KindRevoked},
+	{"organization access has been revoked", KindRevoked},
+	{"workspace access has been revoked", KindRevoked},
+	{"oauth token application has been deactivated", KindRevoked},
+	{"oauth token has expired", KindEnded},
+	{"oauth access token has expired", KindEnded},
+}
+
+// EndedWords reports whether an answer's words say its token ended for good (endedWords: revoked,
+// or expired), and as what kind of end.
+func EndedWords(message string) (Kind, bool) {
+	words := strings.ToLower(message)
+	for _, refusal := range endedWords {
+		if strings.Contains(words, refusal.words) {
+			return refusal.kind, true
+		}
+	}
+	return "", false
+}
+
 var openAITerminal = map[string]Kind{
 	"refresh_token_expired":     KindEnded,
 	"refresh_token_reused":      KindReused,
@@ -636,6 +686,7 @@ func answerFailure(x Exchange, resp *http.Response, body []byte) *Failure {
 	}
 	status := resp.StatusCode
 	authStatus := status == http.StatusBadRequest || status == http.StatusUnauthorized || status == http.StatusForbidden
+	ended, endedNamed := EndedWords(failure.Code + " " + failure.Description + " " + failure.Excerpt)
 	// A 429 is a 429 whatever its body says; only a 4xx below it can refuse the token.
 	switch kind, named := openAITerminal[strings.ToLower(failure.Code)]; {
 	case isChallenge(resp, body):
@@ -647,6 +698,8 @@ func answerFailure(x Exchange, resp *http.Response, body []byte) *Failure {
 		failure.Kind = KindOnHold
 	case named && status < 500:
 		failure.Kind = kind
+	case authStatus && endedNamed:
+		failure.Kind = ended
 	case strings.EqualFold(failure.Code, "invalid_grant") && status < 500:
 		failure.Kind = KindRefused
 		if strings.EqualFold(failure.Description, claudeEnded) {
@@ -657,7 +710,7 @@ func answerFailure(x Exchange, resp *http.Response, body []byte) *Failure {
 	case status >= 500:
 		failure.Kind = KindServer
 	case status == http.StatusForbidden:
-		failure.Kind = KindBlocked
+		failure.Kind = KindForbidden
 	default:
 		failure.Kind = KindRejected
 	}

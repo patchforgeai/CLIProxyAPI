@@ -165,15 +165,9 @@ func SameMadeAt(a, b time.Time) bool {
 }
 
 // LongLivedEndedWords reports whether an answer's words say a long-lived token ended for good
-// (longLivedRefusals: revoked, or expired), and as what kind of end.
+// (tokenrefresh.EndedWords: revoked, or expired), and as what kind of end.
 func LongLivedEndedWords(message string) (tokenrefresh.Kind, bool) {
-	words := strings.ToLower(message)
-	for _, refusal := range longLivedRefusals {
-		if strings.Contains(words, refusal.words) {
-			return refusal.kind, true
-		}
-	}
-	return "", false
+	return tokenrefresh.EndedWords(message)
 }
 
 // carriedCredential is the credential id names under the manager's lock, if it holds the long-lived
