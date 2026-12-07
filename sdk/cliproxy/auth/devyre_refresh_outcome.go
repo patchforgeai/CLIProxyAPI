@@ -34,9 +34,8 @@ type refreshOutcome struct {
 	// status is the token endpoint's HTTP status; 0 where no answer came, or none is known.
 	status int
 	// words are the OAuth error the endpoint gave, what names a run of its refusals
-	// (noteRefreshRefusal): its code, or its description where it names none, so a description
-	// that carries a request's own id or a time never starts the run again at each try; "" where
-	// it gave none.
+	// (noteRefreshRefusal): its code, so a description that carries a request's own id or a time
+	// never starts the run again at each try; "" where it gave none, a description alone included.
 	words string
 }
 
@@ -319,10 +318,9 @@ func (m *Manager) persistSignIn(ctx context.Context, auth *Auth) {
 }
 
 // refusalWords are what names a run of the token endpoint's refusals (refreshOutcome.words): the
-// OAuth error's code, or its description where it names none.
+// OAuth error's code. A description with no code names none: it may carry a request's own id or a
+// time, and named by it, a run whose every refusal says it anew never lasted hours (round 14's
+// second review); such refusals are one run with the wordless, whatever their status.
 func refusalWords(failure *tokenrefresh.Failure) string {
-	if code := strings.TrimSpace(failure.Code); code != "" {
-		return code
-	}
-	return strings.TrimSpace(failure.Description)
+	return strings.TrimSpace(failure.Code)
 }

@@ -737,9 +737,9 @@ Anvil's convenience audit, A/B's F2: such a sign-in read "Reconnecting" for good
 waiting with no sign-in offered). So the credential keeps the run of its refreshes' refusals that
 said the same (`refresh_refused`, `devyre_refresh_refused.go`): its first and latest refusals
 (`since`, `last`), the 4xx the latest gave (`status`), and a digest of the OAuth error they
-carried (`refusal`: its code, or its description where it names none, so words that carry a
-request's own id never start it again; never the words, which may name an organization; "" for
-none), in its token
+carried (`refusal`: its code, so a description that carries a request's own id or a time never
+starts it again; never the words, which may name an organization; "" for none, a description
+with no code included, round 14's second review), in its token
 file, written as the run starts, its words or its 4xx change, and at most every 15 minutes as the
 same refusal comes again, so the run goes on across restarts, and lists it
 (`sign_in.refresh_refused`). Its words name it, whatever 4xx carries them: a 400, a 401 and a 403

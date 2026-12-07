@@ -202,8 +202,10 @@ func TestDevyreARefusalIsNamedByItsErrorCode(t *testing.T) {
 	if a, b := words("invalid_request", "Request req_01 refused"), words("invalid_request", "Request req_02 refused"); a != b {
 		t.Fatalf("one code of two descriptions named %q and %q, want one run", a, b)
 	}
-	if a, b := words("", "Refused at 02:00"), words("", "Refused at 02:05"); a == b {
-		t.Fatal("two descriptions with no code named one run")
+	// Round 14's second review: a description with no code, new at each try, never made a run of
+	// hours. Such refusals are one run, with the wordless.
+	if a, b := words("", "Refused at 02:00"), words("", "Refused at 02:05"); a != b || a != "" {
+		t.Fatalf("two descriptions with no code named %q and %q, want one wordless run", a, b)
 	}
 	if a := words("", ""); a != "" {
 		t.Fatalf("a wordless refusal named %q", a)

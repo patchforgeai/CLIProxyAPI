@@ -7,10 +7,10 @@ package auth
 // five minutes for as long as it lasts, the access token run out meanwhile: before, the account read
 // "Reconnecting since …" for good, its sessions waiting with no sign-in offered. The same refusal
 // again and again does not pass by itself, so the credential keeps the run of its refreshes'
-// refusals that said the same (`Refusal`: their OAuth error, its code or else its description,
-// whatever 4xx carried it, so a 400, a 401 and a 403 of the same error are one run, and wordless
-// ones are one run whatever their status), since its first refusal and to its latest, in its token
-// file so the run goes on
+// refusals that said the same (`Refusal`: their OAuth error's code, whatever 4xx carried it, so a
+// 400, a 401 and a 403 of the same error are one run, and those with no code, a description alone
+// that may say a request's id or a time anew each try included, are one run whatever their
+// status), since its first refusal and to its latest, in its token file so the run goes on
 // across restarts, and lists it (`sign_in.refresh_refused`). A supervising app offers a new sign-in
 // once the run's first and latest refusals are hours apart with the access token run out, as it
 // does for a token the API keeps refusing: one stray refusal and hours of no answer (a sleep, a
