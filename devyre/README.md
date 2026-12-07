@@ -1002,7 +1002,9 @@ the only ones left. So:
   holds the folder; an end further ahead than the longest drain (`authdir.LongestDrain`, a clock set
   back since) is not believed, so a stale holder never keeps a new router past its supervisor's
   readiness limit. Anvil's supervisor leaves a router that says it drains to finish after its own
-  stop (it is detached: its server's exit does not end it), and ends one that says nothing. An unplanned stop (the plain `shutdown` line, stdin's end, a supervisor's restart of a router
+  stop (it is detached: its server's exit does not end it), and ends one that says nothing. The
+  shutdown's context is a planned stop's drain longer, so the steps after it do not run on an ended
+  one. An unplanned stop (the plain `shutdown` line, stdin's end, a supervisor's restart of a router
   that stalled) keeps the 2 s. Round 15 of Anvil's convenience audit, A/B's F6 and its review: a
   restart for an update gave a slow refresh the 2 s, and cut it on the wire.
 - A save that fails is tried again, after 1 s doubling to a minute, until one lands, which the log

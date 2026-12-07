@@ -26,6 +26,16 @@ var (
 	drainWait     = coreauth.DrainWait
 )
 
+// shutdownTimeout bounds the service's shutdown: a planned stop's drain of its refreshes and the
+// steps after it (the websocket gateway, pprof, the plugins), which would otherwise run on a
+// context already ended after a full drain.
+func shutdownTimeout() time.Duration {
+	if stopIsPlanned() {
+		return 30*time.Second + coreauth.PlannedRefreshDrainWait
+	}
+	return 30 * time.Second
+}
+
 // devyreSettleCredentials makes sure, as the service stops, that what the refreshes got reaches
 // the token files (devyre/README.md, "No refresh is lost"): right after the refresh loop stops,
 // before the API server's stop, it waits a bounded while for the refreshes in flight

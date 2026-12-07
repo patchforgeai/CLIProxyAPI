@@ -185,3 +185,18 @@ func TestDevyreAnUnplannedStopKeepsItsPortUntilTheServersStop(t *testing.T) {
 	}
 	_ = conn.Close()
 }
+
+// The shutdown's context outlasts a planned stop's drain, so the steps after it (the websocket
+// gateway, pprof, the plugins) do not run on a context already ended after a full drain.
+func TestDevyreAPlannedStopsShutdownOutlastsItsDrain(t *testing.T) {
+	planned := stopIsPlanned
+	t.Cleanup(func() { stopIsPlanned = planned })
+	stopIsPlanned = func() bool { return false }
+	if got := shutdownTimeout(); got != 30*time.Second {
+		t.Fatalf("an unplanned stop's shutdown = %s, want 30 s", got)
+	}
+	stopIsPlanned = func() bool { return true }
+	if got := shutdownTimeout(); got < coreauth.PlannedRefreshDrainWait+30*time.Second {
+		t.Fatalf("a planned stop's shutdown = %s, want its drain (%s) and 30 s more", got, coreauth.PlannedRefreshDrainWait)
+	}
+}
