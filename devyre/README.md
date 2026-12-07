@@ -408,9 +408,11 @@ have spent the token, and the replay then fails for good. Now, for both:
 - The failure says what it means for the sign-in (`tokenrefresh.Kind`): ended, reused, revoked,
   on hold or refused, which no retry can change; unreachable (the request never left: no
   connection, by the HTTP trace, or a DNS or dial error), lost (it left and no readable answer
-  came), rate limited, a server error, blocked (a Cloudflare page), forbidden (a 403 of the
-  endpoint's own, not Cloudflare's page: read as Cloudflare's before round 14 of Anvil's
-  convenience audit, A/B's F2), or another 4xx. Anthropic's words for a token ended
+  came), rate limited, a server error, blocked (a Cloudflare page, or another page in place of
+  the endpoint's answer: a 403 whose body is no JSON, a proxy's or a captive portal's, read as the
+  endpoint's own refusal before round 15 of Anvil's convenience audit, A1), forbidden (a 403 of
+  the endpoint's own, in JSON or empty: read as Cloudflare's before round 14, A/B's F2), or another
+  4xx. Anthropic's words for a token ended
   (`tokenrefresh.EndedWords`: "OAuth token has been revoked", an organization's access revoked,
   "OAuth token has expired", and the rest Claude Code classes so) end the sign-in at the token
   endpoint in a 400, a 401 or a 403 as they do on the API (revoked, or ended at its time limit):
@@ -735,7 +737,7 @@ Any other failure leaves the sign-in retrying (`state: retrying`, `next_try_at` 
 |---|---|
 | The request never left (`unreachable`: DNS, dial, TLS handshake) | 10 s, doubling to 5 min |
 | A 429 (`rate_limited`) | its Retry-After, at least a minute |
-| No readable answer (`lost`), a 5xx (`server_error`), a Cloudflare page (`blocked`), a 403 of the endpoint's own (`forbidden`), another 4xx (`rejected`: Claude's 401 without an `invalid_grant` among them) | 5 min |
+| No readable answer (`lost`), a 5xx (`server_error`), a Cloudflare page or a proxy's 403 page (`blocked`), a 403 of the endpoint's own (`forbidden`), another 4xx (`rejected`: Claude's 401 without an `invalid_grant` among them) | 5 min |
 
 The access token serves while it runs, and the next try never comes after it runs out. Once it has
 run out the credential is unavailable meanwhile, with the status `refresh retrying (<why>)`; before,
@@ -756,7 +758,7 @@ same refusal comes again, so the run goes on across restarts, and lists it
 (`sign_in.refresh_refused`). Its words name it, whatever 4xx carries them: a 400, a 401 and a 403
 of the same words are one run, and so are wordless ones whatever their status (the review of round
 14: two 4xx codes taking turns started it again at every try). An answer that refuses nothing (a
-5xx, a 429, a 408, Cloudflare's page) or none at all leaves the run as it was; a refusal in other
+5xx, a 429, a 408, Cloudflare's page or a proxy's) or none at all leaves the run as it was; a refusal in other
 words starts it again; a refresh that works, a sign-in that ends, or new tokens (a new sign-in takes
 none of it) forget it. Anvil offers a new sign-in once the run's first and latest refusals are six
 hours apart with the access token run out, as it does for a token the API keeps refusing: one

@@ -91,6 +91,11 @@ func TestAnswersSayWhatTheyMeanForTheSignIn(t *testing.T) {
 		// Cloudflare's page, and an app said "sent a check page" of a disabled organization.
 		{"a 403 of the endpoint's own", "claude", 403, `{"type":"error","error":{"type":"permission_error","message":"This organization has been disabled."}}`, nil, KindForbidden, false, 1},
 		{"an empty 403", "claude", 403, ``, nil, KindForbidden, false, 1},
+		// Anvil's round 15 of the convenience audit, A1: a proxy's or a captive portal's own 403
+		// page in place of the endpoint's answer read as the provider refusing access, its run
+		// offering a sign-in after six hours. It passes, as Cloudflare's page does.
+		{"a proxy's 403 page", "claude", 403, `<html><head><title>Access Denied</title></head><body><h1>Access Denied</h1><p>The request was blocked by your organization's web policy.</p></body></html>`, nil, KindBlocked, false, 1},
+		{"a captive portal's 403 in text", "codex", 403, `Forbidden: sign in to the network to continue`, nil, KindBlocked, false, 1},
 		// And Anthropic's words for a token ended at the token endpoint end the sign-in, as the
 		// API's do of a long-lived token: before, they were retried every five minutes for good.
 		{"claude's revoked token, a 401", "claude", 401, `{"type":"error","error":{"type":"authentication_error","message":"OAuth token has been revoked. Please obtain a new token."}}`, nil, KindRevoked, true, 1},

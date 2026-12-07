@@ -10,6 +10,7 @@
 package tokenrefresh
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -72,9 +73,10 @@ const (
 	KindRateLimited Kind = "rate_limited"
 	// The token endpoint answered 5xx.
 	KindServer Kind = "server_error"
-	// A Cloudflare challenge or another page in place of the token endpoint's answer.
+	// A Cloudflare challenge or another page in place of the token endpoint's answer: a 403 whose
+	// body is no JSON, a proxy's or a captive portal's page (pageInPlace). Passing.
 	KindBlocked Kind = "blocked"
-	// A 403 the token endpoint gave itself, not Cloudflare's page in its place: the provider
+	// A 403 the token endpoint gave itself (its JSON, or nothing), not a page in its place: the provider
 	// refuses this refresh in words no end above names (an organization disabled, say). Before
 	// round 14 of Anvil's convenience audit (A/B's F2) it was read as Cloudflare's, and a
 	// supervising app said "sent a check page" of it.
@@ -709,12 +711,24 @@ func answerFailure(x Exchange, resp *http.Response, body []byte) *Failure {
 		failure.Kind = KindRefused
 	case status >= 500:
 		failure.Kind = KindServer
+	case status == http.StatusForbidden && pageInPlace(body):
+		failure.Kind = KindBlocked
 	case status == http.StatusForbidden:
 		failure.Kind = KindForbidden
 	default:
 		failure.Kind = KindRejected
 	}
 	return failure
+}
+
+// pageInPlace reports whether a 403's body is no answer of a token endpoint's, which both providers
+// give in JSON (an OAuth error, or Anthropic's own shape), but a page another server put in its
+// place: a proxy's or a captive portal's, HTML or text (Anvil's round 15 of the convenience audit,
+// A1: such a page read as "claude.com refuses access", and its run offered a sign-in after six
+// hours though the token was never asked). An empty 403 is the endpoint's own, as before.
+func pageInPlace(body []byte) bool {
+	trimmed := bytes.TrimSpace(body)
+	return len(trimmed) > 0 && !json.Valid(trimmed)
 }
 
 // isChallenge reports whether an answer is Cloudflare's page rather than the token endpoint's.
