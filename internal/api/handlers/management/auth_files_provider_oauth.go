@@ -48,27 +48,13 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 	} else if manual != "" {
 		redirectURI = manual
 	}
-	// devyre: or a long-lived token, as `claude setup-token` makes (devyre_oauth_redirect.go).
-	longLived, okLongLived := devyreClaudeLongLived(c)
-	if !okLongLived {
+	// devyre: or a long-lived token, as `claude setup-token` makes, for the account it is for;
+	// four weeks within a day of Claude refusing that account's long-lived token, or after Claude
+	// refused one to an earlier sign-in of its sequence, that refusal kept as why
+	// (devyre_oauth_redirect.go, devyre_long_lived_refusals.go).
+	longLived, refusedBefore, forAccount, okKind := h.devyreClaudeSignInKind(c)
+	if !okKind {
 		return
-	}
-	// devyre: the account it is for, and within a day of Claude refusing that account's long-lived
-	// token, a sign-in of four weeks that keeps that refusal as why (devyre_long_lived_refusals.go).
-	forAccount, okForAccount := devyreForAccount(c)
-	if !okForAccount {
-		return
-	}
-	var refusedBefore *claude.LongLivedRefusal
-	// A sign-in that names no account is never made a four-week one for a refusal of another's
-	// (devyreNoteSpentRefusal): only an account's own refusal holds its sign-ins.
-	if longLived && forAccount != devyreAnyAccount {
-		if refusal, refused := h.devyreRefusals().within(forAccount, time.Now()); refused {
-			longLived = false
-			refusedBefore = &refusal
-			log.WithFields(log.Fields{"refused_at": refusal.At, "status": refusal.Status, "answer": refusal.Answer}).
-				Info("claude long-lived token: refused for this account within the day; this sign-in asks for four weeks")
-		}
 	}
 
 	fmt.Println("Initializing Claude authentication...")

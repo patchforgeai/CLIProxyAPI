@@ -2,6 +2,7 @@ package management
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -61,5 +62,76 @@ func TestDevyreAnotherAccountIsNotLabelledWithTheAskedOnesRefusal(t *testing.T) 
 	handler.devyreNoteSignInKind(own, refusal, ada)
 	if own.TokenData.LongLivedRefused != refusal {
 		t.Fatal("ada's four weeks are not labelled with ada's refusal")
+	}
+}
+
+// Anvil's round 15 of the convenience audit, A/B's F1: once Claude refused the long life to a
+// sign-in of a sequence with its code spent, its other sign-ins say so at their start
+// (`long_life_refused`): each asks for four weeks at once, a login's scope, with or without
+// `long_lived`, its why a refusal of now for the account asked for alone, never kept in the file
+// that holds the account's next sign-ins here. The account's own refusal within the day is the why
+// instead, with Claude's words.
+func TestDevyreASequencesRefusalAsksItsOtherSignInsForFourWeeks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	handler := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, nil)
+	router := gin.New()
+	router.GET("/v8/management/oauth/auth-url", handler.StartOAuthV8)
+	kai := devyreAccountKey("kai@example.com")
+	for _, query := range []string{
+		"provider=claude&long_life_refused=1&for_account=" + kai,
+		"provider=claude&long_lived=1&long_life_refused=true&for_account=" + kai,
+		"provider=claude&long_life_refused=1",
+	} {
+		if status, scope, _ := devyreAuthorizeScope(t, router, query); status != http.StatusOK || scope != claude.ClaudeOAuthScope {
+			t.Fatalf("%s: %d %q, want four weeks: a login's scope", query, status, scope)
+		}
+	}
+	if status, _, _ := devyreAuthorizeScope(t, router, "provider=claude&long_life_refused=yes"); status != http.StatusBadRequest {
+		t.Fatalf("long_life_refused=yes: %d, want 400", status)
+	}
+	if _, refused := handler.devyreRefusals().within(kai, time.Now()); refused {
+		t.Fatal("the sequence's word is kept for kai's next sign-ins here")
+	}
+	if status, scope, _ := devyreAuthorizeScope(t, router, "provider=claude&long_lived=1&for_account="+kai); status != http.StatusOK || scope != claude.LongLivedScope {
+		t.Fatalf("kai's next sign-in: %d %q, want a long-lived token asked for", status, scope)
+	}
+
+	kind := func(query string) (bool, *claude.LongLivedRefusal, string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodGet, "/?"+query, nil)
+		longLived, why, account, ok := handler.devyreClaudeSignInKind(c)
+		if !ok {
+			t.Fatalf("%s: answered %d", query, w.Code)
+		}
+		return longLived, why, account
+	}
+	longLived, why, account := kind("long_lived=1&long_life_refused=1&for_account=" + kai)
+	if longLived || why == nil || account != kai {
+		t.Fatalf("kind: long-lived %v, why %+v, account %q; want four weeks with a why, for kai", longLived, why, account)
+	}
+	if at, errParse := time.Parse(time.RFC3339, why.At); errParse != nil || time.Since(at) > time.Minute {
+		t.Fatalf("why at %q, want now", why.At)
+	}
+	// Kept as why where kai came back, never where another account did.
+	came := &claude.ClaudeAuthBundle{TokenData: claude.ClaudeTokenData{Email: "kai@example.com"}}
+	handler.devyreNoteSignInKind(came, why, account)
+	if came.TokenData.LongLivedRefused != why {
+		t.Fatalf("kai's four weeks labelled %+v, want the sequence's refusal", came.TokenData.LongLivedRefused)
+	}
+	zoe := &claude.ClaudeAuthBundle{TokenData: claude.ClaudeTokenData{Email: "zoe@example.com"}}
+	handler.devyreNoteSignInKind(zoe, why, account)
+	if zoe.TokenData.LongLivedRefused != nil {
+		t.Fatalf("zoe's four weeks labelled %+v", zoe.TokenData.LongLivedRefused)
+	}
+	// Without the word, a long-lived token as before.
+	if longLived, why, _ = kind("long_lived=1&for_account=" + kai); !longLived || why != nil {
+		t.Fatalf("without the word: long-lived %v, why %+v", longLived, why)
+	}
+	// Kai's own refusal within the day: its words are the why.
+	handler.devyreRefusals().note(claude.LongLivedRefusal{Status: http.StatusBadRequest, Answer: "invalid_request"}, time.Now(), kai)
+	if _, why, _ = kind("long_life_refused=1&for_account=" + kai); why == nil || why.Answer != "invalid_request" {
+		t.Fatalf("with kai's own refusal kept: why %+v, want Claude's words", why)
 	}
 }

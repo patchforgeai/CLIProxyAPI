@@ -401,6 +401,32 @@ func TestDevyreARefusedLongLivedExchangeGoesOnForFourWeeks(t *testing.T) {
 	}
 }
 
+// Anvil's round 15 of the convenience audit, A/B's F1: a sign-in of a sequence in which Claude
+// refused the long life with its code spent asks for four weeks at once (the management handler's
+// `long_life_refused`): its one exchange is a login's, without the year, so it never meets that
+// refusal, and its token is a four-week sign-in that renews.
+func TestDevyreAFourWeekSignInAfterASpentRefusalAsksNoYear(t *testing.T) {
+	var bodies []string
+	refusing := devyreRefusedExchanges(t, `400 {"error":"invalid_request","error_description":"expires_in is not allowed"}`, devyreFourWeekAnswer, &bodies)
+	// A login's exchange looks the account's roles up after it, as Claude Code does: advisory.
+	auth := &ClaudeAuth{httpClient: &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() == RolesURL {
+			return &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(`{}`)), Header: make(http.Header), Request: req}, nil
+		}
+		return refusing.httpClient.Transport.RoundTrip(req)
+	})}}
+	bundle, err := auth.ExchangeCodeForTokens(context.Background(), "auth-code", "state-value", &PKCECodes{CodeVerifier: "verifier"})
+	if err != nil {
+		t.Fatalf("exchange: %v, want a four-week sign-in", err)
+	}
+	if len(bodies) != 1 || strings.Contains(bodies[0], "expires_in") {
+		t.Fatalf("exchanges %q, want one, without the year", bodies)
+	}
+	if d := bundle.TokenData; d.LongLived || d.RefreshToken != "devyre-test-refresh" || d.LongLivedRefused != nil {
+		t.Fatalf("token data %+v, want a four-week sign-in that renews", d)
+	}
+}
+
 // A short life asked a year is a four-week sign-in too, said as one, with its life as why.
 func TestDevyreAShortLifeAnswerIsSaidAsAFourWeekSignIn(t *testing.T) {
 	var bodies []string

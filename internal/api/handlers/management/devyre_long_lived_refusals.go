@@ -50,6 +50,13 @@ const devyreAnyAccount = "*"
 // devyreForAccountQuery is the Claude start's account (devyreAccountKey of its address), opt-in.
 const devyreForAccountQuery = "for_account"
 
+// devyreLongLifeRefusedQuery is a Claude start's word that Claude refused the long life to an
+// earlier consent of the sign-in sequence it is a step of (Anvil's renewal of several accounts on
+// several computers), the refused exchange spending its code: this sign-in asks for four weeks at
+// once, that refusal kept as why. Opt-in; Anvil sends it without `long_lived`, so a router before
+// makes a four-week sign-in all the same.
+const devyreLongLifeRefusedQuery = "long_life_refused"
+
 var devyreAccountKeyPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // devyreAccountKey names an account in the refusals: the first 16 hex digits of the SHA-256 of its
@@ -76,6 +83,49 @@ func devyreForAccount(c *gin.Context) (string, bool) {
 		return "", false
 	}
 	return key, true
+}
+
+// devyreClaudeSignInKind reads what a Claude start asks for: a long-lived token (`long_lived`), for
+// the account it names (`for_account`); and why it asks for four weeks instead, where it does
+// (refusedBefore, kept as the four-week sign-in's why where the account asked for comes back:
+// devyreNoteSignInKind). Within a day of Claude refusing that account's long-lived token, that
+// refusal, with Claude's status and words; else, where the start says Claude refused the long life
+// to an earlier sign-in of its sequence (`long_life_refused`; Anvil's round 15 of the convenience
+// audit, A/B's F1: each account's first step of a renewal met the same refusal, its consent spent
+// for nothing), a refusal of now, which no file keeps: the sequence's word is for its own sign-ins,
+// and never holds the account's next ones here (the attack on round 7's sign-ins: a refusal never
+// makes another account's sign-in a four-week one). ok is false where it answered 400.
+func (h *Handler) devyreClaudeSignInKind(c *gin.Context) (longLived bool, refusedBefore *claude.LongLivedRefusal, forAccount string, ok bool) {
+	longLived, ok = devyreClaudeLongLived(c)
+	if !ok {
+		return false, nil, "", false
+	}
+	forAccount, ok = devyreForAccount(c)
+	if !ok {
+		return false, nil, "", false
+	}
+	inSequence := false
+	if raw, present := c.GetQuery(devyreLongLifeRefusedQuery); present {
+		if raw != "1" && raw != "true" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid " + devyreLongLifeRefusedQuery})
+			return false, nil, "", false
+		}
+		inSequence = true
+	}
+	// A sign-in that names no account is never made a four-week one for a refusal of another's
+	// (devyreNoteSpentRefusal): only an account's own refusal holds its sign-ins.
+	if (longLived || inSequence) && forAccount != devyreAnyAccount {
+		if refusal, refused := h.devyreRefusals().within(forAccount, time.Now()); refused {
+			log.WithFields(log.Fields{"refused_at": refusal.At, "status": refusal.Status, "answer": refusal.Answer}).
+				Info("claude long-lived token: refused for this account within the day; this sign-in asks for four weeks")
+			return false, &refusal, forAccount, true
+		}
+	}
+	if inSequence {
+		log.Info("claude long-lived token: refused to an earlier sign-in of its sequence; this sign-in asks for four weeks")
+		return false, &claude.LongLivedRefusal{At: time.Now().UTC().Format(time.RFC3339)}, forAccount, true
+	}
+	return longLived, nil, forAccount, true
 }
 
 // devyreLongLivedRefusals are the refusals by account key, read from the auth folder once.

@@ -92,7 +92,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/api/handlers/management/devyre_carry.go`, `devyre_carry_test.go` | A long-lived token carried to the account's other computers: given out (`DevyreCarryOut`), kept as this router's own once checked with the API (`DevyreCarryIn`, `devyreCheckCarriedToken`), a held one released, held on or ended at once (`DevyreCarryRelease`), marked for the account it is held for (`DevyreCarryMark`), put back where the carried one ended before it served (`DevyreCarryRestore`), what another computer found of it (`DevyreCarryRefused`): "A long-lived token on every computer" |
 | `internal/api/handlers/management/devyre_held_tokens.go`, `devyre_held_tokens_test.go` | The ledger of the long-lived tokens held for the account's other computers, which outlives the token file: held, released, renewed, ended once due (`devyreSettleHeld`), listed (`held_tokens`); the removal's modes and the attack on the carry's first and second rounds (M1, M2, m1, m2, a tie; a 429 never swaps, an own token ended only once its carried replacement served, an end that got no answer asked again, the accounts a token is held for), and the third attack (a removal's own end that got no answer asked again; ended at once on a removal from every computer; held for an account left, forgotten at the backstop, never ended; a ledger that cannot be read failing no removal; a replaced token the ledger cannot keep still waiting; the replaced token put back), and the fourth (a ledger sealed with another key set aside; an own token never shared ended rather than forgotten; one held for an account left never put back) as tests |
 | `internal/api/handlers/management/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token ended at Anthropic as the router lets go of it: a deletion (`devyreDeleteAuthFileByName`, answered `long_lived_token`) and a sign-in that replaces it (`devyreKeepReplacedTokens`, kept in the file until due, `devyreSettleReplacedTokens`) |
-| `internal/api/handlers/management/devyre_long_lived_refusals.go`, `devyre_long_lived_refusals_test.go` | The long-lived tokens Claude refused, by account, kept in the auth folder: a day of four-week sign-ins for the account refused alone (`devyreNoteSignInKind`, `devyreNoteSpentRefusal`) |
+| `internal/api/handlers/management/devyre_long_lived_refusals.go`, `devyre_long_lived_refusals_test.go` | The long-lived tokens Claude refused, by account, kept in the auth folder: a day of four-week sign-ins for the account refused alone (`devyreNoteSignInKind`, `devyreNoteSpentRefusal`); what a Claude start asks for, four weeks too after a refusal of its sequence's (`devyreClaudeSignInKind`, `long_life_refused`) |
 | `internal/api/handlers/management/devyre_passed_readings.go` | `POST /v8/management/routing/quota-readings`: an inference-only Claude credential's reading another computer took, into the quota store as `passed` |
 | `internal/api/handlers/management/devyre_oauth_redirect_test.go` | Through `StartOAuthV8`: the default redirects unchanged, the moved ones per provider, every refused value and the `is_webui` combination, a Codex exchange that uses the moved redirect, and a service that cannot move it |
 | `internal/api/handlers/management/devyre_quota_observer.go` | Idle-credential usage poller; also forgets the readings and the focus of removed credentials A long-lived Claude token is never polled. |
@@ -530,6 +530,17 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   come the person's tries again, the rest of a renewal and the account's other consents here; the
   four-week sign-in's own renewal comes weeks later, so it asks for a long-lived token again. A
   long-lived token given lets go of the refusal.
+
+  A start may say that Claude refused the long life to an earlier sign-in of the sequence it is a
+  step of, that exchange spending its code (`long_life_refused`, opt-in, with or without
+  `long_lived`; `devyreClaudeSignInKind`): Anvil's renewal of several accounts on several
+  computers, whose other routers kept no refusal (Anvil's round 15 of the convenience audit, A/B's
+  F1: each account's first step met the same refusal, its consent spent for nothing). It asks for
+  four weeks at once with a login's scope, and its why is the account's own refusal where one is
+  kept within the day, else a refusal of now (`at` alone), kept in the four-week sign-in's file
+  where the account asked for came back, as for a refusal kept. It is never kept in the refusals'
+  file: the sequence's word is for its own sign-ins, never the account's next ones here. Anvil
+  sends it without `long_lived`, so a router before makes the four-week sign-in all the same.
 - The token file has no refresh token (one the answer gave is kept as `revocation_token`, never
   spent), `setup_token: true` (the mark upstream's executor reads to look no profile up) and its
   `scope`, which a later sign-in never takes over (`IsAuthTokenPayloadKey`). Its end is the
