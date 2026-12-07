@@ -6,67 +6,133 @@ package auth
 // that is not Cloudflare's page: tokenrefresh.Kind.Refuses) is a passing failure, tried again in
 // five minutes for as long as it lasts, the access token run out meanwhile: before, the account read
 // "Reconnecting since …" for good, its sessions waiting with no sign-in offered. The same refusal
-// again and again does not pass by itself, so the credential keeps since when every refusal its
-// refreshes met has been that one 4xx, in its token file so the count goes on across restarts, and
-// lists it (`sign_in.refresh_refused`); a supervising app offers a new sign-in once it has lasted
-// for hours with the access token run out, as it does for a token the API keeps refusing. A
-// refresh that works, a sign-in that ends, or new tokens forget it; another 4xx starts it again;
-// an answer that refuses nothing (a 5xx, a 429, a 408, Cloudflare's page) or none at all says
-// nothing of it.
+// again and again does not pass by itself, so the credential keeps the run of its refreshes'
+// refusals that said the same (`Refusal`: their OAuth error, its code or else its description,
+// whatever 4xx carried it, so a 400, a 401 and a 403 of the same error are one run, and wordless
+// ones are one run whatever their status), since its first refusal and to its latest, in its token
+// file so the run goes on
+// across restarts, and lists it (`sign_in.refresh_refused`). A supervising app offers a new sign-in
+// once the run's first and latest refusals are hours apart with the access token run out, as it
+// does for a token the API keeps refusing: one stray refusal and hours of no answer (a sleep, a
+// network down, a 5xx) is no run of hours. A refresh that works, a sign-in that ends, or new tokens
+// forget it; a refusal in other words starts it again; an answer that refuses nothing (a 5xx, a
+// 429, a 408, Cloudflare's page) or none at all says nothing of it.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"time"
 )
 
 // MetadataRefreshRefused is the token file's key for the run of the token endpoint's refusals of
-// the credential's refreshes: an object with the 4xx they gave (`status`) and since when (`since`,
-// RFC 3339).
+// the credential's refreshes (RefreshRefusal): an object with the 4xx the latest gave (`status`),
+// its first and latest refusals (`since`, `last`, RFC 3339) and what they said (`refusal`).
 const MetadataRefreshRefused = "refresh_refused"
 
-// RefreshRefusedOf is since when the token endpoint has refused auth's refreshes with status, every
-// refusal they met since then that one, as its token file keeps it; ok false where none is kept.
-func RefreshRefusedOf(auth *Auth) (status int, since time.Time, ok bool) {
+// refusedLastEvery is how late the run's latest refusal may be kept: the token file is written as
+// the run starts, its words or its 4xx change, and at most this often as the same refusal comes
+// again every five minutes, never at every try.
+const refusedLastEvery = 15 * time.Minute
+
+// RefreshRefusal is a run of the token endpoint's refusals of a credential's refreshes that said
+// the same, as its token file keeps it.
+type RefreshRefusal struct {
+	// Status is the 4xx its latest refusal gave.
+	Status int
+	// Since is its first refusal; Last its latest, at most refusedLastEvery late.
+	Since time.Time
+	Last  time.Time
+	// Refusal names what they said: a digest of their OAuth error (refreshOutcome.words; never the
+	// words, which may name an organization), "" where none said any.
+	Refusal string
+}
+
+// RefreshRefusedOf is the run of the token endpoint's refusals of auth's refreshes, as its token
+// file keeps it; ok false where none is kept. One kept by a build before, with no latest refusal
+// or words, reads as one refusal at its start, of no words.
+func RefreshRefusedOf(auth *Auth) (RefreshRefusal, bool) {
 	if auth == nil || auth.Metadata == nil {
-		return 0, time.Time{}, false
+		return RefreshRefusal{}, false
 	}
 	raw, isMap := auth.Metadata[MetadataRefreshRefused].(map[string]any)
 	if !isMap {
-		return 0, time.Time{}, false
+		return RefreshRefusal{}, false
 	}
+	var run RefreshRefusal
 	switch value := raw["status"].(type) {
 	case int:
-		status = value
+		run.Status = value
 	case int64:
-		status = int(value)
+		run.Status = int(value)
 	case float64:
-		status = int(value)
+		run.Status = int(value)
 	}
-	text, _ := raw["since"].(string)
+	since, ok := refusedTime(raw["since"])
+	if !ok || run.Status < 400 || run.Status >= 500 {
+		return RefreshRefusal{}, false
+	}
+	run.Since = since
+	run.Last = since
+	if last, kept := refusedTime(raw["last"]); kept && last.After(since) {
+		run.Last = last
+	}
+	run.Refusal, _ = raw["refusal"].(string)
+	return run, true
+}
+
+// refusedTime reads one of the run's times.
+func refusedTime(value any) (time.Time, bool) {
+	text, _ := value.(string)
 	at, err := time.Parse(time.RFC3339, strings.TrimSpace(text))
-	if err != nil || at.IsZero() || status < 400 || status >= 500 {
-		return 0, time.Time{}, false
+	if err != nil || at.IsZero() {
+		return time.Time{}, false
 	}
-	return status, at, true
+	return at, true
+}
+
+// refusalOf names what a refusal said (RefreshRefusal.Refusal): a digest of its OAuth error's
+// words, the case and spacing of them aside; "" for none.
+func refusalOf(words string) string {
+	words = strings.ToLower(strings.Join(strings.Fields(words), " "))
+	if words == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(words))
+	return hex.EncodeToString(sum[:6])
 }
 
 // noteRefreshRefusal counts a passing refresh failure toward the run of the token endpoint's
 // refusals of auth's refreshes, and reports whether what the token file keeps of it changed: a
-// refusal (tokenrefresh.Kind.Refuses) starts it, or starts it again where it gave another 4xx than
-// the run's; the run's own 4xx again keeps it; any other outcome leaves it as it was.
+// refusal (tokenrefresh.Kind.Refuses) starts it, or starts it again where it said other words than
+// the run's; one of the run's words again, whatever its 4xx, goes on with it, its latest refusal
+// kept (refusedLastEvery); any other outcome leaves it as it was.
 func noteRefreshRefusal(auth *Auth, outcome refreshOutcome, now time.Time) bool {
 	if auth == nil || !outcome.kind.Refuses(outcome.status) {
 		return false
 	}
-	if status, _, ok := RefreshRefusedOf(auth); ok && status == outcome.status {
+	now = now.UTC().Truncate(time.Second)
+	refusal := refusalOf(outcome.words)
+	run, ok := RefreshRefusedOf(auth)
+	switch {
+	case !ok || run.Refusal != refusal:
+		run = RefreshRefusal{Status: outcome.status, Since: now, Last: now, Refusal: refusal}
+	case run.Status == outcome.status && now.Sub(run.Last) < refusedLastEvery:
 		return false
+	default:
+		run.Status = outcome.status
+		if now.After(run.Last) {
+			run.Last = now
+		}
 	}
 	if auth.Metadata == nil {
 		auth.Metadata = make(map[string]any)
 	}
 	auth.Metadata[MetadataRefreshRefused] = map[string]any{
-		"status": outcome.status,
-		"since":  now.UTC().Truncate(time.Second).Format(time.RFC3339),
+		"status":  run.Status,
+		"since":   run.Since.UTC().Format(time.RFC3339),
+		"last":    run.Last.UTC().Format(time.RFC3339),
+		"refusal": run.Refusal,
 	}
 	return true
 }

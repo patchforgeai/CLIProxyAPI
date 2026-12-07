@@ -487,7 +487,7 @@ func devyreKeepSignInState(existing, replacement *Auth) {
 			setReadRenewedAt(replacement, at)
 		}
 	}
-	if _, _, kept := RefreshRefusedOf(replacement); !kept {
+	if _, kept := RefreshRefusedOf(replacement); !kept {
 		if refused, ok := existing.Metadata[MetadataRefreshRefused]; ok && replacement.Metadata != nil {
 			replacement.Metadata[MetadataRefreshRefused] = refused
 		}

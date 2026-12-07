@@ -507,11 +507,24 @@ func TestDevyreTheListingSaysSinceWhenItsRefreshesAreRefused(t *testing.T) {
 	devyreAddSignIn(entry, &coreauth.Auth{Provider: "claude", Metadata: map[string]any{
 		"access_token": "a", "refresh_token": "r", "expired": "2026-12-06T08:00:00Z",
 		// As a token file read back gives it: a JSON number.
-		coreauth.MetadataRefreshRefused: map[string]any{"status": float64(403), "since": "2026-12-06T02:00:00Z"},
+		coreauth.MetadataRefreshRefused: map[string]any{
+			"status": float64(403), "since": "2026-12-06T02:00:00Z", "last": "2026-12-06T07:45:00Z", "refusal": "a1b2c3d4e5f6",
+		},
 	}})
 	refused, ok := entry["sign_in"].(gin.H)["refresh_refused"].(gin.H)
-	if !ok || refused["status"] != 403 || !refused["since"].(time.Time).Equal(time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)) {
-		t.Fatalf("refresh_refused %v, want the file's 403 since 02:00", entry["sign_in"].(gin.H)["refresh_refused"])
+	if !ok || refused["status"] != 403 || !refused["since"].(time.Time).Equal(time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC)) ||
+		!refused["last"].(time.Time).Equal(time.Date(2026, 12, 6, 7, 45, 0, 0, time.UTC)) || refused["refusal"] != "a1b2c3d4e5f6" {
+		t.Fatalf("refresh_refused %v, want the file's run of 403s from 02:00 to 07:45, its words' digest", entry["sign_in"].(gin.H)["refresh_refused"])
+	}
+	// One a build before kept, its start alone: one refusal at its start, of no words.
+	entry = gin.H{}
+	devyreAddSignIn(entry, &coreauth.Auth{Provider: "claude", Metadata: map[string]any{
+		"access_token": "a", "refresh_token": "r",
+		coreauth.MetadataRefreshRefused: map[string]any{"status": float64(403), "since": "2026-12-06T02:00:00Z"},
+	}})
+	refused = entry["sign_in"].(gin.H)["refresh_refused"].(gin.H)
+	if !refused["last"].(time.Time).Equal(refused["since"].(time.Time)) || refused["refusal"] != "" {
+		t.Fatalf("refresh_refused %v, want its latest at its start, no words", refused)
 	}
 	entry = gin.H{}
 	devyreAddSignIn(entry, &coreauth.Auth{Provider: "claude", Metadata: map[string]any{"access_token": "a", "refresh_token": "r"}})

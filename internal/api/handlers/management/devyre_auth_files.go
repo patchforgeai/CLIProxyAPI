@@ -79,12 +79,14 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //     `unauthorized` for the API's refusal: coreauth.SignInListedStatusOf), `cause` where an ended
 //     sign-in's is known (`answer_lost`: its last refresh's answer never landed), `answer` (the
 //     provider's, in a few words) and `since`;
-//   - `refresh_refused`: since when (`since`) the token endpoint has refused its refreshes with one
-//     4xx it answered itself (`status`: an unknown 4xx, Claude's 401 without an invalid grant, a
-//     403 that is not Cloudflare's page; never a 408 or a 429), every refusal they met since then
-//     that one, as its token file keeps it across restarts until a refresh works or the sign-in
-//     ends (coreauth.RefreshRefusedOf). A supervising app offers a new sign-in once it has lasted
-//     for hours with the access token run out (round 14 of Anvil's convenience audit, A/B's F2).
+//   - `refresh_refused`: the run of the token endpoint's refusals of its refreshes that said the
+//     same, each a 4xx it answered itself (an unknown 4xx, Claude's 401 without an invalid grant, a
+//     403 that is not Cloudflare's page; never a 408 or a 429): its first and latest refusals
+//     (`since`, `last`, the latest at most 15 minutes late), the 4xx the latest gave (`status`) and
+//     a digest of what they said (`refusal`, "" for no words), as its token file keeps it across
+//     restarts until a refresh works or the sign-in ends (coreauth.RefreshRefusedOf). A supervising
+//     app offers a new sign-in once its first and latest are hours apart with the access token run
+//     out (round 14 of Anvil's convenience audit, A/B's F2, and its review).
 //
 // devyreListSignIn lists auth's sign-in (devyreAddSignIn) with a save of its tokens that keeps
 // failing, while it does: `save_pending`, with since when, how many tries and why the last failed
@@ -188,8 +190,13 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if at, ok := coreauth.ReadWorksAt(auth); ok {
 		signIn["read_works_at"] = at.UTC()
 	}
-	if refused, since, ok := coreauth.RefreshRefusedOf(auth); ok {
-		signIn["refresh_refused"] = gin.H{"status": refused, "since": since.UTC()}
+	if run, ok := coreauth.RefreshRefusedOf(auth); ok {
+		signIn["refresh_refused"] = gin.H{
+			"status":  run.Status,
+			"since":   run.Since.UTC(),
+			"last":    run.Last.UTC(),
+			"refusal": run.Refusal,
+		}
 	}
 	if status.State != coreauth.SignInFine {
 		signIn["state"] = string(status.State)

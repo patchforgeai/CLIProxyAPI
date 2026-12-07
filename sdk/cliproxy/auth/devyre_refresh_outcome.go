@@ -33,13 +33,24 @@ type refreshOutcome struct {
 	wait   time.Duration
 	// status is the token endpoint's HTTP status; 0 where no answer came, or none is known.
 	status int
+	// words are the OAuth error the endpoint gave, what names a run of its refusals
+	// (noteRefreshRefusal): its code, or its description where it names none, so a description
+	// that carries a request's own id or a time never starts the run again at each try; "" where
+	// it gave none.
+	words string
 }
 
 // refreshOutcomeOf reads a refresh error: a tokenrefresh.Failure says it all; another provider's
 // error is read by its text, an invalid grant or a 401 refusing the sign-in for good.
 func refreshOutcomeOf(err error) refreshOutcome {
 	if failure, ok := tokenrefresh.AsFailure(err); ok {
-		return refreshOutcome{kind: failure.Kind, answer: failure.Answer(), wait: failure.Wait, status: failure.Status}
+		return refreshOutcome{
+			kind:   failure.Kind,
+			answer: failure.Answer(),
+			wait:   failure.Wait,
+			status: failure.Status,
+			words:  refusalWords(failure),
+		}
 	}
 	answer := tokenrefresh.Cut(safeErrorDiagnosticForLog(err), maxUntypedAnswer)
 	status := statusCodeFromError(err)
@@ -305,4 +316,13 @@ func (m *Manager) persistSignIn(ctx context.Context, auth *Auth) {
 	if errPersist := m.persist(ctx, auth); errPersist != nil {
 		log.WithFields(signInLogFields(auth)).Warnf("could not write how the sign-in of %s stands: %v", signInName(auth), errPersist)
 	}
+}
+
+// refusalWords are what names a run of the token endpoint's refusals (refreshOutcome.words): the
+// OAuth error's code, or its description where it names none.
+func refusalWords(failure *tokenrefresh.Failure) string {
+	if code := strings.TrimSpace(failure.Code); code != "" {
+		return code
+	}
+	return strings.TrimSpace(failure.Description)
 }
