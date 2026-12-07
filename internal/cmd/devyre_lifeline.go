@@ -119,6 +119,8 @@ func readSecretLine(reader *bufio.Reader, what string) (string, error) {
 // authenticates it.
 func devyreWithLifeline(parent context.Context, builder *cliproxy.Builder, input io.Reader, localPassword string) (context.Context, *cliproxy.Builder) {
 	ctx, cancel := context.WithCancel(parent)
+	// It may outlive its supervisor, logging to pipes nobody reads (devyre_pipes_unix.go).
+	devyreIgnoreBrokenPipes()
 	go func() {
 		reason := watchLifeline(input)
 		if reason == lifelinePlannedReason {
