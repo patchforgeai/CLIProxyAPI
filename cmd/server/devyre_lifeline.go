@@ -8,7 +8,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/cmd"
 )
 
-const lifelineStdinUsage = `Run as a supervised sidecar: shut down gracefully when stdin closes or reads a "shutdown" line, report the listener on stdout; /keep-alive then has no idle limit and answers challenges`
+const lifelineStdinUsage = `Run as a supervised sidecar: shut down gracefully when stdin closes or reads a "shutdown" line ("shutdown planned" waits for the refreshes in flight up to their own limit), report the listener on stdout; /keep-alive then has no idle limit and answers challenges`
 
 const passwordStdinUsage = `Read the local management password from the first line of stdin instead of -password, which other local users may read from the process list`
 

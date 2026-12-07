@@ -59,8 +59,9 @@ func Unheld() bool { return unheld.Load() }
 
 // Lock is a held auth folder.
 type Lock struct {
-	file *os.File
-	path string
+	file   *os.File
+	path   string
+	holder Holder
 }
 
 // Holder is what the router that holds a folder writes of itself in the lock file, after its
@@ -75,6 +76,18 @@ type Holder struct {
 	Program string `json:"program"`
 	// Since is when it took the hold (RFC 3339).
 	Since string `json:"since"`
+	// DrainingUntil is, once it stops for a planned stop, until when it waits for its refreshes in
+	// flight (RFC 3339; Lock.Draining): a router started meanwhile waits for it that long.
+	DrainingUntil string `json:"draining_until,omitempty"`
+}
+
+// drainingUntil is the end of the holder's drain (DrainingUntil); false where it says none.
+func (h Holder) drainingUntil() (time.Time, bool) {
+	if h.DrainingUntil == "" {
+		return time.Time{}, false
+	}
+	until, err := time.Parse(time.RFC3339, h.DrainingUntil)
+	return until, err == nil
 }
 
 // holderOffset is where the holder's record starts in the lock file.
@@ -106,17 +119,8 @@ func ReadHolder(dir string) (Holder, bool) {
 
 // writeHolder writes this process's record into the lock file it holds. A record that cannot be
 // written takes nothing from the hold: the folder is held all the same, its holder unnamed.
-func writeHolder(file *os.File) {
-	program, err := os.Executable()
-	if err != nil {
-		program = ""
-	}
-	record, err := json.Marshal(Holder{
-		PID:     os.Getpid(),
-		Parent:  os.Getppid(),
-		Program: program,
-		Since:   time.Now().UTC().Format(time.RFC3339),
-	})
+func writeHolder(file *os.File, holder Holder) {
+	record, err := json.Marshal(holder)
 	if err != nil {
 		return
 	}
@@ -154,18 +158,46 @@ func Acquire(dir string, wait time.Duration) (*Lock, error) {
 			return nil, fmt.Errorf("authdir: lock %s: %w", path, errLock)
 		}
 		if held {
-			writeHolder(file)
-			return &Lock{file: file, path: path}, nil
+			program, errProgram := os.Executable()
+			if errProgram != nil {
+				program = ""
+			}
+			holder := Holder{
+				PID:     os.Getpid(),
+				Parent:  os.Getppid(),
+				Program: program,
+				Since:   time.Now().UTC().Format(time.RFC3339),
+			}
+			writeHolder(file, holder)
+			return &Lock{file: file, path: path, holder: holder}, nil
 		}
 		if !time.Now().Before(deadline) {
+			holder, named := ReadHolder(dir)
+			// One draining its refreshes before a planned stop is waited for until the end it says
+			// and a poll more, however long the wait was: ended then, it is gone or stale.
+			if until, draining := holder.drainingUntil(); named && draining && until.Add(pollEvery).After(deadline) {
+				deadline = until.Add(pollEvery)
+				time.Sleep(pollEvery)
+				continue
+			}
 			_ = file.Close()
-			if holder, named := ReadHolder(dir); named {
+			if named {
 				return nil, fmt.Errorf("authdir: %s: %w: %s", dir, ErrHeld, holder)
 			}
 			return nil, fmt.Errorf("authdir: %s: %w", dir, ErrHeld)
 		}
 		time.Sleep(pollEvery)
 	}
+}
+
+// Draining says in the lock file until when this router waits for its refreshes in flight before
+// a planned stop, which a router started meanwhile waits for (Acquire).
+func (l *Lock) Draining(until time.Time) {
+	if l == nil || l.file == nil {
+		return
+	}
+	l.holder.DrainingUntil = until.UTC().Format(time.RFC3339Nano)
+	writeHolder(l.file, l.holder)
 }
 
 // Release lets go of the folder, its record cleared first. Exiting lets go too, the record left.

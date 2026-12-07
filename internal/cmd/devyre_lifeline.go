@@ -13,12 +13,26 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
 
 // LifelineShutdownLine is the line a supervising process writes to the server's stdin to ask
 // for a graceful shutdown while it keeps stdin open.
 const LifelineShutdownLine = "shutdown"
+
+// LifelinePlannedShutdownLine asks for a planned one (an update's restart, a quit): from it on no
+// refresh starts, and the shutdown waits for those in flight up to their own limit
+// (coreauth.PlanStop), the process outliving its supervisor if it must. Any other shutdown (the
+// shutdown line, stdin's end) waits 2 s (round 15 of Anvil's convenience audit, A/B's F6).
+const LifelinePlannedShutdownLine = "shutdown planned"
+
+// lifelinePlannedReason is why watchLifeline returns on LifelinePlannedShutdownLine.
+const lifelinePlannedReason = "planned shutdown requested"
+
+// planStop tells the service the stop is planned (coreauth.PlanStop; a stand-in in tests, as the
+// flag is the process's).
+var planStop = coreauth.PlanStop
 
 // With the lifeline on, the server prints exactly one of these lines on stdout, the moment its
 // API listener is bound (before it accepts a connection) or cannot be. Only this process can
@@ -54,7 +68,7 @@ func sharedStdin() *bufio.Reader {
 // SetStdinLifeline turns the stdin lifeline of StartService on or off (-lifeline-stdin).
 //
 // With the lifeline on, the server shuts down gracefully when stdin reaches EOF (the supervisor
-// exited or closed it) or reads LifelineShutdownLine, /keep-alive loses its idle limit and
+// exited or closed it) or reads LifelineShutdownLine (or LifelinePlannedShutdownLine), /keep-alive loses its idle limit and
 // answers the supervisor's challenges (api.LifelineProof), and the server reports its listener
 // on stdout: the supervisor no longer has to ping to keep the server alive, a supervisor that
 // stalls for a while does not lose it, and it never mistakes another program for its server.
@@ -107,6 +121,9 @@ func devyreWithLifeline(parent context.Context, builder *cliproxy.Builder, input
 	ctx, cancel := context.WithCancel(parent)
 	go func() {
 		reason := watchLifeline(input)
+		if reason == lifelinePlannedReason {
+			planStop()
+		}
 		log.Infof("lifeline: %s, shutting down", reason)
 		cancel()
 	}()
@@ -144,6 +161,9 @@ func watchLifeline(input io.Reader) string {
 		trimmed := bytes.TrimSpace(line)
 		if string(trimmed) == LifelineShutdownLine {
 			return "shutdown requested"
+		}
+		if string(trimmed) == LifelinePlannedShutdownLine {
+			return lifelinePlannedReason
 		}
 		if len(trimmed) > 0 {
 			log.Warn("lifeline: ignoring an unknown line on stdin")

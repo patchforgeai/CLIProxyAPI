@@ -242,7 +242,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/devyre_settle_test.go` | A second router on one auth folder waits for the first and does not start beside it; a folder that takes no lock runs without one |
 | `internal/authdir/authdir.go`, `authdir_unix.go`, `authdir_windows.go` | The hold on an auth folder (`Acquire`): an exclusive lock on `.router.lock` in it (flock, `LockFileEx`), waited for a while; `ErrHeld`, and `ErrUnsupported` where the filesystem takes no lock |
 | `internal/authdir/authdir_test.go`, `authdir_unix_test.go`, `authdir_windows_test.go` | One hold at a time; a second waits, gives up after its wait, and gets it once the first lets go; a filesystem without locks said so |
-| `sdk/cliproxy/auth/devyre_drain.go` | The refreshes in flight, by credential, and a shutdown's bounded wait for them (`DrainRefreshes`, `RefreshDrainWait`) |
+| `sdk/cliproxy/auth/devyre_drain.go` | The refreshes in flight, by credential, and a shutdown's bounded wait for them (`DrainRefreshes`, `RefreshDrainWait`); before a planned stop, no refresh starts and the wait is a refresh's own limit (`PlanStop`, `PlannedRefreshDrainWait`, `DrainWait`) |
 | `sdk/cliproxy/auth/devyre_drain_test.go` | A shutdown waits for a loop refresh on the wire and saves its answer; the wait is bounded and names what it leaves |
 | `sdk/cliproxy/auth/devyre_refresh_spread.go` | Each credential's stable offset into its provider's lead (`refreshSpread`, `spreadLead`) |
 | `sdk/cliproxy/auth/devyre_refresh_spread_test.go` | Seven accounts refreshed in one second come due apart, each within the first half of its lead, stably; the offset stays under half the lead |
@@ -988,6 +988,17 @@ the only ones left. So:
   Before, a shutdown cancelled the refresh loop and returned in microseconds with a refresh on the
   wire, and the process exited before its answer was saved. One still in flight after the wait is
   named in the log as abandoned (its token spent only if its request reached the provider).
+- Before a planned stop (the lifeline's `shutdown planned`: an update's restart, a quit) no refresh
+  starts from that line on, the refresh loop's and a request's alike (`coreauth.PlanStop`; a
+  refresh asked for then fails as `ErrStopping`, never sent, `tokenrefresh.ErrNotSent`), and the
+  shutdown waits for those in flight up to their own limit (`PlannedRefreshDrainWait`: a refresh's
+  30 s and a second for its save; `DrainWait`). Its lock file says until when it drains
+  (`draining_until`, `Lock.Draining`), and a router started meanwhile waits for it that long and a
+  poll more, past its own 15 s, then gives up on one that still holds the folder. Anvil's
+  supervisor leaves such a router to finish after its own stop (it is detached: its server's exit
+  does not end it). An unplanned stop (the plain `shutdown` line, stdin's end, a supervisor's
+  restart of a router that stalled) keeps the 2 s. Round 15 of Anvil's convenience audit, A/B's F6:
+  a restart for an update gave a slow refresh the 2 s, and cut it on the wire.
 - A save that fails is tried again, after 1 s doubling to a minute, until one lands, which the log
   says; the service tries every one still unsaved once more as it stops. Before, a failed save
   was one warning, and the file kept the spent refresh token until its next write, four hours later
@@ -1496,7 +1507,7 @@ Passwordless: the Docker gateway is inside `server.trusted-proxies`; `allowed-ho
 
 Upstream stops a server started with `-password` 10 seconds after the last authenticated `GET /keep-alive`, so the process that started it has to ping it every few seconds, and loses it after a 10-second stall of its own. With `-lifeline-stdin` that process holds the server's stdin instead:
 
-- The server shuts down gracefully, as on SIGTERM, when stdin reaches EOF (the supervisor closed it, or exited and the OS closed it) or reads the line `shutdown`. Surrounding whitespace and a trailing CR are ignored; other lines are ignored with a warning. On Windows, where a parent cannot send a console child a signal, this is the graceful way to stop it.
+- The server shuts down gracefully, as on SIGTERM, when stdin reaches EOF (the supervisor closed it, or exited and the OS closed it) or reads the line `shutdown`, or `shutdown planned` for a planned stop, which starts no refresh more and waits for those in flight up to their own limit ([No refresh is lost](#no-refresh-is-lost)). Surrounding whitespace and a trailing CR are ignored; other lines are ignored with a warning. On Windows, where a parent cannot send a console child a signal, this is the graceful way to stop it.
 - **The listening line.** The moment its API listener is bound, before it accepts a connection, the server prints `lifeline: listening on <address>` on stdout (`127.0.0.1:8317`); when it cannot bind, `lifeline: cannot listen on <address>: <error>`, and it exits. Only this process writes to the pipe its supervisor reads, so a supervisor that waits for the line never sends anything to a port another program took first, and needs neither polling nor `/healthz`.
 - `/keep-alive` has no idle limit. It answers 200 to the local password and 401 to anything else, as upstream. It also answers a challenge, the header `X-CPA-Lifeline-Challenge: <22 to 128 base64url characters>` with no credential, with `{"status":"ok","proof":"<proof>"}`: base64url (unpadded) HMAC-SHA256 keyed by the local password over `cpa-lifeline-proof/v1`, the server address the request reached (`127.0.0.1:8317`, `[::1]:8317`) and the challenge, one per line. A supervisor that compares it with its own computation, in constant time, knows the process on the port holds the password it handed over, without ever sending it: another program on the port, which answers 200 to anything, has no proof, and a proof from a server on another port names that port. Challenges are answered only on loopback (403 otherwise), never to a request that carries `Origin` (403), and with `Cache-Control: no-store`. `internal/api.LifelineProof` computes it.
 - Without `-password` there is no `/keep-alive`, as upstream.

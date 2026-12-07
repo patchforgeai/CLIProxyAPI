@@ -19,6 +19,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 type failingReader struct{}
@@ -127,6 +128,8 @@ func TestWatchLifeline(t *testing.T) {
 		{name: "an over-long line never matches", input: strings.NewReader(long + "\n"), want: "stdin closed"},
 		{name: "an over-long line, then shutdown", input: strings.NewReader(long + "\nshutdown\n"), want: "shutdown requested"},
 		{name: "read error", input: failingReader{}, want: "stdin failed: broken pipe"},
+		{name: "planned shutdown line", input: strings.NewReader("shutdown planned\n"), want: lifelinePlannedReason},
+		{name: "planned, padded, CRLF", input: strings.NewReader(" shutdown planned \r\n"), want: lifelinePlannedReason},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -177,6 +180,29 @@ func TestDevyreWithLifelineEndsTheContextOnEOF(t *testing.T) {
 	case <-ctx.Done():
 	case <-time.After(10 * time.Second):
 		t.Fatal("closing stdin did not end the context")
+	}
+}
+
+// Round 15 of Anvil's convenience audit, A/B's F6: the planned shutdown line tells the service its
+// stop is planned before the context ends; the plain line and stdin's end do not.
+func TestDevyreWithLifelinePlansTheStopOnItsLine(t *testing.T) {
+	planned := 0
+	planStop = func() { planned++ }
+	t.Cleanup(func() { planStop = coreauth.PlanStop })
+	for _, tt := range []struct {
+		line string
+		want int
+	}{{"shutdown planned\n", 1}, {"shutdown\n", 0}, {"", 0}} {
+		planned = 0
+		ctx, _ := devyreWithLifeline(context.Background(), cliproxy.NewBuilder(), strings.NewReader(tt.line), "")
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Second):
+			t.Fatalf("%q did not end the context", tt.line)
+		}
+		if planned != tt.want {
+			t.Fatalf("%q planned the stop %d times, want %d", tt.line, planned, tt.want)
+		}
 	}
 }
 

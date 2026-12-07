@@ -581,7 +581,9 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		return nil, errors.New("auth id is empty")
 	}
 
-	m.devyre.refreshes.begin(id) // devyre: a shutdown waits for it (devyre_drain.go)
+	if !m.devyre.refreshes.begin(id) { // devyre: a shutdown waits for it (devyre_drain.go)
+		return nil, ErrStopping
+	}
 	defer m.devyre.refreshes.end(id)
 
 	lockValue, _ := m.refreshLocks.LoadOrStore(id, &authRefreshLock{})

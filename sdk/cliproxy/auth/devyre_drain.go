@@ -6,12 +6,21 @@ package auth
 // the wire (REPORT 3a, the probe), and the process exited before its answer was saved, which
 // leaves the spent refresh token on disk. Now Shutdown waits for them, a bounded while that the
 // supervisor's stop grace allows (Anvil's supervisor.ts, `stopGraceMs`).
+//
+// Before a planned stop (an update's restart, a quit: the lifeline's "shutdown planned" line) the
+// router starts no new refresh and waits for those in flight up to their own limit
+// (PlannedRefreshDrainWait), outliving its supervisor if it must: a refresh cut on the wire spends
+// its single-use refresh token for an answer nobody saves (round 15 of Anvil's convenience audit,
+// A/B's F6, where a restart for an update gave it the 2 s an unplanned stop gets).
 
 import (
+	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -21,6 +30,41 @@ import (
 // the server's own 5 s stop budget.
 const RefreshDrainWait = 2 * time.Second
 
+// PlannedRefreshDrainWait is how long a planned stop waits for the refreshes in flight: a refresh's
+// own bound (tokenrefresh's 30 s, its replays and waits included) and a second for the save of
+// what it got.
+const PlannedRefreshDrainWait = 31 * time.Second
+
+// ErrStopping is a refresh refused because a planned stop has begun (PlanStop): its refresh token
+// stays unspent for the router after this one. It was never sent (tokenrefresh.ErrNotSent), which
+// every caller reads as a refresh that said nothing of the sign-in.
+var ErrStopping = fmt.Errorf("the router is stopping, no refresh starts: %w", tokenrefresh.ErrNotSent)
+
+// devyrePlannedStop is set once the supervisor said the stop to come is planned (PlanStop): one
+// service runs in a process, and the lifeline is the process's.
+var devyrePlannedStop atomic.Bool
+
+// PlanStop says the stop to come is planned: from now on no refresh starts (ErrStopping), and the
+// shutdown waits PlannedRefreshDrainWait for those in flight (DrainWait).
+func PlanStop() {
+	if !devyrePlannedStop.Swap(true) {
+		log.Info("a planned stop: no refresh starts from now on, and those in flight are waited for")
+	}
+}
+
+// StopIsPlanned reports whether PlanStop was called.
+func StopIsPlanned() bool { return devyrePlannedStop.Load() }
+
+// DrainWait is how long the shutdown waits for the refreshes in flight: PlannedRefreshDrainWait
+// before a planned stop, RefreshDrainWait before any other (the supervisor's restart of a router
+// that stalled, its stdin's end: its supervisor may be gone, and kills it after 3 s).
+func DrainWait() time.Duration {
+	if StopIsPlanned() {
+		return PlannedRefreshDrainWait
+	}
+	return RefreshDrainWait
+}
+
 // devyreRefreshDrain counts the refreshes in flight, by credential.
 type devyreRefreshDrain struct {
 	mu       sync.Mutex
@@ -28,7 +72,11 @@ type devyreRefreshDrain struct {
 	idle     chan struct{}
 }
 
-func (d *devyreRefreshDrain) begin(id string) {
+// begin counts a refresh of id in flight; false, counting nothing, once a planned stop has begun.
+func (d *devyreRefreshDrain) begin(id string) bool {
+	if StopIsPlanned() {
+		return false
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.inFlight == nil {
@@ -38,6 +86,7 @@ func (d *devyreRefreshDrain) begin(id string) {
 		d.idle = make(chan struct{})
 	}
 	d.inFlight[id]++
+	return true
 }
 
 func (d *devyreRefreshDrain) end(id string) {
