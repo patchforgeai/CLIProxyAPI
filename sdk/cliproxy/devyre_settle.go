@@ -19,22 +19,39 @@ var authDirHoldWait = 15 * time.Second
 // acquireAuthDir holds an auth folder (tests stand in for it).
 var acquireAuthDir = authdir.Acquire
 
+// stopIsPlanned and drainWait read the stop to come (coreauth's; stand-ins in tests, as it is the
+// process's).
+var (
+	stopIsPlanned = coreauth.StopIsPlanned
+	drainWait     = coreauth.DrainWait
+)
+
 // devyreSettleCredentials makes sure, as the service stops, that what the refreshes got reaches
 // the token files (devyre/README.md, "No refresh is lost"): right after the refresh loop stops,
-// before the API server's stop (which waits for the requests streaming), it waits a bounded while
-// for the refreshes in flight (coreauth.DrainWait: their own limit before a planned stop, 2 s
-// before any other), then tries every save that has not landed once more. A restart would
-// otherwise load refresh tokens already spent. Before a planned stop the lock file says until when
-// it drains, which a router started meanwhile waits for (authdir.Acquire).
+// before the API server's stop, it waits a bounded while for the refreshes in flight
+// (coreauth.DrainWait: their own limit before a planned stop, 2 s before any other), then tries
+// every save that has not landed once more. A restart would otherwise load refresh tokens already
+// spent.
+//
+// Before a planned stop, where refreshes are in flight, the lock file says until when it waits for them
+// (which a router started meanwhile waits for, and its supervisor leaves it to), taken back once
+// they ended. With none in flight it says nothing: what is left of its stop is then waited for no
+// longer than any other's, and a router that hangs there is ended as before (round 15 of Anvil's
+// convenience audit, the review of A/B's F6).
 func (s *Service) devyreSettleCredentials() {
 	if s == nil || s.coreManager == nil {
 		return
 	}
-	wait := coreauth.DrainWait()
-	if coreauth.StopIsPlanned() && s.devyreAuthDir != nil {
+	wait := drainWait()
+	planned := stopIsPlanned()
+	said := planned && s.devyreAuthDir != nil && s.coreManager.RefreshesInFlight() > 0
+	if said {
 		s.devyreAuthDir.Draining(time.Now().Add(wait))
 	}
 	s.coreManager.DrainRefreshes(wait)
+	if said {
+		s.devyreAuthDir.Drained()
+	}
 	s.coreManager.FlushPendingSaves()
 }
 

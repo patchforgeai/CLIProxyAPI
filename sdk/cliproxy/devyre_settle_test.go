@@ -8,6 +8,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/authdir"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
 // devyre: a second router on the same auth folder (an old one still exiting) waits for it, and
@@ -52,5 +53,37 @@ func TestDevyreAFolderThatTakesNoLockRunsWithoutOne(t *testing.T) {
 	// Said for the person too, by the credentials listing (Anvil's round 5 audit, A4).
 	if !authdir.Unheld() {
 		t.Fatal("running without a hold is not said")
+	}
+}
+
+// Round 15 of Anvil's convenience audit, the review of A/B's F6: a planned stop said it drained
+// for 31 s whether or not a refresh was in flight, and its supervisor left a router that then hung
+// in a later step of its stop, holding the folder. It now says a drain only while refreshes are in
+// flight.
+func TestDevyreAPlannedStopSaysNoDrainWithNoRefreshInFlight(t *testing.T) {
+	planned, wait := stopIsPlanned, drainWait
+	stopIsPlanned = func() bool { return true }
+	drainWait = func() time.Duration { return coreauth.PlannedRefreshDrainWait }
+	t.Cleanup(func() { stopIsPlanned, drainWait = planned, wait })
+	cfg := &config.Config{AuthDir: t.TempDir()}
+	service := &Service{cfg: cfg, coreManager: coreauth.NewManager(nil, nil, nil)}
+	if err := service.devyreHoldAuthDir(); err != nil {
+		t.Fatal(err)
+	}
+	defer service.devyreReleaseAuthDir()
+	started := time.Now()
+	service.devyreSettleCredentials()
+	if took := time.Since(started); took > time.Second {
+		t.Fatalf("the stop waited %s with no refresh in flight", took)
+	}
+	if holder, named := authdir.ReadHolder(cfg.AuthDir); !named || holder.DrainingUntil != "" {
+		t.Fatalf("the holder = %+v (named %v), want it named and saying no drain", holder, named)
+	}
+}
+
+// The lock file's longest drain is the planned stop's.
+func TestDevyreTheLongestDrainIsThePlannedStops(t *testing.T) {
+	if authdir.LongestDrain != coreauth.PlannedRefreshDrainWait {
+		t.Fatalf("authdir.LongestDrain = %s, coreauth.PlannedRefreshDrainWait = %s: one drain", authdir.LongestDrain, coreauth.PlannedRefreshDrainWait)
 	}
 }

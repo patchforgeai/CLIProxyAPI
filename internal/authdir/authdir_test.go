@@ -122,6 +122,39 @@ func TestARouterStartedWhileAnotherDrainsWaitsForIt(t *testing.T) {
 	if waited := time.Since(started); waited < 200*time.Millisecond || waited > 2*time.Second {
 		t.Fatalf("gave up after %s, want the drain's end and a poll", waited)
 	}
+	// Round 15's review of F6: a drain said to end further ahead than any drain lasts (a clock set
+	// back since it was written) is waited for no longer than any other holder.
+	second.Draining(time.Now().Add(time.Hour))
+	gaveUp := make(chan error, 1)
+	started = time.Now()
+	go func() {
+		_, err := Acquire(dir, 50*time.Millisecond)
+		gaveUp <- err
+	}()
+	select {
+	case err := <-gaveUp:
+		if !errors.Is(err, ErrHeld) {
+			t.Fatalf("a hold beside a drain an hour ahead: %v, want ErrHeld", err)
+		}
+		if waited := time.Since(started); waited > 2*time.Second {
+			t.Fatalf("gave up after %s, want the wait alone", waited)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("still waiting after 5 s for a drain said to end in an hour")
+	}
+	// Drained, it is waited for as any holder is: the wait alone.
+	second.Draining(time.Now().Add(10 * time.Second))
+	second.Drained()
+	if holder, _ := ReadHolder(dir); holder.DrainingUntil != "" || holder.PID != os.Getpid() {
+		t.Fatalf("drained, the holder = %+v, want it named and draining no more", holder)
+	}
+	started = time.Now()
+	if _, err := Acquire(dir, 50*time.Millisecond); !errors.Is(err, ErrHeld) {
+		t.Fatalf("a hold beside a drained router: %v, want ErrHeld", err)
+	}
+	if waited := time.Since(started); waited > 2*time.Second {
+		t.Fatalf("gave up after %s beside a drained router, want the wait alone", waited)
+	}
 	if err := second.Release(); err != nil {
 		t.Fatal(err)
 	}

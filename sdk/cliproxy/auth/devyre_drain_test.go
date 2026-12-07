@@ -93,6 +93,9 @@ func TestDevyreAPlannedStopStartsNoRefreshAndWaitsForThoseInFlight(t *testing.T)
 		close(done)
 	}()
 	<-executor.started
+	if got := manager.RefreshesInFlight(); got != 1 {
+		t.Fatalf("refreshes in flight = %d, want 1", got)
+	}
 
 	PlanStop()
 	if DrainWait() != PlannedRefreshDrainWait || PlannedRefreshDrainWait <= 30*time.Second {
@@ -116,5 +119,8 @@ func TestDevyreAPlannedStopStartsNoRefreshAndWaitsForThoseInFlight(t *testing.T)
 	<-done
 	if got := savedRefreshToken(store, "claude-a.json"); got != "rotated-refresh" {
 		t.Fatalf("saved %q at the planned stop, want the rotated token", got)
+	}
+	if got := manager.RefreshesInFlight(); got != 0 {
+		t.Fatalf("refreshes in flight once it landed = %d, want 0", got)
 	}
 }

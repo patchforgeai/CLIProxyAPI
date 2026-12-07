@@ -992,13 +992,17 @@ the only ones left. So:
   starts from that line on, the refresh loop's and a request's alike (`coreauth.PlanStop`; a
   refresh asked for then fails as `ErrStopping`, never sent, `tokenrefresh.ErrNotSent`), and the
   shutdown waits for those in flight up to their own limit (`PlannedRefreshDrainWait`: a refresh's
-  30 s and a second for its save; `DrainWait`). Its lock file says until when it drains
-  (`draining_until`, `Lock.Draining`), and a router started meanwhile waits for it that long and a
-  poll more, past its own 15 s, then gives up on one that still holds the folder. Anvil's
-  supervisor leaves such a router to finish after its own stop (it is detached: its server's exit
-  does not end it). An unplanned stop (the plain `shutdown` line, stdin's end, a supervisor's
-  restart of a router that stalled) keeps the 2 s. Round 15 of Anvil's convenience audit, A/B's F6:
-  a restart for an update gave a slow refresh the 2 s, and cut it on the wire.
+  30 s and a second for its save; `DrainWait`). Where refreshes are in flight
+  (`RefreshesInFlight`), its lock file says until when it drains (`draining_until`,
+  `Lock.Draining`), taken back once they ended (`Lock.Drained`); with none it says nothing, and what
+  is left of its stop is waited for no longer than any other holder's. A router started meanwhile
+  waits for a drain that long and a poll more, past its own 15 s, then gives up on one that still
+  holds the folder; an end further ahead than the longest drain (`authdir.LongestDrain`, a clock set
+  back since) is not believed, so a stale holder never keeps a new router past its supervisor's
+  readiness limit. Anvil's supervisor leaves a router that says it drains to finish after its own
+  stop (it is detached: its server's exit does not end it), and ends one that says nothing. An unplanned stop (the plain `shutdown` line, stdin's end, a supervisor's restart of a router
+  that stalled) keeps the 2 s. Round 15 of Anvil's convenience audit, A/B's F6 and its review: a
+  restart for an update gave a slow refresh the 2 s, and cut it on the wire.
 - A save that fails is tried again, after 1 s doubling to a minute, until one lands, which the log
   says; the service tries every one still unsaved once more as it stops. Before, a failed save
   was one warning, and the file kept the spent refresh token until its next write, four hours later

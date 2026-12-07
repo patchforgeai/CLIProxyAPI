@@ -103,6 +103,19 @@ func (d *devyreRefreshDrain) end(id string) {
 	}
 }
 
+// RefreshesInFlight is how many credentials have a refresh in flight now. Once a planned stop has
+// begun (PlanStop) none starts, so it only goes down: what the shutdown reads of it before its
+// drain says whether there is anything to wait for (devyre_settle.go).
+func (m *Manager) RefreshesInFlight() int {
+	if m == nil {
+		return 0
+	}
+	d := &m.devyre.refreshes
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.inFlight)
+}
+
 // DrainRefreshes waits up to wait for the refreshes in flight to land, and returns the
 // credentials of those still in flight after it, which a shutdown then abandons.
 func (m *Manager) DrainRefreshes(wait time.Duration) []string {

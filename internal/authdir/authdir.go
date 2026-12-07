@@ -32,6 +32,15 @@ const FileName = ".router.lock"
 // pollEvery is how often a wait for the folder tries again.
 const pollEvery = 100 * time.Millisecond
 
+// LongestDrain is the longest a router waits for its refreshes in flight before a planned stop
+// (coreauth.PlannedRefreshDrainWait, which a test holds equal to it). A record that says a drain
+// ends further ahead than this and a poll was not written by this clock (one set back since, or a
+// record not to be believed), and is waited for no longer than any other holder: waiting for it
+// would keep each router started after it past its supervisor's readiness limit (Anvil's 30 s),
+// ended as not ready, never failing on the hold that would end the stale holder (round 15 of
+// Anvil's convenience audit, the review of A/B's F6).
+const LongestDrain = 31 * time.Second
+
 // tryLockHook, when set (tests), stands in for tryLock.
 var tryLockHook func(*os.File) (bool, error)
 
@@ -88,6 +97,16 @@ func (h Holder) drainingUntil() (time.Time, bool) {
 	}
 	until, err := time.Parse(time.RFC3339, h.DrainingUntil)
 	return until, err == nil
+}
+
+// believedDrain is the end of the holder's drain as of now: false where it says none, and where
+// it says one further ahead than LongestDrain and a poll.
+func (h Holder) believedDrain(now time.Time) (time.Time, bool) {
+	until, draining := h.drainingUntil()
+	if !draining || until.After(now.Add(LongestDrain+pollEvery)) {
+		return time.Time{}, false
+	}
+	return until, true
 }
 
 // holderOffset is where the holder's record starts in the lock file.
@@ -174,8 +193,9 @@ func Acquire(dir string, wait time.Duration) (*Lock, error) {
 		if !time.Now().Before(deadline) {
 			holder, named := ReadHolder(dir)
 			// One draining its refreshes before a planned stop is waited for until the end it says
-			// and a poll more, however long the wait was: ended then, it is gone or stale.
-			if until, draining := holder.drainingUntil(); named && draining && until.Add(pollEvery).After(deadline) {
+			// and a poll more, however long the wait was: ended then, it is gone or stale. An end
+			// further ahead than any drain lasts is not believed (LongestDrain).
+			if until, draining := holder.believedDrain(time.Now()); named && draining && until.Add(pollEvery).After(deadline) {
 				deadline = until.Add(pollEvery)
 				time.Sleep(pollEvery)
 				continue
@@ -191,12 +211,25 @@ func Acquire(dir string, wait time.Duration) (*Lock, error) {
 }
 
 // Draining says in the lock file until when this router waits for its refreshes in flight before
-// a planned stop, which a router started meanwhile waits for (Acquire).
+// a planned stop, which a router started meanwhile waits for (Acquire), and its supervisor leaves
+// it to finish (Anvil's supervisor.ts, `leaveDraining`). Said only while refreshes are in flight:
+// Drained takes it back once they ended.
 func (l *Lock) Draining(until time.Time) {
 	if l == nil || l.file == nil {
 		return
 	}
 	l.holder.DrainingUntil = until.UTC().Format(time.RFC3339Nano)
+	writeHolder(l.file, l.holder)
+}
+
+// Drained says in the lock file that this router waits for no refresh any more: what is left of
+// its stop is waited for no longer than any other holder's, and its supervisor ends it where it
+// hangs there.
+func (l *Lock) Drained() {
+	if l == nil || l.file == nil || l.holder.DrainingUntil == "" {
+		return
+	}
+	l.holder.DrainingUntil = ""
 	writeHolder(l.file, l.holder)
 }
 
