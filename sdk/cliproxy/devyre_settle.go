@@ -33,7 +33,9 @@ var (
 // every save that has not landed once more. A restart would otherwise load refresh tokens already
 // spent.
 //
-// Before a planned stop, where refreshes are in flight, the lock file says until when it waits for them
+// Before a planned stop it first lets go of its port (the connections open kept, the requests on
+// them going on), so a server started meanwhile takes the port it had rather than moving to
+// another; and where refreshes are in flight, the lock file says until when it waits for them
 // (which a router started meanwhile waits for, and its supervisor leaves it to), taken back once
 // they ended. With none in flight it says nothing: what is left of its stop is then waited for no
 // longer than any other's, and a router that hangs there is ended as before (round 15 of Anvil's
@@ -44,6 +46,9 @@ func (s *Service) devyreSettleCredentials() {
 	}
 	wait := drainWait()
 	planned := stopIsPlanned()
+	if planned && s.server != nil {
+		s.server.DevyreCloseListeners()
+	}
 	said := planned && s.devyreAuthDir != nil && s.coreManager.RefreshesInFlight() > 0
 	if said {
 		s.devyreAuthDir.Draining(time.Now().Add(wait))

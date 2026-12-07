@@ -992,7 +992,9 @@ the only ones left. So:
   starts from that line on, the refresh loop's and a request's alike (`coreauth.PlanStop`; a
   refresh asked for then fails as `ErrStopping`, never sent, `tokenrefresh.ErrNotSent`), and the
   shutdown waits for those in flight up to their own limit (`PlannedRefreshDrainWait`: a refresh's
-  30 s and a second for its save; `DrainWait`). Where refreshes are in flight
+  30 s and a second for its save; `DrainWait`). It lets go of its port first (`DevyreCloseListeners`:
+  the connections open kept, the requests on them going on), so a server started meanwhile takes
+  the port it had rather than moving to another. Where refreshes are in flight
   (`RefreshesInFlight`), its lock file says until when it drains (`draining_until`,
   `Lock.Draining`), taken back once they ended (`Lock.Drained`); with none it says nothing, and what
   is left of its stop is waited for no longer than any other holder's. A router started meanwhile
