@@ -1,7 +1,7 @@
-// Package standin sends what a router built for tests asks of a provider's hosts to a stand-in on
-// this computer instead (devyre/README.md, "A build for tests"): Anvil's seam tests run the router
-// against a fake token endpoint and a fake API, and nothing reaches a real host. Only a build made
-// with the devyre_standins tag uses one (cmd/server/devyre_stand_ins.go, built by Anvil's
+// Package standin sends what a router built for tests asks of another computer to a stand-in on
+// this one instead (devyre/README.md, "A build for tests"): Anvil's seam tests run the router
+// against a fake token endpoint and a fake API. Only a build made with the devyre_standins tag
+// uses one (cmd/server/devyre_stand_ins.go, built by Anvil's
 // `scripts/build-router.ts --stand-ins`, never shipped); in every other build Transport hands back
 // the transport it is given, and nothing changes.
 package standin

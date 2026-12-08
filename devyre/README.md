@@ -70,7 +70,8 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `cmd/server/devyre_auth_seal.go` | Registers `-auth-files-key-stdin`, makes the key line the auth files' key, and seals the plaintext auth files at start (`devyreSealAuthDir`), refusing the key with a git, object or Postgres store |
 | `cmd/server/devyre_auth_seal_test.go` | The flag is a boolean listed alone in the help and never takes the next argument as a value; the start seals the plaintext files only with a key and the file store |
 | `cmd/server/devyre_lifeline.go` | Registers `-lifeline-stdin` and `-password-stdin`, and reads the password line for `main` |
-| `cmd/server/devyre_stand_ins.go` | The `devyre_standins` build for tests alone: resolves no name, takes no proxy from the environment, runs on the embedded model catalogs and sends what it asks of a provider's hosts to the stand-in its writable folder names. See [A build for tests](#a-build-for-tests) |
+| `cmd/server/devyre_stand_ins.go` | The `devyre_standins` build for tests alone: sends what the default transport and the hooked clients ask of another computer to the stand-in its writable folder names, resolves no name through DNS, takes no proxy from the environment and runs on the embedded model catalogs. See [A build for tests](#a-build-for-tests) |
+| `cmd/server/devyre_stand_ins_test.go` | Under the tag: a request through the default transport reaches the stand-in, and no name resolves through DNS while `localhost` does |
 | `internal/standin/standin.go` | `Transport`: the transport given, unchanged, unless a build for tests called `Use`; then every request to another host goes to the stand-in plainly, its path, query and headers kept, the host it was meant for in `X-Devyre-Stand-In-Host`. `ReadOrigin` takes the origin from `devyre-stand-in` in the writable folder, on this computer only |
 | `internal/standin/standin_test.go` | Unchanged without a stand-in; with one, a provider's request reaches it whole and one to this computer goes as it was; an origin on another host, or none, sends nothing |
 | `cmd/server/devyre_lifeline_test.go` | Both flags are booleans listed in the help output, argv scanning never takes the next argument as a value, and `-password-stdin` never goes with `-password` |
@@ -1706,11 +1707,13 @@ The server answers `/management.html` from a copy of the panel built into the bi
 
 ## A build for tests
 
-`go build -tags devyre_nopanel,devyre_standins ./cmd/server` makes a router that reaches no real host, for Anvil's seam tests, which run it as its app runs the shipped one (Anvil's `scripts/build-router.ts --stand-ins`; its carry test, `apps/server/src/router/carry.server.test.ts`, carries a long-lived token between three computers this way). It is never shipped: only that tag compiles `cmd/server/devyre_stand_ins.go`, which as the server starts:
+`go build -tags devyre_nopanel,devyre_standins ./cmd/server` makes a router for Anvil's seam tests, which run it as the app runs the shipped one (Anvil's `scripts/build-router.ts --stand-ins`; its carry test, `apps/server/src/router/carry.server.test.ts`, carries a long-lived token between three computers this way). It is never shipped: only that tag compiles `cmd/server/devyre_stand_ins.go`, which as the server starts:
 
-- resolves no name: `net.DefaultResolver` uses Go's own resolver with no DNS server it can reach, so only `/etc/hosts` answers, which is this computer;
-- drops the proxy variables from its environment, and adds `-local-model`, so the model catalogs are the embedded ones;
-- sends what `NewUtlsHTTPClient`, `NewAnthropicHttpClient` and the api-call ask of any other host to the stand-in whose origin, `http://127.0.0.1:<port>`, the test wrote to `devyre-stand-in` in the writable folder (`WRITABLE_PATH`): plainly, with the path, query, headers and body as they were, and the host it was meant for in `X-Devyre-Stand-In-Host` (`internal/standin`). With no such file, or one naming another host, nothing is sent.
+- sends every request through `http.DefaultTransport`, `NewUtlsHTTPClient`, `NewAnthropicHttpClient` and the api-call to the stand-in whose origin, `http://127.0.0.1:<port>`, the test wrote to `devyre-stand-in` in the writable folder (`WRITABLE_PATH`), whatever host it names (one to this computer excepted): plainly, with the path, query, headers and body as they were, and the host it was meant for in `X-Devyre-Stand-In-Host` (`internal/standin`). With no such file, or one naming another computer, none of them is sent;
+- resolves no name through DNS: `net.DefaultResolver` uses Go's own resolver with no server it can dial, so only the hosts file answers;
+- drops the proxy variables from its environment, and adds `-local-model`, so the model catalogs are the embedded ones.
+
+What that leaves: a client that builds its own transport (none on the paths the carry test takes), asked for a numeric address or for a name the hosts file maps to another computer, would still reach it.
 
 In every other build `standin.Transport` hands back the transport it is given.
 
@@ -1743,7 +1746,7 @@ go test ./internal/api/ -run 'T3Hub|QuotaReadings|RoutingFocus|TailnetAuth|Devyr
 go test ./internal/cmd/ -run 'Lifeline|PasswordLine|ReportListen|TakenPort|KeyLine'
 go test ./cmd/server/ -run 'LifelineStdin|PasswordStdin|AuthFilesKeyStdin|DevyreSealAuthDir'
 go test ./internal/standin/
-go vet -tags devyre_nopanel,devyre_standins ./cmd/server/
+go test -tags devyre_nopanel,devyre_standins ./cmd/server/ -run TheBuildForTests
 go test ./internal/authseal/
 go test ./internal/auth/tokenrefresh/ ./internal/auth/claude/ ./internal/auth/codex/ -run "Refresh|Answers|Request|Transport|Unreadable|429|RetryAfter|Answer|OneRefresh|Longer|Devyre"
 go test ./sdk/cliproxy/auth/ ./internal/api/handlers/management/ -run "DevyreA|DevyreTheV8|DevyreClaudes|DevyreEvery|DevyreANew|InvalidGrant|DevyreTheRotated|DevyreWhatAnother"
