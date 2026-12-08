@@ -633,7 +633,11 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if ends, ok := base.AccessTokenExpirationTime(); ok && !ends.IsZero() {
 		ctx = tokenrefresh.WithAccessEnds(ctx, ends)
 	}
-	m.journalBegin(base) // devyre: its answer is journaled until it lands (devyre_refresh_journal.go)
+	// devyre: its answer is journaled until it lands, and one that cannot be journaled is not sent
+	// while its access token has time (devyre_refresh_journal.go).
+	if held, errHeld := m.journalBeforeSend(base, time.Now()); held {
+		return nil, errHeld
+	}
 	updated, err := exec.Refresh(ctx, base.Clone())
 	// devyre: a refresh given up before it was sent says nothing of the sign-in.
 	if err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, tokenrefresh.ErrNotSent)) {

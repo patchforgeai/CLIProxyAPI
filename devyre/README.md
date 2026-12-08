@@ -220,7 +220,8 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/auth/devyre_terms_try.go` | At a terms hold's end the router asks itself whether the account's terms were accepted (`devyreTryTerms`), one request through its executor, marked as any request's |
 | `sdk/cliproxy/auth/devyre_carry.go` | A carried long-lived token's name among the computers (`LongLivedMadeAt`, `CarriedIn`), and what another computer found of it told the manager (`DevyreEndCarried`, `DevyreHoldTermsFrom`) |
 | `sdk/cliproxy/auth/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token: `LongLived`, a Claude credential that `SetupTokenMarked` (its mark, `setup_token`, or a scope without the profile; the executor's reading too), `keepsSignIn` (its 401 a passing refusal), `longLivedEnd` (ended past its end), and the API's words that end it (`devyreLongLivedRefusal`, `devyreEndLongLivedSignIn`) |
-| `sdk/cliproxy/auth/devyre_refresh_journal.go` | The journal of the refreshes whose answer has not reached the token file (`.devyre-refreshes`, `SetRefreshJournal`, sealed with the auth files): what an ended sign-in's `cause` `answer_lost` is told by, and the answers whose save never landed, put back at the next start |
+| `sdk/cliproxy/auth/devyre_refresh_journal.go` | The journal of the refreshes whose answer has not reached the token file (`.devyre-refreshes`, `SetRefreshJournal`, sealed with the auth files): what an ended sign-in's `cause` `answer_lost` is told by, and the answers whose save never landed, put back at the next start; a refresh whose entry cannot be written held while its access token has time, listed as a save that keeps failing, sent unjournaled at its last moment (`journalBeforeSend`) |
+| `sdk/cliproxy/auth/devyre_refresh_journal_hold_test.go` | A refresh due on a full disk not sent, listed with the full disk, tried again a second on doubling, sent once the journal can be written; its tries never past its last moment, where it goes unjournaled and the log says so, as with an access token run out; held, no answer that spends a read's renewal (round 16 of Anvil's convenience audit, A3) |
 | `sdk/cliproxy/auth/devyre_sign_in_test.go` | A refresh keeps the earlier end and learns none it had not kept; a new sign-in takes nothing of the old one's end |
 | `internal/logging/devyre_redact.go`, `devyre_redact_test.go` | The log's redaction ("The log names no address"): `NameCredential`, `CredentialGone`, `Redact`, `AddressesIn`; tested for each form of a name (a Windows path quoted and with forward slashes, a lower-cased ID, URL-escaped), a shared address naming neither, a credential gone keeping its label until 256 others went, a bare word, a short name and a module's version left as they are |
 | `internal/logging/devyre_sent_with.go` | Which token the last upstream request of a client request carried: `NoteSentWith`, `TakeSentWith`, kept in its response holder (`requestmeta.go` has the field) |
@@ -910,6 +911,21 @@ again until it lands; the refresh it answered is then no lost answer. A file tha
 own tokens, or another sign-in's, keeps them, and the answer goes. Answers are kept only while the
 auth files are sealed: the journal is then sealed as they are (`authseal.WriteFile`, its name bound
 in); a router without a key keeps digests alone, as before.
+
+A refresh whose entry cannot be written (a full disk, a folder that may not be written) is not
+sent while its access token has time (`journalBeforeSend`; round 16 of Anvil's convenience audit,
+A3): before, `journalBegin` had no failure and the journal's write only warned, so on a full disk
+the single-use refresh token was spent with the new one in memory alone, and a crash lost the
+sign-in. The entry goes back as it was, the credential serves on (its sign-in as it was), and its
+refresh is tried again a second on, doubling to a minute (the journal written first each time),
+never past its last moment, two minutes before its access token ends (`tokenrefresh.LastTryLead`).
+Meanwhile the listing says why, as for a save that keeps failing (`sign_in.save_pending` with
+`disk_full`, `denied`, `locked` or `failed`: `PendingSaveOf`), which a supervising app shows on the
+account ("Can't save its sign-in: the disk is full"). At its last moment, or with no access token
+that runs (none known, or one run out), it goes unjournaled, said in the log (`step` `journal`): a
+crash before its answer is saved then loses the sign-in, where holding it on would leave the account
+out until the disk has room. Held, it says nothing of the sign-in (`ErrRefreshUnjournaled`, never
+sent, `tokenrefresh.ErrNotSent`).
 
 ### Refreshes spread out
 

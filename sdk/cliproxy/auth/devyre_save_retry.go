@@ -152,19 +152,25 @@ type PendingSave struct {
 
 // PendingSaveOf is the save of id that keeps failing, while it does (devyre/README.md, "No refresh
 // is lost"): the v8 listing's `sign_in.save_pending`, which a supervising app shows on the account
-// (round 9 of Anvil's convenience audit, A3's F6: it was said in the log alone).
+// (round 9 of Anvil's convenience audit, A3's F6: it was said in the log alone). A refresh held
+// because its journal entry cannot be written is one too (round 16, A3: journalBeforeSend): its
+// sign-in cannot be saved safely either.
 func (m *Manager) PendingSaveOf(id string) (PendingSave, bool) {
 	if m == nil {
 		return PendingSave{}, false
 	}
 	r := &m.devyre.saves
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	pending := r.pending[id]
-	if pending == nil {
-		return PendingSave{}, false
+	var save PendingSave
+	if pending != nil {
+		save = PendingSave{Since: pending.since, Tries: pending.failures, Reason: pending.reason}
 	}
-	return PendingSave{Since: pending.since, Tries: pending.failures, Reason: pending.reason}, true
+	r.mu.Unlock()
+	if pending == nil {
+		return m.journalHeldOf(id)
+	}
+	return save, true
 }
 
 // devyreNoteSave records how a save of auth went: a failure is tried again until one lands.

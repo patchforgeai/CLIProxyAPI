@@ -20,14 +20,24 @@ package auth
 // replace, and writes them. They are kept only while the router seals its auth files (authseal:
 // the journal is then sealed as they are, with its own name bound in); without a key the journal
 // holds digests alone, as before.
+//
+// A refresh whose entry cannot be written (a full disk) is not sent while its credential's access
+// token has time (round 16 of the audit, A3: on a full disk the single-use refresh token was spent
+// with the new one in memory alone, and a crash lost the sign-in): the journal is tried again, a
+// second doubling to a minute, the listing says why (PendingSaveOf, as for a save that keeps
+// failing), and the refresh goes unjournaled only at its last moment, LastTryLead before the access
+// token ends, said in the log (journalBeforeSend).
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"sync"
+	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/authseal"
 	log "github.com/sirupsen/logrus"
 )
@@ -76,7 +86,28 @@ type refreshJournal struct {
 	mu      sync.Mutex
 	path    string
 	entries map[string]journalEntry
+	// held are the credentials whose refresh waits for the journal to be written, by ID
+	// (journalBeforeSend).
+	held map[string]*journalHold
 }
+
+// journalHold is a credential's refresh held because its journal entry could not be written: since
+// when, how many tries, why the last failed (saveFailureReason) and when it is tried again.
+type journalHold struct {
+	since   time.Time
+	tries   int
+	reason  string
+	lastErr string
+	next    time.Time
+}
+
+// journalWriteFile writes the journal (authseal.WriteFile; tests make it fail).
+var journalWriteFile = authseal.WriteFile
+
+// ErrRefreshUnjournaled is a refresh not sent because its journal entry could not be written while
+// its access token had time (journalBeforeSend). It says nothing of the sign-in: the token is
+// unspent.
+var ErrRefreshUnjournaled = fmt.Errorf("the refresh journal cannot be written, no refresh is sent while the access token runs: %w", tokenrefresh.ErrNotSent)
 
 // SetRefreshJournal keeps the journal in dir (the auth folder), and reads what a router before
 // left in it: each refresh there is an answer that never landed, and each answer kept there whose
@@ -228,20 +259,134 @@ func (m *Manager) journalAnswered(base, updated *Auth) {
 	})
 }
 
-// journalBegin notes a refresh of auth about to be sent, before it is. An entry kept for another
-// refresh token than the one it is sent with is stale: that refresh's answer reached the file (the
-// router ended between the save and the entry's going), and nothing of it is lost (the attack on
-// round 4's fixes, J1).
-func (m *Manager) journalBegin(auth *Auth) {
-	m.journalChange(auth, func(entries map[string]journalEntry, index string) bool {
-		token := tokenDigest(authRefreshToken(auth))
-		entry := entries[index]
-		if entry.Token != token {
-			entry.Token, entry.Lost = token, false // an unsaved answer stays: the file is older
+// journalBegin notes a refresh of auth about to be sent, before it is, and returns the error of a
+// journal that could not be written, the entry as it was (the refresh is not sent:
+// journalBeforeSend). An entry kept for another refresh token than the one it is sent with is
+// stale: that refresh's answer reached the file (the router ended between the save and the
+// entry's going), and nothing of it is lost (the attack on round 4's fixes, J1).
+func (m *Manager) journalBegin(auth *Auth) error {
+	if m == nil || auth == nil {
+		return nil
+	}
+	j := &m.devyre.journal
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.path == "" || j.entries == nil {
+		return nil
+	}
+	index := auth.SignInIndex()
+	previous, had := j.entries[index]
+	entry := previous
+	if token := tokenDigest(authRefreshToken(auth)); entry.Token != token {
+		entry.Token, entry.Lost = token, false // an unsaved answer stays: the file is older
+	}
+	j.entries[index] = entry
+	if err := j.writeLocked(); err != nil {
+		if had {
+			j.entries[index] = previous
+		} else {
+			delete(j.entries, index)
 		}
-		entries[index] = entry
-		return true
-	})
+		return err
+	}
+	return nil
+}
+
+// journalBeforeSend journals a refresh of auth about to be sent (journalBegin) and reports whether
+// it is held, with the error the refresh returns. One whose entry cannot be written is not sent
+// while the access token has time: the credential is tried again a second on, doubling to a minute,
+// never past its last moment (LastTryLead before the access token ends), and listed with why the
+// journal cannot be written (PendingSaveOf: "Can't save its sign-in: the disk is full" in a
+// supervising app). At its last moment, or with no access token that runs (none known, or one run
+// out), it goes unjournaled, said in the log: a crash before its answer is saved loses the sign-in,
+// where holding it on would leave the account out until the disk has room.
+func (m *Manager) journalBeforeSend(auth *Auth, now time.Time) (bool, error) {
+	errJournal := m.journalBegin(auth)
+	if errJournal == nil {
+		m.endJournalHold(auth, "")
+		return false, nil
+	}
+	ends, ok := auth.AccessTokenExpirationTime()
+	last := ends.Add(-tokenrefresh.LastTryLead)
+	if !ok || ends.IsZero() || !last.After(now) {
+		m.endJournalHold(auth, errJournal.Error())
+		return false, nil
+	}
+	hold := m.noteJournalHold(auth, errJournal, now)
+	next := hold.next
+	if next.After(last) {
+		next = last
+	}
+	m.mu.Lock()
+	if current := m.auths[auth.ID]; current != nil && current.RegistrationEpoch == auth.RegistrationEpoch {
+		current.NextRefreshAfter = next
+		current.Generation++
+		current.UpdatedAt = now
+		if m.scheduler != nil {
+			m.scheduler.upsertAuth(current.Clone())
+		}
+	}
+	m.mu.Unlock()
+	m.queueRefreshReschedule(auth.ID)
+	if hold.tries <= 3 || hold.tries%10 == 0 {
+		fields := signInLogFields(auth)
+		fields["step"] = "journal"
+		fields["tries"] = hold.tries
+		fields["reason"] = hold.reason
+		log.WithFields(fields).Warnf("the refresh of %s is not sent: its journal entry could not be written (%v); tried again at %s, sent unjournaled at %s at the latest, before its access token ends", signInName(auth), errJournal, next.UTC().Format(time.RFC3339), last.UTC().Format(time.RFC3339))
+	}
+	return true, fmt.Errorf("%w: %w", ErrRefreshUnjournaled, errJournal)
+}
+
+// noteJournalHold notes auth's refresh held for err, the journal's write error, at now.
+func (m *Manager) noteJournalHold(auth *Auth, err error, now time.Time) journalHold {
+	j := &m.devyre.journal
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.held == nil {
+		j.held = make(map[string]*journalHold)
+	}
+	hold := j.held[auth.ID]
+	if hold == nil {
+		hold = &journalHold{since: now}
+		j.held[auth.ID] = hold
+	}
+	hold.tries++
+	hold.reason = saveFailureReason(err)
+	hold.lastErr = err.Error()
+	hold.next = now.Add(min(saveRetryBase<<min(hold.tries-1, 6), saveRetryMax))
+	return *hold
+}
+
+// endJournalHold notes auth's refresh sent: journaled (unjournaled empty), or unjournaled at its
+// last moment, for why.
+func (m *Manager) endJournalHold(auth *Auth, unjournaled string) {
+	j := &m.devyre.journal
+	j.mu.Lock()
+	hold := j.held[auth.ID]
+	delete(j.held, auth.ID)
+	j.mu.Unlock()
+	fields := signInLogFields(auth)
+	fields["step"] = "journal"
+	switch {
+	case unjournaled != "":
+		log.WithFields(fields).Warnf("the refresh of %s is sent unjournaled: its access token has no time left to wait for the journal (%s); a crash before its answer is saved loses the sign-in", signInName(auth), unjournaled)
+	case hold != nil:
+		fields["tries"] = hold.tries + 1
+		log.WithFields(fields).Infof("the refresh of %s is journaled and sent, after %d tries over %s", signInName(auth), hold.tries, time.Since(hold.since).Round(time.Second))
+	}
+}
+
+// journalHeldOf is auth's refresh held for its journal, while it is (PendingSaveOf).
+func (m *Manager) journalHeldOf(id string) (PendingSave, bool) {
+	j := &m.devyre.journal
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	hold := j.held[id]
+	if hold == nil {
+		return PendingSave{}, false
+	}
+	return PendingSave{Since: hold.since, Tries: hold.tries, Reason: hold.reason}, true
 }
 
 // journalFailed notes a refresh of auth that failed in passing, or was never sent: an answer lost
@@ -328,7 +473,7 @@ func (m *Manager) journalChange(auth *Auth, change func(entries map[string]journ
 		return
 	}
 	if change(j.entries, auth.SignInIndex()) {
-		j.writeLocked()
+		j.writeOrWarnLocked()
 	}
 }
 
@@ -342,18 +487,23 @@ func (m *Manager) journalChangeIndex(index string, change func(entry journalEntr
 		return
 	}
 	putJournalEntry(j.entries, index, change(entry))
-	j.writeLocked()
+	j.writeOrWarnLocked()
 }
 
 // writeLocked writes the journal whole, sealed while the auth files are (authseal.WriteFile: a
 // temporary file synced, renamed over the old one, its folder synced), so a crash leaves the old
 // journal or the new one.
-func (j *refreshJournal) writeLocked() {
+func (j *refreshJournal) writeLocked() error {
 	data, err := json.Marshal(j.entries)
 	if err != nil {
-		return
+		return err
 	}
-	if err := authseal.WriteFile(j.path, data); err != nil {
+	return journalWriteFile(j.path, data)
+}
+
+// writeOrWarnLocked writes the journal (writeLocked), and says in the log when it could not.
+func (j *refreshJournal) writeOrWarnLocked() {
+	if err := j.writeLocked(); err != nil {
 		log.Warnf("could not write the refresh journal: %v", err)
 	}
 }

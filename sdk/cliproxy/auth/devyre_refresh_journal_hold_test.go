@@ -1,0 +1,151 @@
+package auth
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
+	log "github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
+)
+
+// devyre: round 16 of Anvil's convenience audit, A3: on a full disk a refresh was sent though its
+// journal entry could not be written, so the single-use refresh token was spent with the new one in
+// memory alone, and a crash lost the sign-in. While the access token has time, none is sent.
+
+// fullDisk makes every write of the journal fail as a full disk does, until the returned func
+// says the disk has room again.
+func fullDisk(t *testing.T) (room func()) {
+	t.Helper()
+	var mu sync.Mutex
+	full := true
+	original := journalWriteFile
+	journalWriteFile = func(path string, data []byte) error {
+		mu.Lock()
+		stillFull := full
+		mu.Unlock()
+		if stillFull {
+			return &os.PathError{Op: "write", Path: path, Err: syscall.ENOSPC}
+		}
+		return original(path, data)
+	}
+	t.Cleanup(func() { journalWriteFile = original })
+	return func() {
+		mu.Lock()
+		full = false
+		mu.Unlock()
+	}
+}
+
+// A refresh due while the journal cannot be written is not sent; the credential says why, as a
+// save that keeps failing does ("Can't save its sign-in: the disk is full" in a supervising app),
+// serves on, and is tried again a second on, doubling; once the journal can be written, the refresh
+// goes, and nothing is said any more.
+func TestDevyreARefreshThatCannotBeJournaledWaitsWhileItsAccessTokenRuns(t *testing.T) {
+	dir := t.TempDir()
+	room := fullDisk(t)
+	manager, executor, _, auth := signInTestManager(t, time.Hour)
+	manager.SetRefreshJournal(dir)
+
+	for try, wait := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second} {
+		before := time.Now()
+		manager.refreshAuth(context.Background(), auth.ID)
+		if calls := executor.calls.Load(); calls != 0 {
+			t.Fatalf("try %d: the refresh was sent %d times though its journal entry could not be written", try+1, calls)
+		}
+		pending, listed := manager.PendingSaveOf(auth.ID)
+		if !listed || pending.Reason != SaveDiskFull || pending.Tries != try+1 {
+			t.Fatalf("try %d: listed %t, %+v, want the full disk said, %d tries", try+1, listed, pending, try+1)
+		}
+		got := currentAuth(t, manager, auth.ID)
+		if next := got.NextRefreshAfter.Sub(before); next < wait-time.Second/2 || next > wait+time.Second {
+			t.Fatalf("try %d: tried again in %s, want %s", try+1, next, wait)
+		}
+		if status := SignInStatusOf(got); status.State != SignInFine || got.Unavailable {
+			t.Fatalf("try %d: sign-in %+v, unavailable %t: a refresh not sent changed the sign-in", try+1, status, got.Unavailable)
+		}
+		if authRefreshToken(got) != "old-refresh" {
+			t.Fatalf("try %d: the refresh token changed", try+1)
+		}
+	}
+	if entries := journalEntries(t, dir); len(entries) != 0 {
+		t.Fatalf("the journal holds %v though nothing was written", entries)
+	}
+
+	room()
+	manager.refreshAuth(context.Background(), auth.ID)
+	if calls := executor.calls.Load(); calls != 1 {
+		t.Fatalf("once the journal can be written the refresh was sent %d times, want once", calls)
+	}
+	if authRefreshToken(currentAuth(t, manager, auth.ID)) != "next-refresh" {
+		t.Fatal("the refresh's tokens were not kept")
+	}
+	if pending, listed := manager.PendingSaveOf(auth.ID); listed {
+		t.Fatalf("still listed after the refresh went: %+v", pending)
+	}
+	if entries := journalEntries(t, dir); len(entries) != 0 {
+		t.Fatalf("journal after the refresh landed = %v", entries)
+	}
+}
+
+// Held, its tries never pass its last moment, LastTryLead before its access token ends; there, or
+// with an access token run out already, it goes unjournaled, and the log says so.
+func TestDevyreARefreshThatCannotBeJournaledGoesAtItsLastMoment(t *testing.T) {
+	fullDisk(t)
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(make(log.LevelHooks)) })
+
+	// Half a minute before its last moment, its tries a minute apart: tried again then, nothing sent.
+	soon, soonExecutor, _, soonAuth := signInTestManager(t, tokenrefresh.LastTryLead+30*time.Second)
+	soon.SetRefreshJournal(t.TempDir())
+	soon.devyre.journal.held = map[string]*journalHold{soonAuth.ID: {since: time.Now(), tries: 9}}
+	soon.refreshAuth(context.Background(), soonAuth.ID)
+	got := currentAuth(t, soon, soonAuth.ID)
+	expiry, _ := got.AccessTokenExpirationTime()
+	if soonExecutor.calls.Load() != 0 || !got.NextRefreshAfter.Equal(expiry.Add(-tokenrefresh.LastTryLead)) {
+		t.Fatalf("held with its tries a minute apart: sent %d, next try %s, want its last moment %s", soonExecutor.calls.Load(), got.NextRefreshAfter, expiry.Add(-tokenrefresh.LastTryLead))
+	}
+
+	for name, left := range map[string]time.Duration{"at its last moment": 90 * time.Second, "run out": -time.Minute} {
+		hook.Reset()
+		manager, executor, _, auth := signInTestManager(t, left)
+		manager.SetRefreshJournal(t.TempDir())
+		manager.refreshAuth(context.Background(), auth.ID)
+		if calls := executor.calls.Load(); calls != 1 {
+			t.Fatalf("%s: sent %d times, want once, unjournaled", name, calls)
+		}
+		said := false
+		for _, entry := range hook.AllEntries() {
+			if entry.Level == log.WarnLevel && strings.Contains(entry.Message, "sent unjournaled") {
+				said = true
+			}
+		}
+		if !said {
+			t.Fatalf("%s: the log does not say the refresh went unjournaled", name)
+		}
+		if _, listed := manager.PendingSaveOf(auth.ID); listed {
+			t.Fatalf("%s: still listed as held after it went", name)
+		}
+	}
+}
+
+// A refresh held for its journal says nothing of the sign-in to whoever asked: no answer came, the
+// token is unspent (a read's renewal spends nothing on it).
+func TestDevyreARefreshHeldForItsJournalIsNoAnswer(t *testing.T) {
+	fullDisk(t)
+	manager, _, _, auth := signInTestManager(t, time.Hour)
+	manager.SetRefreshJournal(t.TempDir())
+	_, err := manager.refreshAuthForRequest(context.Background(), auth.ID, "")
+	if !errors.Is(err, ErrRefreshUnjournaled) || !errors.Is(err, tokenrefresh.ErrNotSent) || !errors.Is(err, syscall.ENOSPC) {
+		t.Fatalf("error = %v, want ErrRefreshUnjournaled, not sent, for a full disk", err)
+	}
+	if readRenewalAnswered(err) {
+		t.Fatal("a refresh held for its journal spent a read's renewal")
+	}
+}
