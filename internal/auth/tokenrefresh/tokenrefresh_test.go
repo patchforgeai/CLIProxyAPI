@@ -302,7 +302,10 @@ func TestA429HoldsTheProvidersNextRefreshes(t *testing.T) {
 }
 
 func TestRetryAfterIsReadAndBounded(t *testing.T) {
-	at := func(header http.Header) time.Duration { return retryAfter(&http.Response{Header: header}) }
+	at := func(header http.Header) time.Duration {
+		hold, _ := retryAfter(&http.Response{Header: header})
+		return hold
+	}
 	if got := at(http.Header{"Retry-After": []string{"1"}}); got != minHold {
 		t.Fatalf("1s = %s, want the floor %s", got, minHold)
 	}
@@ -384,8 +387,8 @@ func TestARetryAfterOfHalfAnHourHoldsTheProviderHalfAnHour(t *testing.T) {
 		return err
 	}
 	err := refresh("rt-1", limitedAnswer(http.Header{"Retry-After": []string{"1800"}}))
-	if failure, ok := AsFailure(err); !ok || failure.Kind != KindRateLimited || failure.Wait != 30*time.Minute {
-		t.Fatalf("the 429: %v, want rate limited for 30m", err)
+	if failure, ok := AsFailure(err); !ok || failure.Kind != KindRateLimited || failure.Wait != 30*time.Minute || !failure.Said {
+		t.Fatalf("the 429: %v, want rate limited for 30m, as it said", err)
 	}
 	if until := HeldUntil("claude"); !until.Equal(start.Add(30 * time.Minute)) {
 		t.Fatalf("held until %s, want %s", until, start.Add(30*time.Minute))
@@ -394,8 +397,10 @@ func TestARetryAfterOfHalfAnHourHoldsTheProviderHalfAnHour(t *testing.T) {
 		*clock = start.Add(at)
 		for _, token := range []string{"rt-1", "rt-2", "rt-3"} {
 			err := refresh(token, okAnswer)
-			if failure, ok := AsFailure(err); !ok || !failure.Held {
-				t.Fatalf("%s at +%s: %v, want held", token, at, err)
+			// Held as the provider said: until the end it named (round 17 of Anvil's convenience
+			// audit, A2's review).
+			if failure, ok := AsFailure(err); !ok || !failure.Held || !failure.Said || !clock.Add(failure.Wait).Equal(start.Add(30*time.Minute)) {
+				t.Fatalf("%s at +%s: %v, want held until the half hour it said", token, at, err)
 			}
 		}
 	}
@@ -409,6 +414,42 @@ func TestARetryAfterOfHalfAnHourHoldsTheProviderHalfAnHour(t *testing.T) {
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("the endpoint was asked %d times, want twice", got)
 	}
+}
+
+// Round 17 of Anvil's convenience audit, A2's review: a Retry-After past the hour the router holds
+// a provider at most is cut to that hour, and the hour is the router's, never said as the
+// provider's (a supervising app said "asked to wait until" an hour ahead of a 429 that asked for
+// two). One of the hour exactly is the provider's own.
+func TestARetryAfterPastTheHourIsCutAndNeverSaidAsTheProvidersTime(t *testing.T) {
+	for _, c := range []struct {
+		header http.Header
+		said   bool
+	}{
+		{http.Header{"Retry-After": []string{"7200"}}, false},
+		{http.Header{"Retry-After": []string{time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC).Format(http.TimeFormat)}}, false},
+		{http.Header{"Retry-After-Ms": []string{"5400000"}}, false},
+		{http.Header{"Retry-After": []string{"3600"}}, true},
+	} {
+		Reset()
+		start := time.Date(2026, 12, 8, 9, 0, 0, 0, time.UTC)
+		clock := clockAt(t, start)
+		var calls atomic.Int32
+		refresh := func(token string, answer func() *http.Response) error {
+			_, err := Refresh(context.Background(), Exchange{Provider: "claude", Account: token, RefreshToken: token, Send: limitedTo(&calls, answer)})
+			return err
+		}
+		failure, ok := AsFailure(refresh("rt-cut", limitedAnswer(c.header)))
+		if !ok || failure.Kind != KindRateLimited || failure.Wait != time.Hour || failure.Said != c.said {
+			t.Fatalf("%v: %+v, want rate limited for the hour, said %v", c.header, failure, c.said)
+		}
+		// And so is the hold it leaves on the provider's other refreshes.
+		*clock = start.Add(10 * time.Minute)
+		held, ok := AsFailure(refresh("rt-other", okAnswer))
+		if !ok || !held.Held || held.Said != c.said {
+			t.Fatalf("%v: the held refresh %+v, want held, said %v", c.header, held, c.said)
+		}
+	}
+	Reset()
 }
 
 // A 429 that says no Retry-After holds the provider a minute (5 s before round 16 of Anvil's
@@ -431,13 +472,18 @@ func TestA429WithoutRetryAfterHoldsAMinuteDoublingUntilARefreshWorks(t *testing.
 		if !ok || failure.Held || failure.Kind != KindRateLimited || failure.Wait != want {
 			t.Fatalf("429 %d: %v, want held for %s", i+1, err, want)
 		}
+		// The wait is the router's own: the provider named none (round 17 of Anvil's convenience
+		// audit, A2's review).
+		if failure.Said {
+			t.Fatalf("429 %d: its wait is said to be the provider's, which named none", i+1)
+		}
 		if until := HeldUntil("codex"); !until.Equal(clock.Add(want)) {
 			t.Fatalf("429 %d: held until %s, want %s", i+1, until, clock.Add(want))
 		}
 		// Within the hold nothing goes; once it ends, the next refresh asks again.
 		*clock = clock.Add(want - time.Second)
-		if err := refresh(okAnswer); err == nil {
-			t.Fatalf("429 %d: a refresh went out within the hold", i+1)
+		if failure, _ := AsFailure(refresh(okAnswer)); failure == nil || !failure.Held || failure.Said {
+			t.Fatalf("429 %d: a refresh within the hold: %+v, want held by a wait the provider did not name", i+1, failure)
 		}
 		*clock = clock.Add(2 * time.Second)
 	}

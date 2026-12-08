@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/tokenrefresh"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -150,4 +152,59 @@ func TestDevyreTheV8ListingSaysAnAPIRefusalIsRetried(t *testing.T) {
 		signIn["next_try_at"] == nil || signIn["since"] == nil || signIn["answer"] != "authentication_error: the token was refused" {
 		t.Fatalf("listed status %v, sign_in %#v; want retrying at its next try, since the refusal", entry["status_message"], signIn)
 	}
+}
+
+// limitedRefreshExecutor answers every refresh with a 429 of the token endpoint, its wait named by
+// a Retry-After (said) or not.
+type limitedRefreshExecutor struct {
+	refreshRecordExecutor
+	said bool
+}
+
+func (e *limitedRefreshExecutor) Refresh(context.Context, *coreauth.Auth) (*coreauth.Auth, error) {
+	e.refreshCnt.Add(1)
+	return nil, &tokenrefresh.Failure{Provider: e.provider, Kind: tokenrefresh.KindRateLimited, Status: http.StatusTooManyRequests, Wait: 30 * time.Minute, Said: e.said}
+}
+
+// A sign-in retrying on a 429 lists until when the provider asked to be left alone where its
+// Retry-After named it, and nothing of the kind where it named none: its next try is then the
+// router's own pause (round 17 of Anvil's convenience audit, A2's review: Anvil said "asked to wait
+// until 10:42" of a time the provider never gave).
+func TestDevyreTheV8ListingSaysUntilWhenTheProviderAskedToWait(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, said := range []bool{true, false} {
+		tokenrefresh.Reset()
+		manager := coreauth.NewManager(nil, nil, nil)
+		manager.RegisterExecutor(&limitedRefreshExecutor{refreshRecordExecutor: refreshRecordExecutor{provider: "claude"}, said: said})
+		h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, manager)
+		if _, err := manager.Register(context.Background(), &coreauth.Auth{
+			ID: "claude-e@example.com.json", FileName: "claude-e@example.com.json", Provider: "claude",
+			Status:     coreauth.StatusActive,
+			Attributes: map[string]string{"runtime_only": "true"},
+			Metadata: map[string]any{
+				"email": "e@example.com", "access_token": "not-a-real-token", "refresh_token": "not-a-real-refresh-token",
+				"expired": time.Now().Add(3 * time.Hour).Format(time.RFC3339),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		before := time.Now()
+		_, _ = manager.ForceRefreshAuth(context.Background(), "claude-e@example.com.json")
+		signIn, _ := devyreListCredentials(t, h, true)["sign_in"].(map[string]any)
+		if signIn["state"] != "retrying" || signIn["reason"] != "rate_limited" {
+			t.Fatalf("said %t: sign_in %#v, want retrying (rate_limited)", said, signIn)
+		}
+		asked, listed := signIn["asked_until"].(string)
+		if !said {
+			if listed {
+				t.Fatalf("a wait the provider never named is listed as asked until %s", asked)
+			}
+			continue
+		}
+		at, err := time.Parse(time.RFC3339, asked)
+		if want := before.Add(30 * time.Minute); err != nil || at.Before(want.Add(-2*time.Second)) || at.After(want.Add(2*time.Second)) {
+			t.Fatalf("asked_until = %q, want half an hour from %s", asked, before.UTC())
+		}
+	}
+	tokenrefresh.Reset()
 }

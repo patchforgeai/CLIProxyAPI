@@ -170,6 +170,13 @@ type Failure struct {
 	// Wait is how long the provider asked to be left alone: a 429's Retry-After, clamped, or the
 	// hold of one that said none (a minute, doubling with each further 429 of the provider).
 	Wait time.Duration
+	// Said is set when the provider named Wait itself: this 429's Retry-After, or, for a refresh
+	// an earlier 429 holds (Held), that one's. Unset, Wait is the router's own pause, and so is a
+	// Retry-After past the hour it holds a provider at most (maxHold): the provider named a later
+	// time than Wait ends at (round 17 of Anvil's convenience audit, A2's review).
+	Said bool
+	// cut: this 429's Retry-After asked for longer than maxHold, and Wait is the ceiling.
+	cut bool
 	// Held is set when no request went out because an earlier 429 still holds the provider.
 	Held bool
 	// Attempts is how many requests the refresh sent.
@@ -407,6 +414,8 @@ var (
 	flights = make(map[string]*flight)
 	mu      sync.Mutex
 	held    = make(map[string]time.Time)
+	// heldSaid says, for each provider's hold, whether its 429 named it (a Retry-After).
+	heldSaid = make(map[string]bool)
 	// strikes are the 429s of each provider since its last refresh that worked.
 	strikes = make(map[string]int)
 	slots   = make(map[string]chan struct{})
@@ -420,6 +429,7 @@ func Reset() {
 	mu.Lock()
 	defer mu.Unlock()
 	held = make(map[string]time.Time)
+	heldSaid = make(map[string]bool)
 	strikes = make(map[string]int)
 	slots = make(map[string]chan struct{})
 	flights = make(map[string]*flight)
@@ -436,13 +446,23 @@ func HeldUntil(provider string) time.Time {
 	return until
 }
 
-func hold(provider string, wait time.Duration) {
+// hold holds provider's refreshes for wait, which its 429 named (said) or not: a hold that ends
+// later than the one in place replaces it.
+func hold(provider string, wait time.Duration, said bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	until := now().Add(wait)
 	if until.After(held[provider]) {
 		held[provider] = until
+		heldSaid[provider] = said
 	}
+}
+
+// heldSaidOf reports whether provider's hold in place is one its 429 named.
+func heldSaidOf(provider string) bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return heldSaid[provider]
 }
 
 // rateLimitHold counts a 429 of provider and is how long it holds the provider: what its
@@ -499,6 +519,7 @@ func heldFailure(ctx context.Context, x Exchange) error {
 		Kind:     KindRateLimited,
 		Status:   http.StatusTooManyRequests,
 		Wait:     until.Sub(now()),
+		Said:     heldSaidOf(x.Provider),
 		Held:     true,
 	}
 }
@@ -612,8 +633,9 @@ func run(ctx context.Context, x Exchange) (*Answer, error) {
 		}
 		failure.Attempts = attempt
 		if failure.Kind == KindRateLimited {
+			failure.Said = failure.Wait > 0 && !failure.cut
 			failure.Wait = rateLimitHold(x.Provider, failure.Wait)
-			hold(x.Provider, failure.Wait)
+			hold(x.Provider, failure.Wait, failure.Said)
 		}
 		last = failure
 		log.WithFields(log.Fields{"provider": x.Provider, "auth_index": x.Account, "kind": failure.Kind}).
@@ -778,7 +800,7 @@ func answerFailure(x Exchange, resp *http.Response, body []byte) *Failure {
 		failure.Kind = KindBlocked
 	case status == http.StatusTooManyRequests:
 		failure.Kind = KindRateLimited
-		failure.Wait = retryAfter(resp)
+		failure.Wait, failure.cut = retryAfter(resp)
 	case authStatus && failure.Description == claudeOnHold:
 		failure.Kind = KindOnHold
 	case named && status < 500:
@@ -857,36 +879,37 @@ func Cut(text string, limit int) string {
 // retryAfter is the hold a 429 asks for: its Retry-After in seconds or as a date, else its
 // Retry-After-Ms, within minHold and maxHold; 0 where it says none, or a date already past
 // (rateLimitHold then holds the provider a minute, doubling with each further 429). A number too
-// large for a duration is the ceiling, never unsaid.
-func retryAfter(resp *http.Response) time.Duration {
+// large for a duration is the ceiling, never unsaid. cut: it asked for longer than maxHold, which
+// the hold is cut to.
+func retryAfter(resp *http.Response) (hold time.Duration, cut bool) {
 	if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
-		if hold, ok := holdOf(raw, time.Second); ok {
-			return hold
+		if hold, cut, ok := holdOf(raw, time.Second); ok {
+			return hold, cut
 		}
 		if when, err := http.ParseTime(raw); err == nil {
 			if wait := when.Sub(now()); wait > 0 {
-				return max(minHold, min(maxHold, wait))
+				return max(minHold, min(maxHold, wait)), wait > maxHold
 			}
-			return 0
+			return 0, false
 		}
 	}
 	if raw := strings.TrimSpace(resp.Header.Get("Retry-After-Ms")); raw != "" {
-		if hold, ok := holdOf(raw, time.Millisecond); ok {
-			return hold
+		if hold, cut, ok := holdOf(raw, time.Millisecond); ok {
+			return hold, cut
 		}
 	}
-	return 0
+	return 0, false
 }
 
-// holdOf reads raw, a number of units, as a hold within minHold and maxHold: false for no
-// number, or a negative one.
-func holdOf(raw string, unit time.Duration) (time.Duration, bool) {
+// holdOf reads raw, a number of units, as a hold within minHold and maxHold, and whether it was cut
+// to maxHold: false for no number, or a negative one.
+func holdOf(raw string, unit time.Duration) (hold time.Duration, cut bool, ok bool) {
 	count, err := strconv.ParseFloat(raw, 64)
 	if (err != nil && !errors.Is(err, strconv.ErrRange)) || math.IsNaN(count) || count < 0 {
-		return 0, false
+		return 0, false, false
 	}
-	if count >= float64(maxHold/unit) {
-		return maxHold, true
+	if ceiling := float64(maxHold / unit); count >= ceiling {
+		return maxHold, count > ceiling, true
 	}
-	return max(minHold, time.Duration(count*float64(unit))), true
+	return max(minHold, time.Duration(count*float64(unit))), false, true
 }

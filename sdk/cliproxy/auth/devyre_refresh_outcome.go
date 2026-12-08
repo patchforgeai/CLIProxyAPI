@@ -37,6 +37,8 @@ type refreshOutcome struct {
 	kind   tokenrefresh.Kind
 	answer string
 	wait   time.Duration
+	// said: the provider named wait itself, a 429's Retry-After (tokenrefresh.Failure.Said).
+	said bool
 	// status is the token endpoint's HTTP status; 0 where no answer came, or none is known.
 	status int
 	// words are the OAuth error the endpoint gave, what names a run of its refusals
@@ -53,6 +55,7 @@ func refreshOutcomeOf(err error) refreshOutcome {
 			kind:   failure.Kind,
 			answer: failure.Answer(),
 			wait:   failure.Wait,
+			said:   failure.Said,
 			status: failure.Status,
 			words:  refusalWords(failure),
 		}
@@ -67,7 +70,7 @@ func refreshOutcomeOf(err error) refreshOutcome {
 		if retryAfter := retryAfterFromError(err); retryAfter != nil {
 			wait = *retryAfter
 		}
-		return refreshOutcome{kind: tokenrefresh.KindRateLimited, answer: answer, wait: wait, status: status}
+		return refreshOutcome{kind: tokenrefresh.KindRateLimited, answer: answer, wait: wait, said: wait > 0, status: status}
 	default:
 		// Whether the request left is not known: it may have spent the token.
 		return refreshOutcome{kind: tokenrefresh.KindLost, answer: answer, status: status}
@@ -190,6 +193,14 @@ func applyRefreshFailure(current *Auth, err error, failedAccessToken string, now
 	}
 	current.RefreshFailures = failures
 	current.devyreSignIn = signInRetry{reason: outcome.kind, answer: outcome.answer, since: since, failures: failures}
+	if outcome.kind == tokenrefresh.KindRateLimited && outcome.said && outcome.wait > 0 {
+		// The provider named until when (a Retry-After), which the listing says as its own: the
+		// next try may come sooner (a last try before the access token ends) or later (an hour at
+		// most), and where it named none the next try is the router's own pause (round 17 of
+		// Anvil's convenience audit, A2's review: a supervising app said "asked to wait until" of
+		// a time the provider never gave).
+		current.devyreSignIn.askedUntil = now.Add(outcome.wait)
+	}
 	if noteRefreshRefusal(current, outcome, now) {
 		result.persist = current.Clone()
 	}

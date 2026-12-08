@@ -78,7 +78,10 @@ func devyreAddAccountIdentity(entry gin.H, auth *coreauth.Auth) {
 //     ended the sign-in), absent while it is fine, with `reason` (a tokenrefresh.Kind, or
 //     `unauthorized` for the API's refusal: coreauth.SignInListedStatusOf), `cause` where an ended
 //     sign-in's is known (`answer_lost`: its last refresh's answer never landed), `answer` (the
-//     provider's, in a few words) and `since`;
+//     provider's, in a few words) and `since`; `asked_until`, for one retrying on a 429
+//     (`reason` `rate_limited`), until when the provider asked to be left alone where its
+//     Retry-After named it (an hour at most), absent where it named none and `next_try_at` is the
+//     router's own pause (round 17 of Anvil's convenience audit, A2's review);
 //   - `refresh_refused`: the run of the token endpoint's refusals of its refreshes that said the
 //     same, each a 4xx it answered itself (an unknown 4xx, Claude's 401 without an invalid grant, a
 //     403 that is not Cloudflare's page; never a 408 or a 429): its first and latest refusals
@@ -212,6 +215,9 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 		}
 		if status.State != coreauth.SignInEnded && !status.NextTryAt.IsZero() {
 			signIn["next_try_at"] = status.NextTryAt.UTC()
+		}
+		if !status.AskedUntil.IsZero() {
+			signIn["asked_until"] = status.AskedUntil.UTC()
 		}
 	}
 	// Listed even with nothing to say: a supervising app then knows this router says it, and

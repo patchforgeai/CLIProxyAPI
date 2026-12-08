@@ -136,6 +136,10 @@ type SignInStatus struct {
 	Since time.Time
 	// NextTryAt is when a retrying sign-in is refreshed again.
 	NextTryAt time.Time
+	// AskedUntil is, for one retrying on a 429 (Reason tokenrefresh.KindRateLimited), until when
+	// the provider asked to be left alone where it named the time (a Retry-After, an hour at
+	// most); zero where it named none, and the next try is the router's own pause.
+	AskedUntil time.Time
 }
 
 // signInRetry is a credential's passing refresh failure, in memory (Auth.devyreSignIn).
@@ -144,6 +148,8 @@ type signInRetry struct {
 	answer   string
 	since    time.Time
 	failures int
+	// askedUntil: the provider named until when to wait, at a 429 (SignInStatus.AskedUntil).
+	askedUntil time.Time
 }
 
 func (r signInRetry) active() bool { return r.reason != "" }
@@ -166,7 +172,7 @@ func signInStatusAt(auth *Auth, now time.Time) SignInStatus {
 		return ended
 	}
 	if retry := auth.devyreSignIn; retry.active() {
-		return SignInStatus{State: SignInRetrying, Reason: retry.reason, Answer: retry.answer, Since: retry.since, NextTryAt: auth.NextRefreshAfter}
+		return SignInStatus{State: SignInRetrying, Reason: retry.reason, Answer: retry.answer, Since: retry.since, NextTryAt: auth.NextRefreshAfter, AskedUntil: retry.askedUntil}
 	}
 	return SignInStatus{}
 }
