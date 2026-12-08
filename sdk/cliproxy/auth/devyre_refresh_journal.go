@@ -403,8 +403,28 @@ func (m *Manager) endJournalHold(auth *Auth, why string, errJournal error) {
 	}
 }
 
-// dropJournalHold forgets the refresh of id held for its journal, if one is, and returns it: sent,
-// or a save of the credential landed (the disk has room: devyreNoteSave).
+// journalSavedBeside notes a save of id's token file that landed while its refresh is held for
+// the journal: the hold ends only if the journal writes now (the disk had room for the token file,
+// and has for the journal too). One whose journal still fails on its own (its file denied or
+// locked) stays, its since kept: a save that lands every few seconds would otherwise start it again
+// each time, and a supervising app, which says it after a minute, would never say it.
+func (m *Manager) journalSavedBeside(id string) {
+	j := &m.devyre.journal
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	hold := j.held[id]
+	if hold == nil || j.path == "" || j.entries == nil {
+		return
+	}
+	if err := j.writeLocked(); err != nil {
+		hold.reason, hold.lastErr = saveFailureReason(err), err.Error()
+		return
+	}
+	delete(j.held, id)
+}
+
+// dropJournalHold forgets the refresh of id held for its journal, if one is, and returns it: sent
+// (endJournalHold).
 func (m *Manager) dropJournalHold(id string) *journalHold {
 	j := &m.devyre.journal
 	j.mu.Lock()

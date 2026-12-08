@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,22 +25,29 @@ import (
 // says the disk has room again.
 func fullDisk(t *testing.T) (room func()) {
 	t.Helper()
+	return unwritableJournal(t, syscall.ENOSPC)
+}
+
+// unwritableJournal makes every write of the journal alone fail with errno (the token files' saves
+// go on), until the returned func lets it be written again.
+func unwritableJournal(t *testing.T, errno syscall.Errno) (writable func()) {
+	t.Helper()
 	var mu sync.Mutex
-	full := true
+	failing := true
 	original := journalWriteFile
 	journalWriteFile = func(path string, data []byte) error {
 		mu.Lock()
-		stillFull := full
+		stillFailing := failing
 		mu.Unlock()
-		if stillFull {
-			return &os.PathError{Op: "write", Path: path, Err: syscall.ENOSPC}
+		if stillFailing {
+			return &os.PathError{Op: "write", Path: path, Err: errno}
 		}
 		return original(path, data)
 	}
 	t.Cleanup(func() { journalWriteFile = original })
 	return func() {
 		mu.Lock()
-		full = false
+		failing = false
 		mu.Unlock()
 	}
 }
@@ -188,10 +196,9 @@ func TestDevyreARequestsRefusedAccessTokenIsRefreshedUnjournaledOnAFullDisk(t *t
 }
 
 // The review's nit: "Can't save its sign-in" stays only while the refresh is held for its journal.
-// A save of the credential that lands (the disk has room) ends it at once, and so does a new
-// sign-in in its place, or its removal, not only its next refresh.
+// A save of the credential that lands once the journal can be written again ends it at once, and
+// so does a new sign-in in its place, or its removal, not only its next refresh.
 func TestDevyreAHeldRefreshIsSaidNoMoreOnceASaveLandsOrItsCredentialChanges(t *testing.T) {
-	fullDisk(t)
 	held := func(t *testing.T) (*Manager, *Auth) {
 		manager, _, _, auth := signInTestManager(t, time.Hour)
 		manager.SetRefreshJournal(t.TempDir())
@@ -202,14 +209,19 @@ func TestDevyreAHeldRefreshIsSaidNoMoreOnceASaveLandsOrItsCredentialChanges(t *t
 		return manager, currentAuth(t, manager, auth.ID)
 	}
 
-	t.Run("a save lands", func(t *testing.T) {
+	t.Run("a save lands once the journal can be written", func(t *testing.T) {
+		room := fullDisk(t)
 		manager, auth := held(t)
+		room()
 		manager.devyreNoteSave(auth, nil)
 		if pending, listed := manager.PendingSaveOf(auth.ID); listed {
 			t.Fatalf("listed after a save landed: %+v", pending)
 		}
 	})
 	t.Run("signed in again", func(t *testing.T) {
+		// The journal still cannot be written, so the new sign-in's save, which lands, leaves the
+		// hold (journalSavedBeside): only its other refresh token ends it.
+		fullDisk(t)
 		manager, auth := held(t)
 		again := auth.Clone()
 		again.Metadata["refresh_token"] = "new-sign-in-refresh"
@@ -222,10 +234,60 @@ func TestDevyreAHeldRefreshIsSaidNoMoreOnceASaveLandsOrItsCredentialChanges(t *t
 		}
 	})
 	t.Run("removed", func(t *testing.T) {
+		fullDisk(t)
 		manager, auth := held(t)
 		manager.Remove(context.Background(), auth.ID)
 		if pending, listed := manager.PendingSaveOf(auth.ID); listed {
 			t.Fatalf("listed after it was removed: %+v", pending)
 		}
 	})
+}
+
+// The re-review: a journal that fails on its own (its file denied) while the token file's saves
+// land. Each landed save ended the hold, and the next try started it again, its since now: the
+// account's "Can't save its sign-in", said once it has lasted a minute, never came while every
+// refresh was held. It stays, its since kept, until the journal can be written.
+func TestDevyreAHeldRefreshIsSaidWhileItsJournalAloneCannotBeWritten(t *testing.T) {
+	writable := unwritableJournal(t, syscall.EACCES)
+	manager, executor, store, auth := signInTestManager(t, time.Hour)
+	manager.SetRefreshJournal(t.TempDir())
+	manager.refreshAuth(context.Background(), auth.ID)
+	first, listed := manager.PendingSaveOf(auth.ID)
+	if !listed || first.Reason != SaveDenied {
+		t.Fatalf("listed %t, %+v: want the refresh held, the journal denied", listed, first)
+	}
+
+	for save := 1; save <= 3; save++ {
+		// A save of the token file that lands: a change of the credential beside its tokens.
+		label := "save " + strconv.Itoa(save)
+		update := currentAuth(t, manager, auth.ID).Clone()
+		update.Metadata["label"] = label
+		if _, err := manager.Update(context.Background(), update); err != nil {
+			t.Fatal(err)
+		}
+		store.mu.Lock()
+		saved := store.saved[auth.ID]
+		store.mu.Unlock()
+		if saved == nil || saved.Metadata["label"] != label {
+			t.Fatalf("save %d: the token file's save did not land", save)
+		}
+		// And the refresh, due again, held again.
+		manager.refreshAuth(context.Background(), auth.ID)
+		pending, listed := manager.PendingSaveOf(auth.ID)
+		if !listed || pending.Reason != SaveDenied || !pending.Since.Equal(first.Since) || pending.Tries != save+1 {
+			t.Fatalf("after save %d: listed %t, %+v, want the journal denied since %s, %d tries", save, listed, pending, first.Since, save+1)
+		}
+	}
+	if calls := executor.calls.Load(); calls != 0 {
+		t.Fatalf("the refresh was sent %d times while its journal could not be written", calls)
+	}
+
+	writable()
+	manager.refreshAuth(context.Background(), auth.ID)
+	if calls := executor.calls.Load(); calls != 1 {
+		t.Fatalf("once the journal could be written the refresh was sent %d times, want once", calls)
+	}
+	if pending, listed := manager.PendingSaveOf(auth.ID); listed {
+		t.Fatalf("still listed once the journal was written: %+v", pending)
+	}
 }
