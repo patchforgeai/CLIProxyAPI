@@ -628,6 +628,11 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	}
 
 	base := auth.Clone()
+	// devyre: its last try before its access token ends goes through a 429's hold on the provider
+	// (tokenrefresh.LastTryLead).
+	if ends, ok := base.AccessTokenExpirationTime(); ok && !ends.IsZero() {
+		ctx = tokenrefresh.WithAccessEnds(ctx, ends)
+	}
 	m.journalBegin(base) // devyre: its answer is journaled until it lands (devyre_refresh_journal.go)
 	updated, err := exec.Refresh(ctx, base.Clone())
 	// devyre: a refresh given up before it was sent says nothing of the sign-in.

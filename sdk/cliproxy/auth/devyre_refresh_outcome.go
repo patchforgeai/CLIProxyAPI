@@ -20,8 +20,14 @@ const (
 	// The next try after a refresh that never reached the server: seconds, growing to minutes.
 	unreachableBackoffBase = 10 * time.Second
 	unreachableBackoffMax  = 5 * time.Minute
-	// The least a 429 delays the credential's next refresh (its Retry-After may say more).
+	// The least and the most a 429 delays the credential's next refresh: its Retry-After within
+	// these (tokenrefresh holds the provider as long, up to the same hour), or where none is known
+	// (a provider whose refresh tokenrefresh does not send), a minute doubling with each failure in
+	// a row. Its access token's end comes first: a last try goes before it ends
+	// (tokenrefresh.LastTryLead; applyRefreshFailure). Before round 16 of Anvil's convenience audit
+	// (A2) the wait was cut to 5 minutes, and a 429 without a Retry-After waited a minute every time.
 	rateLimitedBackoffMin = time.Minute
+	rateLimitedBackoffMax = time.Hour
 	// maxUntypedAnswer bounds what is kept of the error of a refresh tokenrefresh did not send.
 	maxUntypedAnswer = 200
 )
@@ -70,8 +76,8 @@ func refreshOutcomeOf(err error) refreshOutcome {
 
 // passingRefreshBackoff is how long a credential waits for its next refresh after its
 // failures-th passing failure in a row: seconds after one that never reached the server,
-// growing to minutes; at least a minute, or what the provider asked, after a 429; 5 minutes after
-// the rest.
+// growing to minutes; what the provider asked after a 429, at least a minute and at most an hour
+// (a minute doubling with each failure in a row where it is not known); 5 minutes after the rest.
 func passingRefreshBackoff(outcome refreshOutcome, failures int) time.Duration {
 	switch outcome.kind {
 	case tokenrefresh.KindUnreachable:
@@ -81,9 +87,35 @@ func passingRefreshBackoff(outcome refreshOutcome, failures int) time.Duration {
 		}
 		return min(backoff, unreachableBackoffMax)
 	case tokenrefresh.KindRateLimited:
-		return max(outcome.wait, rateLimitedBackoffMin)
+		wait := outcome.wait
+		if wait <= 0 {
+			wait = rateLimitedBackoffMin
+			for i := 1; i < failures && wait < rateLimitedBackoffMax; i++ {
+				wait *= 2
+			}
+		}
+		return min(max(wait, rateLimitedBackoffMin), rateLimitedBackoffMax)
 	default:
 		return refreshFailureBackoff
+	}
+}
+
+// nextTryBeforeEnd keeps a credential's next try (nextTry) from running its access token out
+// (ending at ends) untried: one last try goes LastTryLead before it ends, which a 429's hold on
+// the provider lets through (tokenrefresh.WithAccessEnds). Where that moment has passed already
+// (the failure was that last try), a 429's wait stands, and any other failure is tried again as
+// the token ends at the latest, as before round 16 of Anvil's convenience audit (A2).
+func nextTryBeforeEnd(nextTry, ends, now time.Time, kind tokenrefresh.Kind) time.Time {
+	last := ends.Add(-tokenrefresh.LastTryLead)
+	switch {
+	case !nextTry.After(last):
+		return nextTry
+	case last.After(now):
+		return last
+	case kind == tokenrefresh.KindRateLimited || !nextTry.After(ends):
+		return nextTry
+	default:
+		return ends
 	}
 }
 
@@ -104,9 +136,9 @@ type refreshFailure struct {
 //     again until its tokens change, and the token file says so. An access token the provider
 //     rejected, or that has run out, makes it unavailable at once; one that still runs keeps
 //     serving until it does.
-//   - A passing failure: the sign-in is retrying, tried again by passingRefreshBackoff, never
-//     after the access token runs out while it runs. Without a usable access token the credential
-//     is unavailable meanwhile. A refusal of the token endpoint's own (tokenrefresh.Kind.Refuses)
+//   - A passing failure: the sign-in is retrying, tried again by passingRefreshBackoff, once more
+//     before the access token runs out while it runs (nextTryBeforeEnd). Without a usable access
+//     token the credential is unavailable meanwhile. A refusal of the token endpoint's own (tokenrefresh.Kind.Refuses)
 //     is counted toward its run of them, which the token file keeps (noteRefreshRefusal).
 //
 // A disabled credential stays disabled either way.
@@ -170,9 +202,9 @@ func applyRefreshFailure(current *Auth, err error, failedAccessToken string, now
 			current.StatusMessage = "disabled"
 		}
 	case hasValidAccessToken:
-		// It still serves: its status stays as it is, and its next try comes before it runs out.
-		if exp, ok := current.AccessTokenExpirationTime(); ok && !exp.IsZero() && nextTry.After(exp) {
-			nextTry = exp
+		// It still serves: its status stays as it is, and its last try comes before it runs out.
+		if exp, ok := current.AccessTokenExpirationTime(); ok && !exp.IsZero() {
+			nextTry = nextTryBeforeEnd(nextTry, exp, now, outcome.kind)
 		}
 	default:
 		current.Unavailable = true

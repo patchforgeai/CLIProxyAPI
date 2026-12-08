@@ -1,8 +1,10 @@
 // Package tokenrefresh is the one way a refresh token is spent at a provider's token endpoint,
 // for every provider whose accounts Anvil serves (Claude and ChatGPT): one request at a time for
 // each token, at most two at once for a provider, a 429 that holds the provider's next refreshes
-// until its Retry-After, a replay only of an answer that says the request was not taken, and a
-// failure that says what it means for the sign-in (Kind).
+// until its Retry-After (up to an hour; a minute doubling with each further 429 where it says
+// none), save a credential's last try before its access token ends (LastTryLead), a replay only
+// of an answer that says the request was not taken, and a failure that says what it means for
+// the sign-in (Kind).
 //
 // devyre: Claude's and ChatGPT's refreshes each had their own copy of this (anthropic_auth.go,
 // openai_auth.go); ChatGPT's replayed a request whose answer may have been lost, which spends a
@@ -38,9 +40,14 @@ const (
 	timeout = 30 * time.Second
 	// perProvider is how many refreshes of one provider go out at once.
 	perProvider = 2
-	// The hold a 429 asks for, as its Retry-After says, within these bounds.
+	// The hold a 429 asks for, as its Retry-After says, within these bounds: honoured up to an
+	// hour. Before round 16 of Anvil's convenience audit (A2) it was cut to 5 minutes: told to wait
+	// 30, the router asked again after 5, spending the limit it waited out.
 	minHold = 5 * time.Second
-	maxHold = 5 * time.Minute
+	maxHold = time.Hour
+	// unsaidHold is the hold of a 429 that says no Retry-After, doubled with each further 429 of
+	// the provider (up to maxHold) until one of its refreshes works. Before round 16 it was 5 s.
+	unsaidHold = time.Minute
 	// maxExcerpt bounds the part of an answer that is not an OAuth error kept for logs.
 	maxExcerpt = 200
 )
@@ -85,6 +92,42 @@ const (
 	KindRejected Kind = "rejected"
 )
 
+// LastTryLead is how long before its access token ends a credential's last refresh goes, whatever
+// holds it: a 429's hold on its provider lets it through (WithAccessEnds), and its own wait after
+// a 429 never runs past it (the conductor's applyRefreshFailure). A hold never runs an access token
+// out untried (round 16 of Anvil's convenience audit, A2); a 429 to that last try leaves the
+// sign-in retrying, never ended.
+const LastTryLead = 2 * time.Minute
+
+// LastTry reports whether a refresh at now is its credential's last before its access token ends
+// at ends: within LastTryLead of it, and not past it.
+func LastTry(ends, now time.Time) bool {
+	if ends.IsZero() {
+		return false
+	}
+	left := ends.Sub(now)
+	return left > 0 && left <= LastTryLead
+}
+
+type accessEndsKey struct{}
+
+// WithAccessEnds tells Refresh when the access token of the credential it refreshes ends: its last
+// try before then goes through a 429's hold on the provider (LastTry).
+func WithAccessEnds(ctx context.Context, ends time.Time) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, accessEndsKey{}, ends)
+}
+
+func accessEndsOf(ctx context.Context) time.Time {
+	if ctx == nil {
+		return time.Time{}
+	}
+	ends, _ := ctx.Value(accessEndsKey{}).(time.Time)
+	return ends
+}
+
 // Refuses reports whether a failed refresh with status was the token endpoint's own refusal of
 // it: a 4xx it answered itself, which no end above names (KindRejected, KindForbidden), never a
 // 408 or a 429, which say nothing of the token. The same one again and again is a refusal that
@@ -122,7 +165,8 @@ type Failure struct {
 	Description string
 	// Excerpt is the start of an answer that carried no OAuth error (an HTML page), for logs.
 	Excerpt string
-	// Wait is how long the provider asked to be left alone (a 429's Retry-After, clamped).
+	// Wait is how long the provider asked to be left alone: a 429's Retry-After, clamped, or the
+	// hold of one that said none (a minute, doubling with each further 429 of the provider).
 	Wait time.Duration
 	// Held is set when no request went out because an earlier 429 still holds the provider.
 	Held bool
@@ -361,6 +405,8 @@ var (
 	flights = make(map[string]*flight)
 	mu      sync.Mutex
 	held    = make(map[string]time.Time)
+	// strikes are the 429s of each provider since its last refresh that worked.
+	strikes = make(map[string]int)
 	slots   = make(map[string]chan struct{})
 	// now is the clock, and replayWait the pause before a replay (tests).
 	now        = time.Now
@@ -372,6 +418,7 @@ func Reset() {
 	mu.Lock()
 	defer mu.Unlock()
 	held = make(map[string]time.Time)
+	strikes = make(map[string]int)
 	slots = make(map[string]chan struct{})
 	flights = make(map[string]*flight)
 }
@@ -396,6 +443,30 @@ func hold(provider string, wait time.Duration) {
 	}
 }
 
+// rateLimitHold counts a 429 of provider and is how long it holds the provider: what its
+// Retry-After said (said, clamped), else unsaidHold doubled for each 429 before it since the
+// provider's last refresh that worked, up to maxHold.
+func rateLimitHold(provider string, said time.Duration) time.Duration {
+	mu.Lock()
+	defer mu.Unlock()
+	strikes[provider]++
+	if said > 0 {
+		return said
+	}
+	wait := unsaidHold
+	for i := 1; i < strikes[provider] && wait < maxHold; i++ {
+		wait *= 2
+	}
+	return min(wait, maxHold)
+}
+
+// refreshed forgets provider's 429s: one of its refreshes worked.
+func refreshed(provider string) {
+	mu.Lock()
+	defer mu.Unlock()
+	delete(strikes, provider)
+}
+
 func slotsOf(provider string) chan struct{} {
 	mu.Lock()
 	defer mu.Unlock()
@@ -407,9 +478,17 @@ func slotsOf(provider string) chan struct{} {
 	return s
 }
 
-func heldFailure(x Exchange) error {
+// heldFailure is the failure of a refresh an earlier 429 holds the provider from sending, nil when
+// none does, or when it is its credential's last try before its access token ends (LastTry), which
+// goes through the hold.
+func heldFailure(ctx context.Context, x Exchange) error {
 	until := HeldUntil(x.Provider)
 	if until.IsZero() {
+		return nil
+	}
+	if ends := accessEndsOf(ctx); LastTry(ends, now()) {
+		log.WithFields(log.Fields{"provider": x.Provider, "auth_index": x.Account}).
+			Infof("token refresh of %s %s goes through the hold on %s until %s: its access token ends at %s", x.Provider, x.Account, x.Provider, until.UTC().Format(time.RFC3339), ends.UTC().Format(time.RFC3339))
 		return nil
 	}
 	return &Failure{
@@ -449,7 +528,7 @@ func Refresh(ctx context.Context, x Exchange) (*Answer, error) {
 	}
 	key := x.Provider + "\x00" + x.RefreshToken
 	for {
-		if err := heldFailure(x); err != nil {
+		if err := heldFailure(ctx, x); err != nil {
 			return nil, err
 		}
 		mu.Lock()
@@ -505,7 +584,7 @@ func lead(ctx context.Context, x Exchange) (*Answer, bool, error) {
 	}
 	defer func() { <-s }()
 	// A 429 may have come while this one waited for a slot.
-	if errHeld := heldFailure(x); errHeld != nil {
+	if errHeld := heldFailure(ctx, x); errHeld != nil {
 		return nil, false, errHeld
 	}
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
@@ -526,15 +605,17 @@ func run(ctx context.Context, x Exchange) (*Answer, error) {
 		}
 		answer, failure := exchange(ctx, x)
 		if failure == nil {
+			refreshed(x.Provider)
 			return answer, nil
 		}
 		failure.Attempts = attempt
+		if failure.Kind == KindRateLimited {
+			failure.Wait = rateLimitHold(x.Provider, failure.Wait)
+			hold(x.Provider, failure.Wait)
+		}
 		last = failure
 		log.WithFields(log.Fields{"provider": x.Provider, "auth_index": x.Account, "kind": failure.Kind}).
 			Warnf("token refresh of %s %s, attempt %d, failed: %v", x.Provider, x.Account, attempt, failure)
-		if failure.Kind == KindRateLimited {
-			hold(x.Provider, failure.Wait)
-		}
 		if !failure.replayable() {
 			break
 		}
@@ -772,7 +853,8 @@ func Cut(text string, limit int) string {
 }
 
 // retryAfter is the hold a 429 asks for: its Retry-After in seconds or as a date, else its
-// Retry-After-Ms, within minHold and maxHold.
+// Retry-After-Ms, within minHold and maxHold; 0 where it says none (rateLimitHold then holds the
+// provider a minute, doubling with each further 429).
 func retryAfter(resp *http.Response) time.Duration {
 	clamp := func(d time.Duration) time.Duration {
 		return max(minHold, min(maxHold, d))
@@ -790,5 +872,5 @@ func retryAfter(resp *http.Response) time.Duration {
 			return clamp(ms)
 		}
 	}
-	return minHold
+	return 0
 }

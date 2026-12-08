@@ -135,7 +135,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/authseal/replace.go`, `replace_windows.go`, `replace_darwin.go`, `replace_other.go`, `replace_unix.go` | The atomic replace: a temporary file beside the auth file, its creation time kept (Windows, macOS), the rename tried again while another process's handle holds the file (Windows), the folder synced after it (`syncDir`, but on Windows); the router's own reads open the file sharing its deletion (`openShared`), so they never hold the rename up |
 | `internal/auth/tokenrefresh/tokenrefresh.go` | The one refresh policy of Claude's and ChatGPT's accounts (`Refresh`): one request at a time a token, at most two a provider, a 429 holding the provider's next refreshes until its Retry-After, a replay only after a 5xx, and a `Failure` whose `Kind` says what it means for the sign-in (see [A sign-in's life](#a-sign-ins-life)); a sign-in's end after a refresh (`EndAfterRefresh`, and `EndAfterAnswers` for one that kept none) |
 | `internal/auth/claude/devyre_sign_in_end_test.go` | A sign-in keeps the end Claude's answer gives, a refresh the earlier one, an answer without one leaves it unknown |
-| `internal/auth/tokenrefresh/tokenrefresh_test.go` | Each answer Claude Code 2.1.332 and Codex 0.162.1 name, and what it means; a caller giving up before sending fails no other caller of its token; a request that never left told from one whose answer was lost, through a real listener; an unreadable 200 never replayed; a 429's hold on its provider alone; Retry-After's forms and bounds; the end of a sign-in an answer gives; one request a token and two a provider; a refresh that outlives its caller |
+| `internal/auth/tokenrefresh/tokenrefresh_test.go` | Each answer Claude Code 2.1.332 and Codex 0.162.1 name, and what it means; a caller giving up before sending fails no other caller of its token; a request that never left told from one whose answer was lost, through a real listener; an unreadable 200 never replayed; a 429's hold on its provider alone; Retry-After's forms and bounds; half an hour's Retry-After holding every refresh of the provider for half an hour; a 429 without one holding a minute, doubling, started again by a refresh that works; the last try before an access token ends going through the hold; the end of a sign-in an answer gives; one request a token and two a provider; a refresh that outlives its caller |
 | `internal/authseal/migrate.go` | `SealDir`: the plaintext auth files sealed at start, the rest left as they are |
 | `internal/authseal/authseal_test.go`, `migrate_test.go`, `replace_windows_test.go`, `replace_darwin_test.go`, `replace_other_test.go`, `replace_unix_test.go` | Round trips and every refusal (another key, another name, a changed byte, malformed, no key); plaintext read with and without a key; the mode, no temporary file left, the creation time kept, the rename while another reader holds the file, and while the router's own does (never waiting), writes through a link, the encoder's bytes; the migration: what it seals and what it leaves, run twice, creation times, without a key |
 | `internal/cmd/devyre_auth_seal.go` | `ReadStdinAuthFilesKey`: the key line on the shared stdin reader |
@@ -226,6 +226,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/logging/devyre_sent_with.go` | Which token the last upstream request of a client request carried: `NoteSentWith`, `TakeSentWith`, kept in its response holder (`requestmeta.go` has the field) |
 | `sdk/cliproxy/auth/devyre_log_names.go`, `devyre_log_names_test.go` | The conductor's names of a credential for the log (`nameInLog`, `unnameInLog`, `logNamesOf`); tested by logging every shape of line the attack on round 5 of Anvil's convenience audit found naming a token file (the watcher's, the persist failures run for real with the path in their wrapped error, the session affinity's at debug and info, the conductor's and quota's run as written, the account models', the routing focus', service_auth's, the management auth files', the sealing's, a URL-escaped name) for three credentials named as Claude and Codex name them: no line names an address, each names its label, and a removed one's line keeps it; and an address no credential names (a deleted file's, a new sign-in's, a URL's) marked |
 | `sdk/cliproxy/auth/devyre_refresh_outcome.go` | What a failed refresh does (`applyRefreshFailure`): a sign-in the provider ended, never refreshed again and written to the token file, or one retrying by why it failed (`passingRefreshBackoff`); each change logged at info (`logSignInChange`) |
+| `sdk/cliproxy/auth/devyre_refresh_hold_test.go` | Three accounts due at once, answered `429 Retry-After: 1800`, none asking again for half an hour, each retrying and serving; an account whose access token ends within the hold tried once before it ends, through the hold, retrying after a 429 there, never ended; a 429's wait as told or a minute doubling, within an hour; the next try before the access token ends (round 16 of Anvil's convenience audit, A2) |
 | `sdk/cliproxy/auth/devyre_refresh_outcome_test.go` | Claude's time limit ends the sign-in at once and for a restart too; an ended sign-in serves while its access token runs, and a request's 401 sends nothing; passing failures retried in 10, 20, 40 s, 5 min or a 429's wait (the count kept across the file read again), retrying since the first, a refresh not sent changing nothing, fine again after a refresh that works; the same tokens read again keep it, a new sign-in is a new chance; every change logged; a wake holds due refreshes |
 | `sdk/cliproxy/auth/devyre_refresh_save.go` | Where a refresh's tokens go (`rebaseRefreshedAuth`: to a credential registered again that still holds the spent token, never over a new sign-in's), and the work after the save (`followRefresh`) |
 | `sdk/cliproxy/auth/devyre_refresh_save_test.go` | The rotated tokens on disk before the profile lookup; saved when the caller went away; carried onto a credential registered again; never over a new sign-in |
@@ -404,7 +405,13 @@ have spent the token, and the replay then fails for good. Now, for both:
 - A request goes again only after a 5xx, at +1 s and +2 s: the server took nothing. Never after a
   transport error once the request went out, nor after a 200 that cannot be read.
 - A 429 holds every refresh of its provider until its Retry-After (seconds, a date or
-  `Retry-After-Ms`, within 5 s and 5 min); the ones in the hold send nothing.
+  `Retry-After-Ms`, within 5 s and an hour); one that says none holds it a minute, doubling with
+  each further 429 of the provider up to an hour, until one of its refreshes works. The ones in the
+  hold send nothing, but for a credential's last try before its access token ends
+  (`tokenrefresh.LastTryLead`, two minutes before it: `WithAccessEnds`), which goes through the
+  hold: no hold runs an access token out untried. Before round 16 of Anvil's convenience audit
+  (A2) the hold was cut to 5 minutes, so a provider that said to wait 30 was asked again after 5,
+  spending the limit it waited out, and one that said nothing held for 5 s.
 - The failure says what it means for the sign-in (`tokenrefresh.Kind`): ended, reused, revoked,
   on hold or refused, which no retry can change; unreachable (the request never left: no
   connection, by the HTTP trace, or a DNS or dial error), lost (it left and no readable answer
@@ -736,11 +743,13 @@ Any other failure leaves the sign-in retrying (`state: retrying`, `next_try_at` 
 | Why | Next try |
 |---|---|
 | The request never left (`unreachable`: DNS, dial, TLS handshake) | 10 s, doubling to 5 min |
-| A 429 (`rate_limited`) | its Retry-After, at least a minute |
+| A 429 (`rate_limited`) | its Retry-After, at least a minute and at most an hour (a minute doubling with each further 429 where it says none); held by the provider's hold, its remainder |
 | No readable answer (`lost`), a 5xx (`server_error`), a Cloudflare page or a proxy's 403 page (`blocked`), a 403 of the endpoint's own (`forbidden`), another 4xx (`rejected`: Claude's 401 without an `invalid_grant` among them) | 5 min |
 
-The access token serves while it runs, and the next try never comes after it runs out. Once it has
-run out the credential is unavailable meanwhile, with the status `refresh retrying (<why>)`; before,
+The access token serves while it runs, and its last try comes two minutes before it runs out
+(`nextTryBeforeEnd`), through any 429's hold on the provider; refused there too, a 429's wait then
+stands, and the sign-in stays retrying, never ended. Once it has run out the credential is
+unavailable meanwhile, with the status `refresh retrying (<why>)`; before,
 that read `token expired`, which Anvil showed as "Sign in again" while the router tried again by
 itself. A refresh that works clears it and logs how long it lasted.
 
