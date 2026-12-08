@@ -3,17 +3,31 @@ package executor
 import "fmt"
 
 // DevyreModelListRefused is an account's model lookup its provider answered
-// with a status other than 200 (devyre): the body is not kept, as it can carry
-// account details.
+// with a status other than 200 (devyre): its status and the API's words, its
+// error's code and message (logging.RefusalWords); never the rest of the body,
+// which can carry account details. Before round 16 of Anvil's convenience audit
+// (A6, A9) it kept the status alone, and a refused lookup's hold said
+// "unauthorized" of a token the API said was revoked.
 type DevyreModelListRefused struct {
 	// What was asked, as the error names it ("claude account models: the list").
 	What string
 	// Status is the provider's HTTP status.
 	Status int
+	// Words are the API's code and message ("token_revoked: …"); "" for none.
+	Words string
 }
 
 func (e *DevyreModelListRefused) Error() string {
+	if e.Words != "" {
+		return fmt.Sprintf("%s answered %d (%s)", e.What, e.Status, e.Words)
+	}
 	return fmt.Sprintf("%s answered %d", e.What, e.Status)
+}
+
+// ListWords are the API's words, for the hold of the credential's reads a 401
+// starts (cliproxy devyreLookUp, coreauth NoteReadRefused).
+func (e *DevyreModelListRefused) ListWords() string {
+	return e.Words
 }
 
 // Definitive reports whether asking again soon cannot change the answer: the

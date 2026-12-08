@@ -13,12 +13,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
-	"github.com/tidwall/gjson"
 )
 
 // devyreReadAnswer takes the upstream's answer to an api-call made with auth's token: a 401 renews
@@ -43,7 +41,7 @@ func (h *Handler) devyreReadAnswer(ctx context.Context, auth *coreauth.Auth, tok
 	}
 	switch {
 	case coreauth.ReadRefusedStatus(answer.StatusCode):
-		h.authManager.NoteReadRefused(ctx, sent, devyreRefusalWords(answer.Body))
+		h.authManager.NoteReadRefused(ctx, sent, logging.RefusalWords([]byte(answer.Body)))
 	case answer.StatusCode >= http.StatusOK && answer.StatusCode < http.StatusMultipleChoices:
 		h.authManager.NoteReadAnswered(ctx, sent)
 	}
@@ -70,21 +68,4 @@ func (h *Handler) devyreReadHeld(method string, auth *coreauth.Auth, token strin
 	header.Set("Content-Type", "application/json")
 	header.Set("Retry-After", strconv.Itoa(max(1, int(time.Until(until).Round(time.Second).Seconds()))))
 	return apiCallResponse{StatusCode: http.StatusUnauthorized, Header: header, Body: string(body)}, true
-}
-
-// devyreRefusalWords is what is kept of a refusal's body: the API's own message where it gives one
-// (`error.message`, `detail`, `message`, `error`), else its code, safe for a log; never the whole
-// body, which can carry account details.
-func devyreRefusalWords(body string) string {
-	if !gjson.Valid(body) {
-		return ""
-	}
-	for _, path := range []string{"error.message", "detail", "message", "error", "error.code", "code"} {
-		if value := gjson.Get(body, path); value.Type == gjson.String {
-			if words := strings.TrimSpace(value.String()); words != "" {
-				return logging.SafeDiagnosticForLog(words)
-			}
-		}
-	}
-	return ""
 }

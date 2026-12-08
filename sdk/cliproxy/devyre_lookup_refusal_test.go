@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/claudeaccountmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexaccountmodels"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -296,5 +298,54 @@ func TestDevyreClaudeModels_AnInferenceOnlyTokensRefusedListIsItsAnswerAtOnce(t 
 		if !l.listRefused("claude-a.json") {
 			t.Fatalf("%d: its catalog does not stand alone", status)
 		}
+	}
+}
+
+// A catalog the API refuses with its words keeps them, never the rest of its body: the hold of the
+// account's reads says them, and so does the line that says the hold began (round 16 of Anvil's
+// convenience audit, A6, A9: ChatGPT's catalog kept the status alone, and the line said
+// "unauthorized" of a token OpenAI said was revoked). Through the executor's own lookup, as the
+// learner makes it.
+func TestDevyreARefusedCatalogsHoldSaysTheAPIsWords(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"code":"token_revoked","message":"Your authentication token has been revoked.","type":"invalid_request_error"},"account_id":"acct_9f2c41d7e8"}`))
+	}))
+	t.Cleanup(server.Close)
+	saved := make(log.LevelHooks)
+	for level, hooks := range log.StandardLogger().Hooks {
+		saved[level] = hooks
+	}
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(saved) })
+
+	manager, _, auth := lookupFixture(t)
+	codex := executor.NewCodexExecutor(&config.Config{})
+	_, err := devyreLookUp(context.Background(), manager, auth, func(read *coreauth.Auth) ([]byte, error) {
+		asked := read.Clone()
+		asked.Attributes = map[string]string{"base_url": server.URL}
+		return codex.DevyreFetchAccountModels(context.Background(), asked, "0.163.0")
+	})
+	const words = "token_revoked: Your authentication token has been revoked."
+	if devyreListStatus(err) != http.StatusUnauthorized || devyreListWords(err) != words {
+		t.Fatalf("looked up with %v (words %q), want the API's 401 and its words", err, devyreListWords(err))
+	}
+	held, _ := manager.GetByID(auth.ID)
+	until, answer, readsHeld := manager.ReadHold(auth.ID, held.Metadata["access_token"].(string))
+	if !readsHeld || until.Before(time.Now()) || answer != words {
+		t.Fatalf("its reads' hold: %t until %s, answer %q, want held with the API's words", readsHeld, until, answer)
+	}
+	said := false
+	for _, entry := range hook.AllEntries() {
+		line, _ := entry.String()
+		if strings.Contains(line, "acct_9f2c41d7e8") {
+			t.Fatalf("a line holds the body's account id: %s", line)
+		}
+		if entry.Level == log.InfoLevel && strings.Contains(entry.Message, "refused its token on a read") && strings.Contains(entry.Message, words) {
+			said = true
+		}
+	}
+	if !said {
+		t.Fatal("no line says the hold began in the API's words")
 	}
 }

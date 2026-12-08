@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -55,15 +56,20 @@ func TestDevyreFetchAccountModels_ClaudeAsksWithTheAccountsToken(t *testing.T) {
 func TestDevyreFetchAccountModels_ClaudeRefusals(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"error":{"message":"account details"}}`))
+		_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"OAuth token has been revoked"},"account":{"uuid":"account-details-1f3"}}`))
 	}))
 	defer server.Close()
 
 	executor := NewClaudeExecutor(&config.Config{})
 	auth := &cliproxyauth.Auth{ID: "claude-account.json", Provider: "claude", Attributes: map[string]string{"base_url": server.URL}, Metadata: map[string]any{"access_token": "token"}}
 	_, err := executor.DevyreFetchAccountModels(context.Background(), auth, "")
-	if err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "account details") {
-		t.Fatalf("err = %v, want the status without the body", err)
+	if err == nil || !strings.Contains(err.Error(), "401") || strings.Contains(err.Error(), "account-details-1f3") {
+		t.Fatalf("err = %v, want the status without the rest of the body", err)
+	}
+	// The API's words, as Codex's catalog keeps them (round 16 of Anvil's convenience audit, A9).
+	var refused *DevyreModelListRefused
+	if !errors.As(err, &refused) || refused.ListWords() != "authentication_error: OAuth token has been revoked" {
+		t.Fatalf("err = %v, want the API's code and message", err)
 	}
 	if _, err := executor.DevyreFetchAccountModels(context.Background(), &cliproxyauth.Auth{ID: "empty", Provider: "claude"}, ""); err == nil {
 		t.Fatal("a credential without a token asks nothing")

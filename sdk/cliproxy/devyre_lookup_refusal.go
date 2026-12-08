@@ -12,6 +12,7 @@ package cliproxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -30,8 +31,9 @@ func (e *devyreReadsHeld) Error() string {
 
 // devyreLookUp makes one credential's lookup with its token (lookup), through manager where there is
 // one: none while its reads are held (a *devyreReadsHeld, asking nothing), else a 401 renews the
-// token once and looks again with the renewed credential, and the last lookup's 401 or answer is
-// noted against the token it carried.
+// token once and looks again with the renewed credential, and the last lookup's 401, with the API's
+// words (devyreListWords), or answer is noted against the token it carried. Claude's lookups and
+// Codex's alike.
 func devyreLookUp[T any](ctx context.Context, manager *coreauth.Manager, auth *coreauth.Auth, lookup func(*coreauth.Auth) (T, error)) (T, error) {
 	if manager != nil && auth != nil {
 		if until, held := coreauth.ReadsHeldUntil(auth, time.Now()); held {
@@ -52,11 +54,23 @@ func devyreLookUp[T any](ctx context.Context, manager *coreauth.Manager, auth *c
 	}
 	switch {
 	case devyreListStatus(err) == http.StatusUnauthorized:
-		manager.NoteReadRefused(ctx, sent, "")
+		manager.NoteReadRefused(ctx, sent, devyreListWords(err))
 	case err == nil:
 		manager.NoteReadAnswered(ctx, sent)
 	}
 	return value, err
+}
+
+// devyreListWords are the API's words for a refused lookup (executor.DevyreModelListRefused: its
+// error's code and message, never its body), "" for none: what the hold of the credential's reads
+// says (round 16 of Anvil's convenience audit, A6, A9: it said "unauthorized" of a token OpenAI said
+// was revoked).
+func devyreListWords(err error) string {
+	var refused interface{ ListWords() string }
+	if errors.As(err, &refused) {
+		return refused.ListWords()
+	}
+	return ""
 }
 
 // devyreManager is the service's credential manager, nil without one (tests).

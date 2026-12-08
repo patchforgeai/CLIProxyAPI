@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -65,7 +66,7 @@ func TestDevyreFetchAccountModels_AsksAsCodexDoes(t *testing.T) {
 func TestDevyreFetchAccountModels_Refusals(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte(`{"detail":"account secret-detail"}`))
+		_, _ = w.Write([]byte(`{"error":{"code":"token_revoked","message":"Your authentication token has been revoked.","type":"invalid_request_error"},"account_id":"acct-secret-detail","email":"lin@example.com"}`))
 	}))
 	defer server.Close()
 
@@ -74,8 +75,19 @@ func TestDevyreFetchAccountModels_Refusals(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("err = %v, want the status", err)
 	}
-	if strings.Contains(err.Error(), "secret-detail") {
-		t.Fatalf("the body is never echoed: %v", err)
+	// The API's words are kept, its error's code and message (round 16 of Anvil's convenience
+	// audit, A6, A9: the status alone was), and nothing else of the body.
+	var refused *DevyreModelListRefused
+	if !errors.As(err, &refused) || refused.ListWords() != "token_revoked: Your authentication token has been revoked." {
+		t.Fatalf("err = %#v, want the API's code and message", err)
+	}
+	if !strings.Contains(err.Error(), "token_revoked") {
+		t.Fatalf("the error does not say the API's words: %v", err)
+	}
+	for _, detail := range []string{"acct-secret-detail", "lin@example.com"} {
+		if strings.Contains(err.Error(), detail) || strings.Contains(refused.ListWords(), detail) {
+			t.Fatalf("the body's %q is echoed: %v", detail, err)
+		}
 	}
 
 	noToken := devyreCodexModelsAuth(server.URL)

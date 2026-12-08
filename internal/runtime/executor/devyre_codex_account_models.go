@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -61,8 +62,8 @@ func (e *CodexExecutor) DevyreFetchAccountModels(ctx context.Context, auth *clip
 		return nil, fmt.Errorf("codex account models: reading the catalog: %w", errRead)
 	}
 	if resp.StatusCode != http.StatusOK {
-		// The body is not echoed: it can carry account details.
-		return nil, &DevyreModelListRefused{What: "codex account models: the catalog", Status: resp.StatusCode}
+		// Its error's code and message alone: the rest of the body can carry account details.
+		return nil, &DevyreModelListRefused{What: "codex account models: the catalog", Status: resp.StatusCode, Words: logging.RefusalWords(body)}
 	}
 	if len(body) > devyreCodexCatalogLimit {
 		return nil, fmt.Errorf("codex account models: the catalog is larger than %d bytes", devyreCodexCatalogLimit)

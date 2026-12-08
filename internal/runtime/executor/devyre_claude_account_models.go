@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
@@ -61,8 +62,8 @@ func (e *ClaudeExecutor) DevyreFetchAccountModels(ctx context.Context, auth *cli
 		return nil, fmt.Errorf("claude account models: reading the list: %w", errRead)
 	}
 	if resp.StatusCode != http.StatusOK {
-		// The body is not echoed: it can carry account details.
-		return nil, &DevyreModelListRefused{What: "claude account models: the list", Status: resp.StatusCode}
+		// Its error's code and message alone: the rest of the body can carry account details.
+		return nil, &DevyreModelListRefused{What: "claude account models: the list", Status: resp.StatusCode, Words: logging.RefusalWords(body)}
 	}
 	if len(body) > devyreClaudeModelsLimit {
 		return nil, fmt.Errorf("claude account models: the list is larger than %d bytes", devyreClaudeModelsLimit)
