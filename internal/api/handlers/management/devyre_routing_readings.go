@@ -33,9 +33,15 @@ type routingQuotaReadingsCredential struct {
 	// Label is the credential's file name, or its ID when it has no file.
 	Label    string `json:"label"`
 	Priority int    `json:"priority"`
-	// Usable and GateReason report the quota gates, ignoring model-scoped windows.
-	Usable     bool   `json:"usable"`
-	GateReason string `json:"gate_reason"`
+	// Usable and GateReason report the quota gates, ignoring model-scoped windows; GateResetsAt is
+	// when the gate ends, the latest reset among the gating windows (quotareading.Evaluation), left
+	// out while usable. The gate holds on the readings the router keeps however old they are, and a
+	// supervising app says the hold and its end from it (round 17 of Anvil's convenience audit,
+	// B7's review: an app that dated an old window and held nothing by it lost when a gate on it
+	// ended).
+	Usable       bool       `json:"usable"`
+	GateReason   string     `json:"gate_reason"`
+	GateResetsAt *time.Time `json:"gate_resets_at,omitempty"`
 	// Headroom reports whether the credential is usable and every window has
 	// more left than its headroom threshold, so new sessions go here before the
 	// credentials without it. HeadroomReason names the windows without
@@ -156,6 +162,7 @@ func buildRoutingQuotaReadings(strategy string, thresholds quotareading.Threshol
 				Priority:       coreauth.AuthPriority(auth),
 				Usable:         evaluation.Usable,
 				GateReason:     evaluation.GateReason,
+				GateResetsAt:   gateResetsAt(evaluation),
 				Headroom:       view.HasHeadroom(),
 				HeadroomReason: view.HeadroomReason(),
 				Windows:        routingQuotaReadingsWindows(view.Reading.Windows),
@@ -256,6 +263,14 @@ func routingQuotaReadingsWindows(windows []quotareading.Window) []routingQuotaRe
 		})
 	}
 	return out
+}
+
+// gateResetsAt is when evaluation's gate ends (its GateResetsAt); nil while nothing gates it.
+func gateResetsAt(evaluation quotareading.Evaluation) *time.Time {
+	if evaluation.Usable {
+		return nil
+	}
+	return optionalUTCTime(evaluation.GateResetsAt)
 }
 
 // optionalUTCTime returns nil for the zero time so it encodes as JSON null.
