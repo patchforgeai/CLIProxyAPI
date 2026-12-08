@@ -528,7 +528,9 @@ func (m *Manager) tryRefreshAfterUnauthorized(ctx context.Context, auth *Auth, e
 		return auth, false
 	}
 	log.Debugf("unauthorized response for %s (%s), refreshing credentials before fallback", auth.Provider, auth.ID)
-	refreshed, errRefresh := m.refreshAuthForRequest(ctx, auth.ID, authAccessToken(auth))
+	// devyre: a request's own refusal of the access token leaves it no time to wait for the refresh
+	// journal (devyre_refresh_journal.go journalBeforeSend).
+	refreshed, errRefresh := m.refreshAuthForRequest(withAccessTokenRefused(ctx), auth.ID, authAccessToken(auth))
 	if errRefresh != nil || refreshed == nil {
 		log.Debugf("credential refresh before fallback failed for %s (%s): %v", auth.Provider, auth.ID, errRefresh)
 		return auth, false
@@ -634,8 +636,10 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 		ctx = tokenrefresh.WithAccessEnds(ctx, ends)
 	}
 	// devyre: its answer is journaled until it lands, and one that cannot be journaled is not sent
-	// while its access token has time (devyre_refresh_journal.go).
-	if held, errHeld := m.journalBeforeSend(base, time.Now()); held {
+	// while its access token has time, which one a request just had refused has not
+	// (devyre_refresh_journal.go).
+	refused := failedAccessToken != "" && accessTokenRefused(ctx)
+	if held, errHeld := m.journalBeforeSend(base, time.Now(), refused); held {
 		return nil, errHeld
 	}
 	updated, err := exec.Refresh(ctx, base.Clone())

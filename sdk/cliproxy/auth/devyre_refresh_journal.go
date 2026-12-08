@@ -99,6 +99,29 @@ type journalHold struct {
 	reason  string
 	lastErr string
 	next    time.Time
+	// The credential it holds a refresh of: its registration and refresh token (a digest). One
+	// replaced since (a new sign-in) or removed has no refresh held any more (journalHeldOf).
+	epoch        uint64
+	refreshToken string
+}
+
+// accessTokenRefusedKey marks a refresh asked for because a request's access token was refused
+// (tryRefreshAfterUnauthorized).
+type accessTokenRefusedKey struct{}
+
+func withAccessTokenRefused(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, accessTokenRefusedKey{}, true)
+}
+
+func accessTokenRefused(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	refused, _ := ctx.Value(accessTokenRefusedKey{}).(bool)
+	return refused
 }
 
 // journalWriteFile writes the journal (authseal.WriteFile; tests make it fail).
@@ -297,19 +320,25 @@ func (m *Manager) journalBegin(auth *Auth) error {
 // while the access token has time: the credential is tried again a second on, doubling to a minute,
 // never past its last moment (LastTryLead before the access token ends), and listed with why the
 // journal cannot be written (PendingSaveOf: "Can't save its sign-in: the disk is full" in a
-// supervising app). At its last moment, or with no access token that runs (none known, or one run
-// out), it goes unjournaled, said in the log: a crash before its answer is saved loses the sign-in,
-// where holding it on would leave the account out until the disk has room.
-func (m *Manager) journalBeforeSend(auth *Auth, now time.Time) (bool, error) {
+// supervising app). At its last moment, with no access token that runs (none known, or one run
+// out), or with one a request just had refused (`refused`: the provider no longer takes it, so the
+// account would fail every request until the disk has room; a read's renewal keeps holding), it
+// goes unjournaled, said in the log: a crash before its answer is saved loses the sign-in, where
+// holding it on would leave the account out.
+func (m *Manager) journalBeforeSend(auth *Auth, now time.Time, refused bool) (bool, error) {
 	errJournal := m.journalBegin(auth)
 	if errJournal == nil {
-		m.endJournalHold(auth, "")
+		m.endJournalHold(auth, "", nil)
 		return false, nil
 	}
 	ends, ok := auth.AccessTokenExpirationTime()
 	last := ends.Add(-tokenrefresh.LastTryLead)
-	if !ok || ends.IsZero() || !last.After(now) {
-		m.endJournalHold(auth, errJournal.Error())
+	switch {
+	case refused:
+		m.endJournalHold(auth, "a request had its access token refused", errJournal)
+		return false, nil
+	case !ok || ends.IsZero() || !last.After(now):
+		m.endJournalHold(auth, "its access token has no time left to wait for the journal", errJournal)
 		return false, nil
 	}
 	hold := m.noteJournalHold(auth, errJournal, now)
@@ -351,6 +380,7 @@ func (m *Manager) noteJournalHold(auth *Auth, err error, now time.Time) journalH
 		hold = &journalHold{since: now}
 		j.held[auth.ID] = hold
 	}
+	hold.epoch, hold.refreshToken = auth.RegistrationEpoch, tokenDigest(authRefreshToken(auth))
 	hold.tries++
 	hold.reason = saveFailureReason(err)
 	hold.lastErr = err.Error()
@@ -358,32 +388,52 @@ func (m *Manager) noteJournalHold(auth *Auth, err error, now time.Time) journalH
 	return *hold
 }
 
-// endJournalHold notes auth's refresh sent: journaled (unjournaled empty), or unjournaled at its
-// last moment, for why.
-func (m *Manager) endJournalHold(auth *Auth, unjournaled string) {
-	j := &m.devyre.journal
-	j.mu.Lock()
-	hold := j.held[auth.ID]
-	delete(j.held, auth.ID)
-	j.mu.Unlock()
+// endJournalHold notes auth's refresh sent: journaled (why empty), or unjournaled for why, its
+// journal's write having failed with errJournal.
+func (m *Manager) endJournalHold(auth *Auth, why string, errJournal error) {
+	hold := m.dropJournalHold(auth.ID)
 	fields := signInLogFields(auth)
 	fields["step"] = "journal"
 	switch {
-	case unjournaled != "":
-		log.WithFields(fields).Warnf("the refresh of %s is sent unjournaled: its access token has no time left to wait for the journal (%s); a crash before its answer is saved loses the sign-in", signInName(auth), unjournaled)
+	case why != "":
+		log.WithFields(fields).Warnf("the refresh of %s is sent unjournaled: %s (%v); a crash before its answer is saved loses the sign-in", signInName(auth), why, errJournal)
 	case hold != nil:
 		fields["tries"] = hold.tries + 1
 		log.WithFields(fields).Infof("the refresh of %s is journaled and sent, after %d tries over %s", signInName(auth), hold.tries, time.Since(hold.since).Round(time.Second))
 	}
 }
 
-// journalHeldOf is auth's refresh held for its journal, while it is (PendingSaveOf).
+// dropJournalHold forgets the refresh of id held for its journal, if one is, and returns it: sent,
+// or a save of the credential landed (the disk has room: devyreNoteSave).
+func (m *Manager) dropJournalHold(id string) *journalHold {
+	j := &m.devyre.journal
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	hold := j.held[id]
+	delete(j.held, id)
+	return hold
+}
+
+// journalHeldOf is auth's refresh held for its journal, while it is (PendingSaveOf): never one of
+// a credential removed since, or replaced by a new sign-in (another registration or refresh token).
 func (m *Manager) journalHeldOf(id string) (PendingSave, bool) {
+	m.mu.RLock()
+	current := m.auths[id]
+	var epoch uint64
+	var refreshToken string
+	if current != nil {
+		epoch, refreshToken = current.RegistrationEpoch, tokenDigest(authRefreshToken(current))
+	}
+	m.mu.RUnlock()
 	j := &m.devyre.journal
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	hold := j.held[id]
 	if hold == nil {
+		return PendingSave{}, false
+	}
+	if current == nil || hold.epoch != epoch || hold.refreshToken != refreshToken {
+		delete(j.held, id)
 		return PendingSave{}, false
 	}
 	return PendingSave{Since: hold.since, Tries: hold.tries, Reason: hold.reason}, true

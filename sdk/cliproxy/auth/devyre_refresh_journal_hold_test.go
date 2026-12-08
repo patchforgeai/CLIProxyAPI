@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -148,4 +149,83 @@ func TestDevyreARefreshHeldForItsJournalIsNoAnswer(t *testing.T) {
 	if readRenewalAnswered(err) {
 		t.Fatal("a refresh held for its journal spent a read's renewal")
 	}
+}
+
+// The review of round 16's A3: a request whose access token the provider refused before its time
+// asked for a refresh, which was held for its journal while the token's clock still ran, so the
+// account failed every request for hours (days for ChatGPT). The token no longer serves: the
+// refresh goes unjournaled, and the log says why. A read's renewal of the same token keeps holding:
+// a read may be refused where requests are served.
+func TestDevyreARequestsRefusedAccessTokenIsRefreshedUnjournaledOnAFullDisk(t *testing.T) {
+	fullDisk(t)
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(make(log.LevelHooks)) })
+
+	reading, readExecutor, _, read := signInTestManager(t, time.Hour)
+	reading.SetRefreshJournal(t.TempDir())
+	if _, err := reading.refreshAuthForRequest(context.Background(), read.ID, "old-access"); !errors.Is(err, ErrRefreshUnjournaled) || readExecutor.calls.Load() != 0 {
+		t.Fatalf("a read's renewal: %v, sent %d times, want it held for its journal", err, readExecutor.calls.Load())
+	}
+
+	manager, executor, _, auth := signInTestManager(t, time.Hour)
+	manager.SetRefreshJournal(t.TempDir())
+	got, refreshed := manager.tryRefreshAfterUnauthorized(context.Background(), currentAuth(t, manager, auth.ID), &Error{HTTPStatus: http.StatusUnauthorized, Message: "401"}, false)
+	if !refreshed || executor.calls.Load() != 1 || authRefreshToken(got) != "next-refresh" {
+		t.Fatalf("after a request's 401: refreshed %t, sent %d times, want it sent once, unjournaled", refreshed, executor.calls.Load())
+	}
+	said := false
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == log.WarnLevel && strings.Contains(entry.Message, "sent unjournaled: a request had its access token refused") {
+			said = true
+		}
+	}
+	if !said {
+		t.Fatal("the log does not say the refresh went unjournaled for a refused access token")
+	}
+	if pending, listed := manager.PendingSaveOf(auth.ID); listed {
+		t.Fatalf("still listed after it went: %+v", pending)
+	}
+}
+
+// The review's nit: "Can't save its sign-in" stays only while the refresh is held for its journal.
+// A save of the credential that lands (the disk has room) ends it at once, and so does a new
+// sign-in in its place, or its removal, not only its next refresh.
+func TestDevyreAHeldRefreshIsSaidNoMoreOnceASaveLandsOrItsCredentialChanges(t *testing.T) {
+	fullDisk(t)
+	held := func(t *testing.T) (*Manager, *Auth) {
+		manager, _, _, auth := signInTestManager(t, time.Hour)
+		manager.SetRefreshJournal(t.TempDir())
+		manager.refreshAuth(context.Background(), auth.ID)
+		if _, listed := manager.PendingSaveOf(auth.ID); !listed {
+			t.Fatal("the refresh held for its journal is not listed")
+		}
+		return manager, currentAuth(t, manager, auth.ID)
+	}
+
+	t.Run("a save lands", func(t *testing.T) {
+		manager, auth := held(t)
+		manager.devyreNoteSave(auth, nil)
+		if pending, listed := manager.PendingSaveOf(auth.ID); listed {
+			t.Fatalf("listed after a save landed: %+v", pending)
+		}
+	})
+	t.Run("signed in again", func(t *testing.T) {
+		manager, auth := held(t)
+		again := auth.Clone()
+		again.Metadata["refresh_token"] = "new-sign-in-refresh"
+		again.Metadata["access_token"] = "new-sign-in-access"
+		if _, err := manager.Update(context.Background(), again); err != nil {
+			t.Fatal(err)
+		}
+		if pending, listed := manager.PendingSaveOf(auth.ID); listed {
+			t.Fatalf("listed after a new sign-in replaced it: %+v", pending)
+		}
+	})
+	t.Run("removed", func(t *testing.T) {
+		manager, auth := held(t)
+		manager.Remove(context.Background(), auth.ID)
+		if pending, listed := manager.PendingSaveOf(auth.ID); listed {
+			t.Fatalf("listed after it was removed: %+v", pending)
+		}
+	})
 }

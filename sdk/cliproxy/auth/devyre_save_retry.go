@@ -183,6 +183,9 @@ func (m *Manager) devyreNoteSave(auth *Auth, err error) {
 	defer r.mu.Unlock()
 	if err == nil {
 		m.journalLanded(auth) // devyre: a refresh's tokens on disk (devyre_refresh_journal.go)
+		// The disk has room: a refresh held for its journal is said no more, and its next try
+		// journals it (journalBeforeSend).
+		m.dropJournalHold(auth.ID)
 		if pending := r.pending[auth.ID]; pending != nil {
 			delete(r.pending, auth.ID)
 			fields := signInLogFields(auth)
