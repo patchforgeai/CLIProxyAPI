@@ -74,6 +74,60 @@ func TestDevyreASignInThatEndsAfterARouterEndedMidRefreshSaysWhy(t *testing.T) {
 	}
 }
 
+// Round 17 of Anvil's convenience audit, A3's review: a router that ended with a refresh on the wire
+// left its entry, and the next marked its answer lost and did nothing more: its token went again
+// when its access token was due, hours on, and a 429 to that try could put the next past the while
+// the provider may still take a spent token (tokenrefresh.LostAnswerTriesBy). The start puts back
+// when the refresh was sent and tries the token at once, its tries kept within that while.
+func TestDevyreALostAnswerARestartLearnsOfIsTriedAtOnceWithinItsWhile(t *testing.T) {
+	dir := t.TempDir()
+	before, _, _, ghost := signInTestManager(t, 3*time.Hour)
+	before.SetRefreshJournal(dir)
+	sentFrom := time.Now()
+	if err := before.journalBegin(currentAuth(t, before, ghost.ID)); err != nil {
+		t.Fatal(err)
+	}
+	sentTo := time.Now()
+	entries := journalEntries(t, dir)
+	if len(entries) != 1 {
+		t.Fatalf("journal while a refresh is on the wire = %v", entries)
+	}
+	for _, entry := range entries {
+		if entry.Sent.Before(sentFrom.Truncate(time.Second)) || entry.Sent.After(sentTo) {
+			t.Fatalf("the entry says it was sent at %s, want between %s and %s", entry.Sent, sentFrom, sentTo)
+		}
+	}
+
+	limited := &tokenrefresh.Failure{Provider: "claude", Kind: tokenrefresh.KindRateLimited, Status: 429, Wait: time.Hour, Said: true}
+	manager, executor, _, auth := signInTestManager(t, 3*time.Hour, limited)
+	manager.SetRefreshJournal(dir)
+	got := currentAuth(t, manager, auth.ID)
+	lostAt := got.devyreSignIn.lostAt
+	if lostAt.Before(sentFrom.Truncate(time.Second)) || lostAt.After(sentTo) {
+		t.Fatalf("lost at %s after the start, want when the refresh was sent (%s)", lostAt, sentFrom)
+	}
+	now := time.Now()
+	if !manager.shouldRefresh(got, now) {
+		t.Fatal("the lost answer's token is not due at the start")
+	}
+	if at, ok := nextRefreshCheckAt(now, got, time.Minute); !ok || at.After(now) {
+		t.Fatalf("its first refresh check at %s (%t), want now", at, ok)
+	}
+	if status := SignInStatusOf(got); status.State != SignInFine {
+		t.Fatalf("sign-in %+v at the start, want fine: nothing failed that the start knows of", status)
+	}
+
+	// Tried, a 429 of an hour: the next try stays within the while, as one lost on the wire does.
+	manager.refreshAuth(context.Background(), auth.ID)
+	if calls := executor.calls.Load(); calls != 1 {
+		t.Fatalf("the token was tried %d times, want once", calls)
+	}
+	got = currentAuth(t, manager, auth.ID)
+	if want := lostAt.Add(tokenrefresh.LostAnswerTriesBy - tokenrefresh.LastTryLead); !got.NextRefreshAfter.Equal(want) {
+		t.Fatalf("next try at %s after the 429, want %s, within the while for the lost answer's token", got.NextRefreshAfter, want)
+	}
+}
+
 func TestDevyreASignInThatEndsAfterAnAnswerLostOnTheWireSaysWhy(t *testing.T) {
 	lost := &tokenrefresh.Failure{Provider: "claude", Kind: tokenrefresh.KindLost, Err: errors.New("read: connection reset")}
 	refused := &tokenrefresh.Failure{Provider: "claude", Kind: tokenrefresh.KindRefused, Status: 400, Code: "invalid_grant", Description: "Refresh token not found or invalid"}

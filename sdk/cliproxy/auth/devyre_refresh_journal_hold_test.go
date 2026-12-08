@@ -144,6 +144,56 @@ func TestDevyreARefreshThatCannotBeJournaledGoesAtItsLastMoment(t *testing.T) {
 	}
 }
 
+// Round 17 of Anvil's convenience audit, A3's review: a lost answer's token is tried again within
+// tokenrefresh.LostAnswerTriesBy of it, which the journal's hold kept to its access token's last
+// moment instead: an answer lost 43 and a half minutes before, the journal unwritable and three
+// hours left on the access token, the refresh went three hours later, past the provider's while.
+// Held, its last moment is the earlier of the two (refreshEnds.lastHeld), as a 429's hold's is.
+func TestDevyreARefreshHeldForItsJournalGoesWithinALostAnswersWhile(t *testing.T) {
+	fullDisk(t)
+	hook := logtest.NewGlobal()
+	t.Cleanup(func() { log.StandardLogger().ReplaceHooks(make(log.LevelHooks)) })
+	lostAgo := func(manager *Manager, id string, ago time.Duration) time.Time {
+		t.Helper()
+		lostAt := time.Now().Add(-ago)
+		manager.mu.Lock()
+		manager.auths[id].devyreSignIn = signInRetry{reason: tokenrefresh.KindLost, since: lostAt, failures: 1, lostAt: lostAt}
+		manager.mu.Unlock()
+		return lostAt
+	}
+
+	// Its while ends in a minute and a half, within LastTryLead: sent now, unjournaled, said why.
+	manager, executor, _, auth := signInTestManager(t, 3*time.Hour)
+	manager.SetRefreshJournal(t.TempDir())
+	lostAgo(manager, auth.ID, 43*time.Minute+30*time.Second)
+	manager.refreshAuth(context.Background(), auth.ID)
+	if calls := executor.calls.Load(); calls != 1 {
+		t.Fatalf("an answer lost 43.5 minutes ago: sent %d times, want once, unjournaled, before its while ends", calls)
+	}
+	said := false
+	for _, entry := range hook.AllEntries() {
+		if entry.Level == log.WarnLevel && strings.Contains(entry.Message, "sent unjournaled: the while for its lost answer's token ends") {
+			said = true
+		}
+	}
+	if !said {
+		t.Fatal("the log does not say the refresh went unjournaled for its lost answer's while")
+	}
+
+	// Its while's last moment half a minute ahead, its tries a minute apart: held until that moment.
+	held, heldExecutor, _, heldAuth := signInTestManager(t, 3*time.Hour)
+	held.SetRefreshJournal(t.TempDir())
+	lostAt := lostAgo(held, heldAuth.ID, 42*time.Minute+30*time.Second)
+	held.devyre.journal.held = map[string]*journalHold{heldAuth.ID: {since: time.Now(), tries: 9}}
+	before := time.Now()
+	held.refreshAuth(context.Background(), heldAuth.ID)
+	last := lostAt.Add(tokenrefresh.LostAnswerTriesBy - tokenrefresh.LastTryLead)
+	got := currentAuth(t, held, heldAuth.ID)
+	if heldExecutor.calls.Load() != 0 || got.NextRefreshAfter.After(last) || got.NextRefreshAfter.Before(before) {
+		t.Fatalf("held 42.5 minutes after the lost answer: sent %d, next try %s, want held until %s at the latest", heldExecutor.calls.Load(), got.NextRefreshAfter, last)
+	}
+}
+
 // A refresh held for its journal says nothing of the sign-in to whoever asked: no answer came, the
 // token is unspent (a read's renewal spends nothing on it).
 func TestDevyreARefreshHeldForItsJournalIsNoAnswer(t *testing.T) {

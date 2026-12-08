@@ -36,6 +36,7 @@ package auth
 // incident a sign-out of every account). Only the provider's own answer to a refresh ends one.
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"time"
@@ -150,6 +151,76 @@ type signInRetry struct {
 	failures int
 	// askedUntil: the provider named until when to wait, at a 429 (SignInStatus.AskedUntil).
 	askedUntil time.Time
+	// lostAt: when a refresh with the credential's refresh token lost its answer, the provider
+	// perhaps having spent the token; kept through the failures after it until one is answered.
+	// Its next tries go within tokenrefresh.LostAnswerTriesBy of it (lostAnswerEnds).
+	lostAt time.Time
+}
+
+// lostAnswerEnds is until when the refresh token of auth's refresh whose answer was lost may still
+// be taken (tokenrefresh.LostAnswerTriesBy after it); false where none was lost.
+func lostAnswerEnds(auth *Auth) (time.Time, bool) {
+	if auth == nil || auth.devyreSignIn.lostAt.IsZero() {
+		return time.Time{}, false
+	}
+	return auth.devyreSignIn.lostAt.Add(tokenrefresh.LostAnswerTriesBy), true
+}
+
+// refreshEnds are the moments by which a refresh of a credential goes whatever holds it, each its
+// last try tokenrefresh.LastTryLead before it: its access token's end, and the end of the while in
+// which its provider may still take a lost answer's token (lostAnswerEnds). A 429's hold on the
+// provider lets the refresh through at either (context), and the journal's hold sends it
+// unjournaled at the first (journalBeforeSend): the two holds read the same moments (round 17 of
+// Anvil's convenience audit, A3's review: the journal's held a lost answer's token until its
+// access token's last moment, hours past the provider's while).
+type refreshEnds struct {
+	// access is when the access token ends; zero where none is known.
+	access time.Time
+	// lost is when the while for a lost answer's token ends; zero where none was lost.
+	lost time.Time
+}
+
+// refreshEndsOf reads auth's refreshEnds.
+func refreshEndsOf(auth *Auth) refreshEnds {
+	var ends refreshEnds
+	if auth == nil {
+		return ends
+	}
+	if at, ok := auth.AccessTokenExpirationTime(); ok {
+		ends.access = at
+	}
+	if at, ok := lostAnswerEnds(auth); ok {
+		ends.lost = at
+	}
+	return ends
+}
+
+// context tells a refresh the moments (tokenrefresh.WithAccessEnds, WithLostAnswerEnds): its last
+// try before each goes through a 429's hold on the provider.
+func (e refreshEnds) context(ctx context.Context) context.Context {
+	if !e.access.IsZero() {
+		ctx = tokenrefresh.WithAccessEnds(ctx, e.access)
+	}
+	if !e.lost.IsZero() {
+		ctx = tokenrefresh.WithLostAnswerEnds(ctx, e.lost)
+	}
+	return ctx
+}
+
+// lastHeld is the latest moment at now until which a refresh may be held: LastTryLead before the
+// access token's end, or before the lost answer's while ends where that is earlier and still ahead;
+// with what that moment is. False where no access token is known.
+func (e refreshEnds) lastHeld(now time.Time) (time.Time, string, bool) {
+	if e.access.IsZero() {
+		return time.Time{}, "", false
+	}
+	last, what := e.access.Add(-tokenrefresh.LastTryLead), "its access token ends"
+	if e.lost.After(now) {
+		if lost := e.lost.Add(-tokenrefresh.LastTryLead); lost.Before(last) {
+			last, what = lost, "the while for its lost answer's token ends"
+		}
+	}
+	return last, what, true
 }
 
 func (r signInRetry) active() bool { return r.reason != "" }

@@ -47,11 +47,15 @@ import (
 const RefreshJournalName = ".devyre-refreshes"
 
 // journalEntry is one credential's refresh whose answer has not landed: the digest of the refresh
-// token it was sent with (empty once that refresh is settled), and whether its answer is known lost
-// (the router ended before it landed, or it was lost on the wire); and the newest answer whose save
-// has not landed, while the auth files are sealed.
+// token it was sent with (empty once that refresh is settled), when it was first sent with that
+// token, and whether its answer is known lost (the router ended before it landed, or it was lost on
+// the wire); and the newest answer whose save has not landed, while the auth files are sealed.
 type journalEntry struct {
-	Token  string         `json:"token,omitempty"`
+	Token string `json:"token,omitempty"`
+	// Sent is when a refresh first went with Token, from which the provider may have spent it: a
+	// lost answer's while counts from there after a start (tokenrefresh.LostAnswerTriesBy). Zero in
+	// a journal from a router before round 17 of Anvil's convenience audit.
+	Sent   time.Time      `json:"sent,omitzero"`
 	Lost   bool           `json:"lost,omitempty"`
 	Answer *journalAnswer `json:"answer,omitempty"`
 }
@@ -133,9 +137,10 @@ var journalWriteFile = authseal.WriteFile
 var ErrRefreshUnjournaled = fmt.Errorf("the refresh journal cannot be written, no refresh is sent while the access token runs: %w", tokenrefresh.ErrNotSent)
 
 // SetRefreshJournal keeps the journal in dir (the auth folder), and reads what a router before
-// left in it: each refresh there is an answer that never landed, and each answer kept there whose
-// save never landed is put back in its credential and saved (restoreJournaledAnswers). The
-// credentials are loaded first (Manager.Load).
+// left in it: each refresh there is an answer that never landed, tried again at once while the
+// provider may still take its token (restoreLostAnswers), and each answer kept there whose save
+// never landed is put back in its credential and saved (restoreJournaledAnswers). The credentials
+// are loaded first (Manager.Load), and the refreshes start after (StartAutoRefresh).
 func (m *Manager) SetRefreshJournal(dir string) {
 	if m == nil || dir == "" {
 		return
@@ -148,16 +153,16 @@ func (m *Manager) SetRefreshJournal(dir string) {
 	if data, err := authseal.ReadFile(j.path); err == nil {
 		_ = json.Unmarshal(data, &kept)
 	}
-	lost := 0
+	lost := make(map[string]journalEntry)
 	for index, entry := range kept {
 		if entry.Token != "" {
 			entry.Lost = true
-			lost++
+			lost[index] = entry
 		}
 		putJournalEntry(j.entries, index, entry)
 	}
-	if lost > 0 {
-		log.WithFields(log.Fields{"credentials": lost}).
+	if len(lost) > 0 {
+		log.WithFields(log.Fields{"credentials": len(lost)}).
 			Info("the last router ended before the answers of some refreshes reached their token files")
 	}
 	answers := make(map[string]journalAnswer)
@@ -167,7 +172,46 @@ func (m *Manager) SetRefreshJournal(dir string) {
 		}
 	}
 	j.mu.Unlock()
+	m.restoreLostAnswers(lost, time.Now())
 	m.restoreJournaledAnswers(answers)
+}
+
+// restoreLostAnswers notes each refresh a router before sent and never had the answer of (lost, by
+// index) on its credential, where the token file still holds the refresh token it went with: its
+// answer was lost when it was sent (the entry's Sent; the start, for a journal that kept none), and
+// its token is tried again at the first refresh pass, due or not, within the while the provider may
+// still take it (lostAnswerEnds, shouldRefresh), as one lost on the wire is (round 17 of Anvil's
+// convenience audit, A3's review: the start marked it lost and nothing more, so its next try came
+// when the access token was due, and a 429 to it might put the one after past the while). The
+// sign-in is not retrying for it: nothing failed that the start knows of.
+func (m *Manager) restoreLostAnswers(lost map[string]journalEntry, now time.Time) {
+	if len(lost) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, auth := range m.auths {
+		if auth == nil {
+			continue
+		}
+		entry, ok := lost[auth.SignInIndex()]
+		if !ok || entry.Token != tokenDigest(authRefreshToken(auth)) || !auth.devyreSignIn.lostAt.IsZero() {
+			continue
+		}
+		// Answered, its answer's save never landed: put back, nothing lost (restoreJournaledAnswers).
+		if entry.Answer != nil && slices.Contains(entry.Answer.Replaces, entry.Token) {
+			continue
+		}
+		auth.devyreSignIn.lostAt = entry.Sent
+		if entry.Sent.IsZero() || entry.Sent.After(now) {
+			auth.devyreSignIn.lostAt = now
+		}
+		auth.NextRefreshAfter = time.Time{}
+		fields := signInLogFields(auth)
+		fields["step"] = "restore"
+		fields["lost_at"] = auth.devyreSignIn.lostAt.UTC().Format(time.RFC3339)
+		log.WithFields(fields).Infof("the refresh of %s that the last router sent at %s lost its answer: tried again now, while the provider may still take its token", signInName(auth), auth.devyreSignIn.lostAt.UTC().Format(time.RFC3339))
+	}
 }
 
 // restoreJournaledAnswers puts each answer the journal kept back in its credential (by index),
@@ -300,8 +344,9 @@ func (m *Manager) journalBegin(auth *Auth) error {
 	index := auth.SignInIndex()
 	previous, had := j.entries[index]
 	entry := previous
-	if token := tokenDigest(authRefreshToken(auth)); entry.Token != token {
-		entry.Token, entry.Lost = token, false // an unsaved answer stays: the file is older
+	if token := tokenDigest(authRefreshToken(auth)); entry.Token != token || entry.Sent.IsZero() {
+		// An unsaved answer stays: the file is older.
+		entry.Token, entry.Lost, entry.Sent = token, entry.Lost && entry.Token == token, time.Now()
 	}
 	j.entries[index] = entry
 	if err := j.writeLocked(); err != nil {
@@ -318,27 +363,30 @@ func (m *Manager) journalBegin(auth *Auth) error {
 // journalBeforeSend journals a refresh of auth about to be sent (journalBegin) and reports whether
 // it is held, with the error the refresh returns. One whose entry cannot be written is not sent
 // while the access token has time: the credential is tried again a second on, doubling to a minute,
-// never past its last moment (LastTryLead before the access token ends), and listed with why the
-// journal cannot be written (PendingSaveOf: "Can't save its sign-in: the disk is full" in a
-// supervising app). At its last moment, with no access token that runs (none known, or one run
-// out), or with one a request just had refused (`refused`: the provider no longer takes it, so the
-// account would fail every request until the disk has room; a read's renewal keeps holding), it
-// goes unjournaled, said in the log: a crash before its answer is saved loses the sign-in, where
-// holding it on would leave the account out.
+// never past its last moment (refreshEnds.lastHeld: LastTryLead before the access token ends, or
+// before the while for a lost answer's token ends where that comes first, as a 429's hold lets it
+// through then), and listed with why the journal cannot be written (PendingSaveOf: "Can't save its
+// sign-in: the disk is full" in a supervising app). At its last moment, with no access token that
+// runs (none known, or one run out), or with one a request just had refused (`refused`: the
+// provider no longer takes it, so the account would fail every request until the disk has room; a
+// read's renewal keeps holding), it goes unjournaled, said in the log: a crash before its answer is
+// saved loses the sign-in, where holding it on would leave the account out.
 func (m *Manager) journalBeforeSend(auth *Auth, now time.Time, refused bool) (bool, error) {
 	errJournal := m.journalBegin(auth)
 	if errJournal == nil {
 		m.endJournalHold(auth, "", nil)
 		return false, nil
 	}
-	ends, ok := auth.AccessTokenExpirationTime()
-	last := ends.Add(-tokenrefresh.LastTryLead)
+	last, what, ok := refreshEndsOf(auth).lastHeld(now)
 	switch {
 	case refused:
 		m.endJournalHold(auth, "a request had its access token refused", errJournal)
 		return false, nil
-	case !ok || ends.IsZero() || !last.After(now):
+	case !ok:
 		m.endJournalHold(auth, "its access token has no time left to wait for the journal", errJournal)
+		return false, nil
+	case !last.After(now):
+		m.endJournalHold(auth, what+", no time left to wait for the journal", errJournal)
 		return false, nil
 	}
 	hold := m.noteJournalHold(auth, errJournal, now)
@@ -362,7 +410,7 @@ func (m *Manager) journalBeforeSend(auth *Auth, now time.Time, refused bool) (bo
 		fields["step"] = "journal"
 		fields["tries"] = hold.tries
 		fields["reason"] = hold.reason
-		log.WithFields(fields).Warnf("the refresh of %s is not sent: its journal entry could not be written (%v); tried again at %s, sent unjournaled at %s at the latest, before its access token ends", signInName(auth), errJournal, next.UTC().Format(time.RFC3339), last.UTC().Format(time.RFC3339))
+		log.WithFields(fields).Warnf("the refresh of %s is not sent: its journal entry could not be written (%v); tried again at %s, sent unjournaled at %s at the latest, before %s", signInName(auth), errJournal, next.UTC().Format(time.RFC3339), last.UTC().Format(time.RFC3339), what)
 	}
 	return true, fmt.Errorf("%w: %w", ErrRefreshUnjournaled, errJournal)
 }

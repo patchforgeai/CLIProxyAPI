@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -101,6 +102,17 @@ const (
 // sign-in retrying, never ended.
 const LastTryLead = 2 * time.Minute
 
+// LostAnswerTriesBy is how long after a refresh whose answer was lost (KindLost: the provider may
+// have taken it, spending its refresh token, and its replacement was in the answer) the same token
+// is tried again at the latest, whatever holds it: inside the while in which the provider may still
+// take a spent refresh token. ChatGPT's is about an hour by an OpenAI engineer's word, which no
+// documentation says (openai/codex#10332, 2026-02-01: the server "allows a refresh token to be used
+// multiple times over a limited time window (on the order of an hour)"); none is known for Claude,
+// where a try in time costs nothing a later one would not. A quarter of an hour short of it, for its
+// "on the order of". Before round 17 of Anvil's convenience audit (A3's review) a 429's hour on the
+// lost answer's next try put that try at about 65 minutes.
+const LostAnswerTriesBy = 45 * time.Minute
+
 // LastTry reports whether a refresh at now is its credential's last before its access token ends
 // at ends: within LastTryLead of it, and not past it.
 func LastTry(ends, now time.Time) bool {
@@ -111,23 +123,50 @@ func LastTry(ends, now time.Time) bool {
 	return left > 0 && left <= LastTryLead
 }
 
-type accessEndsKey struct{}
+type lastTriesKey struct{}
+
+// lastTryBy is a moment by which a credential's refresh goes whatever holds it, and what it is.
+type lastTryBy struct {
+	at   time.Time
+	what string
+}
 
 // WithAccessEnds tells Refresh when the access token of the credential it refreshes ends: its last
 // try before then goes through a 429's hold on the provider (LastTry).
 func WithAccessEnds(ctx context.Context, ends time.Time) context.Context {
+	return withLastTryBy(ctx, ends, "its access token ends")
+}
+
+// WithLostAnswerEnds tells Refresh until when the refresh token of an earlier refresh whose answer
+// was lost may still be taken (LostAnswerTriesBy after it): its last try before then goes through
+// a 429's hold on the provider too (LastTry).
+func WithLostAnswerEnds(ctx context.Context, ends time.Time) context.Context {
+	return withLastTryBy(ctx, ends, "the while for its lost answer's token ends")
+}
+
+func withLastTryBy(ctx context.Context, at time.Time, what string) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, accessEndsKey{}, ends)
+	if at.IsZero() {
+		return ctx
+	}
+	kept, _ := ctx.Value(lastTriesKey{}).([]lastTryBy)
+	return context.WithValue(ctx, lastTriesKey{}, append(slices.Clone(kept), lastTryBy{at: at, what: what}))
 }
 
-func accessEndsOf(ctx context.Context) time.Time {
+// lastTryOf is the moment, of those ctx carries, whose last try a refresh at now is (LastTry).
+func lastTryOf(ctx context.Context, now time.Time) (lastTryBy, bool) {
 	if ctx == nil {
-		return time.Time{}
+		return lastTryBy{}, false
 	}
-	ends, _ := ctx.Value(accessEndsKey{}).(time.Time)
-	return ends
+	kept, _ := ctx.Value(lastTriesKey{}).([]lastTryBy)
+	for _, by := range kept {
+		if LastTry(by.at, now) {
+			return by, true
+		}
+	}
+	return lastTryBy{}, false
 }
 
 // Refuses reports whether a failed refresh with status was the token endpoint's own refusal of
@@ -501,16 +540,17 @@ func slotsOf(provider string) chan struct{} {
 }
 
 // heldFailure is the failure of a refresh an earlier 429 holds the provider from sending, nil when
-// none does, or when it is its credential's last try before its access token ends (LastTry), which
-// goes through the hold.
+// none does, or when it is its credential's last try before its access token ends, or before the
+// while for a lost answer's token ends (LastTry, WithAccessEnds, WithLostAnswerEnds), which goes
+// through the hold.
 func heldFailure(ctx context.Context, x Exchange) error {
 	until := HeldUntil(x.Provider)
 	if until.IsZero() {
 		return nil
 	}
-	if ends := accessEndsOf(ctx); LastTry(ends, now()) {
+	if by, ok := lastTryOf(ctx, now()); ok {
 		log.WithFields(log.Fields{"provider": x.Provider, "auth_index": x.Account}).
-			Infof("token refresh of %s %s goes through the hold on %s until %s: its access token ends at %s", x.Provider, x.Account, x.Provider, until.UTC().Format(time.RFC3339), ends.UTC().Format(time.RFC3339))
+			Infof("token refresh of %s %s goes through the hold on %s until %s: %s at %s", x.Provider, x.Account, x.Provider, until.UTC().Format(time.RFC3339), by.what, by.at.UTC().Format(time.RFC3339))
 		return nil
 	}
 	return &Failure{

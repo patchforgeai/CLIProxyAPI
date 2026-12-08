@@ -285,3 +285,65 @@ func TestDevyreTheNextTryComesBeforeTheAccessTokenEnds(t *testing.T) {
 		}
 	}
 }
+
+// lostAnswer answers a refresh's request with a 200 that carries no access token: an answer
+// that cannot be read, which may have rotated the token (tokenrefresh.KindLost).
+func lostAnswer(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{}`))
+}
+
+// A lost answer's token is tried again while the provider may still take it (round 17 of Anvil's
+// convenience audit, A3's review): the next try after a 429 of an hour on its retry comes within
+// tokenrefresh.LostAnswerTriesBy of the lost answer, not the hour's end (before, about 65 minutes
+// after it, where ChatGPT's while for a spent token is about an hour by OpenAI's word), and it goes
+// through the provider's hold. A provider that takes the spent token there answers it, and the
+// sign-in is fine again.
+func TestDevyreALostAnswersTokenIsTriedAgainWithinItsWhile(t *testing.T) {
+	endpoint := newTokenEndpoint(t, lostAnswer)
+	manager, ids := holdTestManager(t, endpoint, -time.Hour)
+	id := ids[0]
+
+	lostAt := time.Now()
+	manager.refreshAuth(context.Background(), id)
+	got := currentAuth(t, manager, id)
+	if status := SignInStatusOf(got); status.State != SignInRetrying || status.Reason != tokenrefresh.KindLost {
+		t.Fatalf("after the lost answer: %+v, want retrying (lost)", status)
+	}
+	if wait := got.NextRefreshAfter.Sub(lostAt); wait < refreshFailureBackoff-2*time.Second || wait > refreshFailureBackoff+2*time.Second {
+		t.Fatalf("after the lost answer: next try in %s, want %s", wait, refreshFailureBackoff)
+	}
+
+	// Its next try meets a 429 that asks for an hour: the try after it comes by the lost answer's
+	// while, LastTryLead before it ends, not an hour on.
+	endpoint.answerWith(limitedFor("3600"))
+	manager.refreshAuth(context.Background(), id)
+	if endpoint.calls.Load() != 2 {
+		t.Fatalf("the token endpoint was asked %d times, want twice", endpoint.calls.Load())
+	}
+	got = currentAuth(t, manager, id)
+	if status := SignInStatusOf(got); status.State != SignInRetrying || status.Reason != tokenrefresh.KindRateLimited || hasEndedSignIn(got) {
+		t.Fatalf("after the 429: %+v, want retrying (rate_limited)", status)
+	}
+	if latest := lostAt.Add(tokenrefresh.LostAnswerTriesBy - tokenrefresh.LastTryLead + 2*time.Second); got.NextRefreshAfter.After(latest) {
+		t.Fatalf("after the 429: next try %s after the lost answer, want by %s", got.NextRefreshAfter.Sub(lostAt), tokenrefresh.LostAnswerTriesBy-tokenrefresh.LastTryLead)
+	}
+
+	// That try comes, the provider's hold still on: it goes through it, and the provider, taking
+	// the spent token within its while, answers.
+	manager.mu.Lock()
+	manager.auths[id].devyreSignIn.lostAt = time.Now().Add(-(tokenrefresh.LostAnswerTriesBy - 90*time.Second))
+	manager.auths[id].NextRefreshAfter = time.Now().Add(-time.Second)
+	manager.mu.Unlock()
+	if tokenrefresh.HeldUntil("claude").IsZero() {
+		t.Fatal("the 429's hour no longer holds the provider")
+	}
+	endpoint.answerWith(refreshedTokens)
+	manager.refreshAuth(context.Background(), id)
+	if endpoint.calls.Load() != 3 {
+		t.Fatal("the lost answer's last try within its while was held")
+	}
+	if status := SignInStatusOf(currentAuth(t, manager, id)); status.State != SignInFine {
+		t.Fatalf("after its last try within the while worked: %+v, want fine", status)
+	}
+}

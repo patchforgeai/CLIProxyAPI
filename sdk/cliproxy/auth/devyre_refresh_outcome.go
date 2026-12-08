@@ -187,12 +187,16 @@ func applyRefreshFailure(current *Auth, err error, failedAccessToken string, now
 	current.LastError = refreshErrorFromError(err)
 	// Counted by the sign-in's own state, which the same tokens read again keep: the file's
 	// first read after a start replaces the credential, RefreshFailures with it.
-	failures, since := 1, now
+	// A lost answer a start put back is kept too, though nothing failed before (restoreLostAnswers).
+	failures, since, lostAt := 1, now, current.devyreSignIn.lostAt
 	if retry := current.devyreSignIn; retry.active() {
 		failures, since = retry.failures+1, retry.since
 	}
+	if outcome.kind == tokenrefresh.KindLost && lostAt.IsZero() {
+		lostAt = now
+	}
 	current.RefreshFailures = failures
-	current.devyreSignIn = signInRetry{reason: outcome.kind, answer: outcome.answer, since: since, failures: failures}
+	current.devyreSignIn = signInRetry{reason: outcome.kind, answer: outcome.answer, since: since, failures: failures, lostAt: lostAt}
 	if outcome.kind == tokenrefresh.KindRateLimited && outcome.said && outcome.wait > 0 {
 		// The provider named until when (a Retry-After), which the listing says as its own: the
 		// next try may come sooner (a last try before the access token ends) or later (an hour at
@@ -205,6 +209,13 @@ func applyRefreshFailure(current *Auth, err error, failedAccessToken string, now
 		result.persist = current.Clone()
 	}
 	nextTry := now.Add(passingRefreshBackoff(outcome, failures))
+	if ends, ok := lostAnswerEnds(current); ok && ends.After(now) {
+		// A lost answer's token is tried again while the provider may still take it, through any
+		// 429's hold (tokenrefresh.LostAnswerTriesBy): a provider that gives a spent token a while,
+		// as ChatGPT's does by OpenAI's word, answers it there, and none later. Once that while
+		// has passed the tries go as before.
+		nextTry = nextTryBeforeEnd(nextTry, ends, now, outcome.kind)
+	}
 	switch {
 	case isDisabled:
 		current.Unavailable = true

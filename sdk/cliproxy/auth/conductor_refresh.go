@@ -125,6 +125,11 @@ func (m *Manager) shouldRefresh(a *Auth, now time.Time) bool {
 	if !a.NextRefreshAfter.IsZero() && now.Before(a.NextRefreshAfter) {
 		return false
 	}
+	// devyre: a lost answer's token is tried again as its wait allows, due or not
+	// (restoreLostAnswers, lostAnswerEnds).
+	if !a.devyreSignIn.lostAt.IsZero() {
+		return true
+	}
 	if evaluator, ok := a.Runtime.(RefreshEvaluator); ok && evaluator != nil {
 		return evaluator.ShouldRefresh(now, a)
 	}
@@ -631,10 +636,10 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 
 	base := auth.Clone()
 	// devyre: its last try before its access token ends goes through a 429's hold on the provider
-	// (tokenrefresh.LastTryLead).
-	if ends, ok := base.AccessTokenExpirationTime(); ok && !ends.IsZero() {
-		ctx = tokenrefresh.WithAccessEnds(ctx, ends)
-	}
+	// (tokenrefresh.LastTryLead), and so does its last try while the provider may still take a lost
+	// answer's token (tokenrefresh.LostAnswerTriesBy): the moments the journal's hold reads too
+	// (refreshEnds).
+	ctx = refreshEndsOf(base).context(ctx)
 	// devyre: its answer is journaled until it lands, and one that cannot be journaled is not sent
 	// while its access token has time, which one a request just had refused has not
 	// (devyre_refresh_journal.go).
