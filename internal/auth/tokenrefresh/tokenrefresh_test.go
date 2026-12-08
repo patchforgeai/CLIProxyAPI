@@ -33,10 +33,9 @@ func refreshOnce(t *testing.T, provider string, send func(context.Context) (*htt
 	t.Helper()
 	var calls int32
 	answer, err := Refresh(context.Background(), Exchange{
-		Provider:         provider,
-		Account:          "account.json",
-		RefreshToken:     "rt-" + t.Name(),
-		UnauthorizedEnds: provider == "codex", // as the provider packages set it
+		Provider:     provider,
+		Account:      "account.json",
+		RefreshToken: "rt-" + t.Name(),
 		Send: func(ctx context.Context) (*http.Response, error) {
 			atomic.AddInt32(&calls, 1)
 			return send(ctx)
@@ -73,7 +72,14 @@ func TestAnswersSayWhatTheyMeanForTheSignIn(t *testing.T) {
 		{"openai's spent token", "codex", 401, `{"error":{"code":"refresh_token_reused","message":"already used"}}`, nil, KindReused, true, 1},
 		{"openai's spent token, flat", "codex", 400, `{"error":"invalid_grant","code":"refresh_token_reused"}`, nil, KindReused, true, 1},
 		{"openai's revoked sign-in", "codex", 401, `{"error":{"code":"refresh_token_invalidated"}}`, nil, KindRevoked, true, 1},
-		{"a 401 that names nothing, from OpenAI", "codex", 401, `{"error":{"message":"Unauthorized"}}`, nil, KindRefused, true, 1},
+		{"openai's 401 invalid_grant", "codex", 401, `{"error":"invalid_grant","error_description":"Unknown or invalid refresh token."}`, nil, KindRefused, true, 1},
+		// Round 18 of Anvil's convenience audit, F7: a 401 from OpenAI's token endpoint that names
+		// no end of the token passes, as Claude's does. Codex reads every 401 as the end, which an
+		// incident at that endpoint would make every ChatGPT account's on every computer.
+		{"a 401 that names nothing, from OpenAI", "codex", 401, `{"error":{"message":"Unauthorized"}}`, nil, KindRejected, false, 1},
+		{"an empty 401, from OpenAI's endpoint", "codex", 401, ``, nil, KindRejected, false, 1},
+		{"a 401 with a code that names no end, from OpenAI", "codex", 401, `{"error":{"code":"unauthorized","message":"Could not validate the request"}}`, nil, KindRejected, false, 1},
+		{"an edge proxy's 401 page, before OpenAI's endpoint", "codex", 401, `<html><body>401 Authorization Required</body></html>`, nil, KindRejected, false, 1},
 		// Claude Code reads a 401 as a dead token only with an invalid_grant.
 		{"an empty 401, from Claude's endpoint", "claude", 401, ``, nil, KindRejected, false, 1},
 		{"an edge proxy's 401 page", "claude", 401, `<html><body>401 Authorization Required</body></html>`, nil, KindRejected, false, 1},
@@ -462,7 +468,7 @@ func TestA429WithoutRetryAfterHoldsAMinuteDoublingUntilARefreshWorks(t *testing.
 	clock := clockAt(t, start)
 	var calls atomic.Int32
 	refresh := func(answer func() *http.Response) error {
-		_, err := Refresh(context.Background(), Exchange{Provider: "codex", Account: "a", RefreshToken: "rt", UnauthorizedEnds: true, Send: limitedTo(&calls, answer)})
+		_, err := Refresh(context.Background(), Exchange{Provider: "codex", Account: "a", RefreshToken: "rt", Send: limitedTo(&calls, answer)})
 		return err
 	}
 	unsaid := limitedAnswer(http.Header{})

@@ -312,8 +312,8 @@ These are all the upstream files the fork edits. Each edit is a small hunk, mark
 | `internal/api/handlers/management/auth_files_fields.go` | `setSourceAuthFileDisabled` reads and writes through `authseal`, `mergeExistingAuthFileMetadata` and `saveTokenRecord` read through `authseal.ReadFile`. |
 | `internal/api/handlers/management/auth_files_provider_oauth.go` | `RequestAnthropicToken`, `RequestCodexToken` and `RequestAntigravityToken` read `redirect_port` first (`devyreOAuthRedirect`; Antigravity's redirect is `antigravity.LoopbackRedirectURI`, in `internal/auth/antigravity/devyre_redirect.go`), and build the authorize URL and exchange the code through `devyreClaudeAuthURL`/`devyreClaudeExchange` and `devyreCodexAuthURL`/`devyreCodexExchange`, which fall back to upstream's calls without it. `RequestAnthropicToken` reads `long_lived` (`devyreClaudeLongLived`), passes it to both, and ends the long-lived token a sign-in replaces once the new one is saved. |
 | `internal/auth/claude/anthropic_auth.go` | `GenerateAuthURL` and `ExchangeCodeForTokens` became wrappers passing `RedirectURI` to unexported `generateAuthURL` and `exchangeCodeForTokens`, which take the redirect as a parameter. `RefreshTokens` takes the credential's name and sends its request through `tokenrefresh.Refresh`, without the profile lookup; the refresh's own block, single flight and retry loop (`RefreshTokensWithRetry`) are gone. `generateAuthURL` takes the scope, `exchangeCodeForTokens` whether the token is long-lived (`expires_in` in its body, `devyreLongLivedTokenData`, `devyreLongLivedLookup` in place of the companion lookups), and the answer's `scope` is read. |
-| `internal/auth/codex/openai_auth.go` | `GenerateAuthURL` became a wrapper passing `RedirectURI` to an unexported `generateAuthURL`. `RefreshTokens` takes the credential's name and sends its request through `tokenrefresh.Refresh`; its single flight and retry loop (`RefreshTokensWithRetry`, `isNonRetryableRefreshErr`) are gone. |
-| `internal/auth/claude/anthropic_auth_test.go`, `internal/auth/codex/openai_auth_test.go` | The refresh tests call `RefreshTokens` with a credential name and reset `tokenrefresh`; a Claude refresh no longer looks the profile up; ChatGPT's no longer replays a lost answer, honours Retry-After and names the end of a sign-in. |
+| `internal/auth/codex/openai_auth.go` | `GenerateAuthURL` became a wrapper passing `RedirectURI` to an unexported `generateAuthURL`. `RefreshTokens` takes the credential's name and sends its request through `tokenrefresh.Refresh`, which reads its 401 as Claude's (an end only where its code names one); its single flight and retry loop (`RefreshTokensWithRetry`, `isNonRetryableRefreshErr`) are gone. |
+| `internal/auth/claude/anthropic_auth_test.go`, `internal/auth/codex/openai_auth_test.go` | The refresh tests call `RefreshTokens` with a credential name and reset `tokenrefresh`; a Claude refresh no longer looks the profile up; ChatGPT's no longer replays a lost answer, honours Retry-After and names the end of a sign-in, and its 401 ends the sign-in only where its code names the token ended, a bare one on several accounts at once passing (round 18 of Anvil's convenience audit, F7). |
 | `internal/runtime/executor/claude_executor_auth.go`, `codex_executor_auth.go`, `cmd/fetch_codex_models/main.go` | Call `RefreshTokens` with the credential's name. The executors keep the answer's end of the sign-in (`NoteSignInEnd`). Claude's looks the profile up in `AfterRefresh` (`RefreshFollower`), once the rotated tokens are saved. `isClaudeSetupToken` reads a setup token's marks and scope through `cliproxyauth.SetupTokenMarked`. |
 | `internal/auth/claude/token.go`, `internal/auth/codex/token.go`, `internal/auth/kimi/token.go`, `internal/auth/xai/token.go`, `internal/auth/vertex/vertex_credentials.go` | `SaveTokenToFile` writes through `authseal.WriteJSON` (the bytes its encoder wrote, sealed with a key, replaced atomically) in place of `os.Create` and the encoder. Claude's and Codex's storages carry `RefreshTokenExpiresAt` (`refresh_token_expires_at`). `ClaudeTokenStorage` also keeps a long-lived token's `scope`, `setup_token` and `revocation_token`. |
 | `internal/auth/claude/anthropic.go`, `internal/auth/codex/openai.go` | `ClaudeTokenData` and `CodexTokenData` carry `RefreshTokenExpiresAt`, which the code exchange sets from the answer's `refresh_token_expires_in`, `CreateTokenStorage` copies and `UpdateTokenStorage` keeps the earlier of (`tokenrefresh.EndAfterRefresh`). `ClaudeTokenData` also carries a long-lived token's `Scope`, `LongLived` and `RevocationToken`. |
@@ -465,10 +465,13 @@ file's creation time across a sign-in again.
 
 A refresh the provider refused for good ends the sign-in (`devyre_refresh_outcome.go`): Claude's
 "Refresh token expired" (`invalid_grant`), OpenAI's `refresh_token_expired`, `refresh_token_reused`
-and `refresh_token_invalidated`, Claude's `account_on_hold`, any other `invalid_grant` (a 429 is
-always a 429, whatever its body names), and any 401 from OpenAI's token endpoint, as Codex reads it
-(`Exchange.UnauthorizedEnds`). A 401 from Claude's without an `invalid_grant` (an empty body, an
-edge proxy's page) is passing: Claude Code reads a 401 as a dead token only with one. The credential is never refreshed again until its tokens change, its status says
+and `refresh_token_invalidated`, Claude's `account_on_hold`, and any other `invalid_grant` (a 429
+is always a 429, whatever its body names). A 401 from either provider's token endpoint that names no
+end of the token (an empty body, an edge proxy's page, OpenAI's `{"error":{"message":"Unauthorized"}}`)
+is passing (`KindRejected`): tried again on the schedule of the rest, and its run of refusals, which
+Anvil judges with the provider's other accounts' (a run on several accounts at once is the
+provider's incident and offers no sign-in; one alone for hours offers one), never the end of the
+sign-in. The credential is never refreshed again until its tokens change, its status says
 `sign-in ended by the provider (time limit)` (or `refresh token reused`, `revoked`, `account on
 hold`, `refresh token refused`), and its token file keeps `sign_in_ended` (why, the provider's
 answer, when), so a restart sends the dead token neither. An access token that has not run out
@@ -487,8 +490,11 @@ the refresh token dead and asks for `/login` on every 400 or 401 `invalid_grant`
 description; it records "Refresh token expired" alone as the sign-in's time limit, and names
 "Refresh token not found or invalid" (a spent or revoked token), "No organization associated with
 this token", "No account associated with this token" and `account_on_hold` as the others. Codex
-0.162.1 ends the sign-in on every 401 from OpenAI's token endpoint, which the fork follows for
-ChatGPT alone. Within this router a refresh token
+0.162.1 ends the sign-in on every 401 from OpenAI's token endpoint, which the fork followed for
+ChatGPT until round 18 of Anvil's convenience audit (F7): an incident at that endpoint answering
+401 would have ended every ChatGPT account's sign-in on every computer at once. A 401 ends it now
+only where its code names the token ended (`refresh_token_expired`, `_reused`, `_invalidated`, an
+`invalid_grant`), as Claude Code reads Claude's. Within this router a refresh token
 is never sent twice at once (a single flight a token and a lock a credential), so an
 `invalid_grant` cannot be a race with itself; the one way it follows a refresh that worked is an
 answer lost on the way back, after which the token is spent for good too. The status still

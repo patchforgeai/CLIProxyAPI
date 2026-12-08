@@ -69,9 +69,7 @@ const (
 	KindRevoked Kind = "revoked"
 	// The provider put the account on hold (Claude's account_on_hold). Terminal.
 	KindOnHold Kind = "on_hold"
-	// Any other invalid_grant, or a 401 from a token endpoint whose client reads every 401 as
-	// final (Exchange.UnauthorizedEnds): the provider refuses this refresh token and always will.
-	// Terminal.
+	// Any other invalid_grant: the provider refuses this refresh token and always will. Terminal.
 	KindRefused Kind = "refused"
 
 	// The request never reached the server (DNS, dial, TLS handshake): the token is unspent.
@@ -91,7 +89,10 @@ const (
 	// round 14 of Anvil's convenience audit (A/B's F2) it was read as Cloudflare's, and a
 	// supervising app said "sent a check page" of it.
 	KindForbidden Kind = "forbidden"
-	// Another 4xx the provider named no grant error for (Claude's 401 without one included).
+	// Another 4xx the provider named no grant error for: a 401 without one included, from either
+	// provider's token endpoint (Claude's, and since round 18 of Anvil's convenience audit, F7,
+	// ChatGPT's, which had ended the sign-in on any 401). Passing: retried on the schedule of the
+	// rest, its run of refusals judged with the provider's other accounts' (Refuses).
 	KindRejected Kind = "rejected"
 )
 
@@ -441,11 +442,6 @@ type Exchange struct {
 	Send func(ctx context.Context) (*http.Response, error)
 	// Read reads an answer's body; io.ReadAll when nil.
 	Read func(*http.Response) ([]byte, error)
-	// UnauthorizedEnds: a 401 from the token endpoint ends the sign-in whatever its body says,
-	// as the provider's own client reads it (Codex 0.162.1: every 401 at a refresh is
-	// permanent). Without it a 401 ends it only with an invalid_grant (Claude Code 2.1.332); one
-	// without (an empty body, an edge proxy's page) is passing.
-	UnauthorizedEnds bool
 }
 
 var (
@@ -852,8 +848,6 @@ func answerFailure(x Exchange, resp *http.Response, body []byte) *Failure {
 		if strings.EqualFold(failure.Description, claudeEnded) {
 			failure.Kind = KindEnded
 		}
-	case status == http.StatusUnauthorized && x.UnauthorizedEnds:
-		failure.Kind = KindRefused
 	case status >= 500:
 		failure.Kind = KindServer
 	case status == http.StatusForbidden && pageInPlace(body):

@@ -211,8 +211,10 @@ func (o *CodexAuth) RefreshTokens(ctx context.Context, account, refreshToken str
 		Provider:     "codex",
 		Account:      account,
 		RefreshToken: refreshToken,
-		// Codex reads every 401 from the token endpoint as the end of its sign-in.
-		UnauthorizedEnds: true,
+		// A 401 ends the sign-in only where its code names the token ended (refresh_token_expired,
+		// _reused, _invalidated, invalid_grant), never a bare one: Codex reads every 401 as the
+		// end, which a provider incident at the token endpoint would make every ChatGPT account's
+		// on every computer (round 18 of Anvil's convenience audit, F7).
 		Send: func(ctx context.Context) (*http.Response, error) {
 			data := url.Values{
 				"client_id":     {ClientID},

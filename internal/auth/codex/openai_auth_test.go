@@ -381,3 +381,73 @@ func TestRefreshTokens_NamesTheEndOfTheSignIn(t *testing.T) {
 	}
 	resetCodexRefreshGroupForTest()
 }
+
+// Round 18 of Anvil's convenience audit, F7: a 401 from OpenAI's token endpoint ended the sign-in
+// whatever it said (Codex reads every 401 as the end), so an incident at that endpoint would have
+// signed every ChatGPT account out on every computer. Now only a 401 whose code names the token
+// ended does; a bare one, from several accounts at once too, is passing, tried again on the
+// schedule of the rest, its run of refusals judged with the provider's other accounts'.
+func TestRefreshTokens_A401EndsTheSignInOnlyWhereItNamesTheTokenEnded(t *testing.T) {
+	answering := func(status int, body string) *CodexAuth {
+		return &CodexAuth{
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: status,
+						Body:       io.NopCloser(strings.NewReader(body)),
+						Header:     make(http.Header),
+						Request:    req,
+					}, nil
+				}),
+			},
+		}
+	}
+	refused := func(t *testing.T, auth *CodexAuth, account string) *tokenrefresh.Failure {
+		t.Helper()
+		_, err := auth.RefreshTokens(context.Background(), account, "refresh-"+account)
+		failure, ok := tokenrefresh.AsFailure(err)
+		if !ok {
+			t.Fatalf("RefreshTokens(%s) error = %v, want a *tokenrefresh.Failure", account, err)
+		}
+		return failure
+	}
+
+	t.Run("a bare 401, on several accounts at once", func(t *testing.T) {
+		resetCodexRefreshGroupForTest()
+		defer resetCodexRefreshGroupForTest()
+		for _, body := range []string{``, `{"error":{"message":"Unauthorized"}}`} {
+			auth := answering(http.StatusUnauthorized, body)
+			var wg sync.WaitGroup
+			failures := make([]*tokenrefresh.Failure, 3)
+			for i := range failures {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					failures[i] = refused(t, auth, "codex-"+string(rune('a'+i))+".json")
+				}(i)
+			}
+			wg.Wait()
+			for i, failure := range failures {
+				if failure.Kind.Terminal() || failure.Kind != tokenrefresh.KindRejected || !failure.Kind.Refuses(failure.Status) {
+					t.Fatalf("body %q, account %d: kind %s (terminal %t), want passing (rejected), a run of refusals", body, i, failure.Kind, failure.Kind.Terminal())
+				}
+			}
+		}
+	})
+
+	t.Run("a 401 whose code names the token ended", func(t *testing.T) {
+		for body, want := range map[string]tokenrefresh.Kind{
+			`{"error":{"code":"refresh_token_expired"}}`:     tokenrefresh.KindEnded,
+			`{"error":{"code":"refresh_token_reused"}}`:      tokenrefresh.KindReused,
+			`{"error":{"code":"refresh_token_invalidated"}}`: tokenrefresh.KindRevoked,
+			`{"error":"invalid_grant"}`:                      tokenrefresh.KindRefused,
+		} {
+			resetCodexRefreshGroupForTest()
+			failure := refused(t, answering(http.StatusUnauthorized, body), "codex-a.json")
+			if failure.Kind != want || !failure.Kind.Terminal() {
+				t.Fatalf("body %s: kind %s (terminal %t), want %s, the end of the sign-in", body, failure.Kind, failure.Kind.Terminal(), want)
+			}
+		}
+		resetCodexRefreshGroupForTest()
+	})
+}
