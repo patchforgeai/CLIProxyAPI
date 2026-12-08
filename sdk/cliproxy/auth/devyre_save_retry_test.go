@@ -72,14 +72,21 @@ func TestDevyreAFailedSaveOfRotatedTokensIsTriedUntilItLands(t *testing.T) {
 		t.Fatalf("saved %q, want the rotated token once a save landed", got)
 	}
 	saved, _ := manager.GetByID("claude-a.json")
+	// The store holds the tokens before the manager hears that the save landed and logs it: the
+	// line comes a moment after.
 	landed := false
-	for _, entry := range hook.AllEntries() {
-		if entry.Level == log.InfoLevel && strings.HasPrefix(entry.Message, "saved "+signInName(saved)+" after 3 failed tries") {
-			// By its index, never the token file's name, which holds the account's address.
-			if entry.Data["auth_index"] != saved.SignInIndex() || strings.Contains(entry.Message, saved.ID) {
-				t.Fatalf("the save named its credential otherwise: %q %+v", entry.Message, entry.Data)
+	for !landed && time.Now().Before(deadline) {
+		for _, entry := range hook.AllEntries() {
+			if entry.Level == log.InfoLevel && strings.HasPrefix(entry.Message, "saved "+signInName(saved)+" after 3 failed tries") {
+				// By its index, never the token file's name, which holds the account's address.
+				if entry.Data["auth_index"] != saved.SignInIndex() || strings.Contains(entry.Message, saved.ID) {
+					t.Fatalf("the save named its credential otherwise: %q %+v", entry.Message, entry.Data)
+				}
+				landed = true
 			}
-			landed = true
+		}
+		if !landed {
+			time.Sleep(time.Millisecond)
 		}
 	}
 	if !landed {
