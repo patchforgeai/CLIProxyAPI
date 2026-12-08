@@ -325,6 +325,22 @@ func TestRetryAfterIsReadAndBounded(t *testing.T) {
 	if got := at(http.Header{}); got != 0 {
 		t.Fatalf("none = %s, want 0", got)
 	}
+	// The review of round 16's A2: a number too large for a duration read as none, and a date
+	// already past held the provider 5 s, past the doubling.
+	for _, huge := range []string{"99999999999", "1e400"} {
+		if got := at(http.Header{"Retry-After": []string{huge}}); got != time.Hour {
+			t.Fatalf("Retry-After %s = %s, want the ceiling of an hour", huge, got)
+		}
+	}
+	if got := at(http.Header{"Retry-After-Ms": []string{"99999999999999999999"}}); got != time.Hour {
+		t.Fatalf("a huge Retry-After-Ms = %s, want the ceiling of an hour", got)
+	}
+	past := time.Now().Add(-10 * time.Minute).UTC().Format(http.TimeFormat)
+	for _, unsaid := range []string{past, "-5", "soon"} {
+		if got := at(http.Header{"Retry-After": []string{unsaid}}); got != 0 {
+			t.Fatalf("Retry-After %q = %s, want none said (0), so the doubling applies", unsaid, got)
+		}
+	}
 }
 
 // clockAt makes the package's clock read what the returned pointer holds, for the test.

@@ -18,9 +18,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -853,24 +855,38 @@ func Cut(text string, limit int) string {
 }
 
 // retryAfter is the hold a 429 asks for: its Retry-After in seconds or as a date, else its
-// Retry-After-Ms, within minHold and maxHold; 0 where it says none (rateLimitHold then holds the
-// provider a minute, doubling with each further 429).
+// Retry-After-Ms, within minHold and maxHold; 0 where it says none, or a date already past
+// (rateLimitHold then holds the provider a minute, doubling with each further 429). A number too
+// large for a duration is the ceiling, never unsaid.
 func retryAfter(resp *http.Response) time.Duration {
-	clamp := func(d time.Duration) time.Duration {
-		return max(minHold, min(maxHold, d))
-	}
 	if raw := strings.TrimSpace(resp.Header.Get("Retry-After")); raw != "" {
-		if seconds, err := time.ParseDuration(raw + "s"); err == nil {
-			return clamp(seconds)
+		if hold, ok := holdOf(raw, time.Second); ok {
+			return hold
 		}
 		if when, err := http.ParseTime(raw); err == nil {
-			return clamp(when.Sub(now()))
+			if wait := when.Sub(now()); wait > 0 {
+				return max(minHold, min(maxHold, wait))
+			}
+			return 0
 		}
 	}
 	if raw := strings.TrimSpace(resp.Header.Get("Retry-After-Ms")); raw != "" {
-		if ms, err := time.ParseDuration(raw + "ms"); err == nil {
-			return clamp(ms)
+		if hold, ok := holdOf(raw, time.Millisecond); ok {
+			return hold
 		}
 	}
 	return 0
+}
+
+// holdOf reads raw, a number of units, as a hold within minHold and maxHold: false for no
+// number, or a negative one.
+func holdOf(raw string, unit time.Duration) (time.Duration, bool) {
+	count, err := strconv.ParseFloat(raw, 64)
+	if (err != nil && !errors.Is(err, strconv.ErrRange)) || math.IsNaN(count) || count < 0 {
+		return 0, false
+	}
+	if count >= float64(maxHold/unit) {
+		return maxHold, true
+	}
+	return max(minHold, time.Duration(count*float64(unit))), true
 }
