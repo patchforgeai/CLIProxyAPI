@@ -415,7 +415,12 @@ func TestRefreshTokens_A401EndsTheSignInOnlyWhereItNamesTheTokenEnded(t *testing
 	t.Run("a bare 401, on several accounts at once", func(t *testing.T) {
 		resetCodexRefreshGroupForTest()
 		defer resetCodexRefreshGroupForTest()
-		for _, body := range []string{``, `{"error":{"message":"Unauthorized"}}`} {
+		for _, body := range []string{
+			``,
+			`{"error":{"message":"Unauthorized"}}`,
+			`{"error":{"code":"unauthorized","message":"Could not validate the request"}}`,
+			`<html><body>401 Authorization Required</body></html>`,
+		} {
 			auth := answering(http.StatusUnauthorized, body)
 			var wg sync.WaitGroup
 			failures := make([]*tokenrefresh.Failure, 3)

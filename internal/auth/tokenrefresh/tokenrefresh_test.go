@@ -73,13 +73,9 @@ func TestAnswersSayWhatTheyMeanForTheSignIn(t *testing.T) {
 		{"openai's spent token, flat", "codex", 400, `{"error":"invalid_grant","code":"refresh_token_reused"}`, nil, KindReused, true, 1},
 		{"openai's revoked sign-in", "codex", 401, `{"error":{"code":"refresh_token_invalidated"}}`, nil, KindRevoked, true, 1},
 		{"openai's 401 invalid_grant", "codex", 401, `{"error":"invalid_grant","error_description":"Unknown or invalid refresh token."}`, nil, KindRefused, true, 1},
-		// Round 18 of Anvil's convenience audit, F7: a 401 from OpenAI's token endpoint that names
-		// no end of the token passes, as Claude's does. Codex reads every 401 as the end, which an
-		// incident at that endpoint would make every ChatGPT account's on every computer.
-		{"a 401 that names nothing, from OpenAI", "codex", 401, `{"error":{"message":"Unauthorized"}}`, nil, KindRejected, false, 1},
-		{"an empty 401, from OpenAI's endpoint", "codex", 401, ``, nil, KindRejected, false, 1},
-		{"a 401 with a code that names no end, from OpenAI", "codex", 401, `{"error":{"code":"unauthorized","message":"Could not validate the request"}}`, nil, KindRejected, false, 1},
-		{"an edge proxy's 401 page, before OpenAI's endpoint", "codex", 401, `<html><body>401 Authorization Required</body></html>`, nil, KindRejected, false, 1},
+		// A 401 from OpenAI's token endpoint that names no end of the token passes, as Claude's
+		// does (round 18 of Anvil's convenience audit, F7): held in the codex package, through the
+		// exchange its RefreshTokens builds (openai_auth_test.go), which this table's does not.
 		// Claude Code reads a 401 as a dead token only with an invalid_grant.
 		{"an empty 401, from Claude's endpoint", "claude", 401, ``, nil, KindRejected, false, 1},
 		{"an edge proxy's 401 page", "claude", 401, `<html><body>401 Authorization Required</body></html>`, nil, KindRejected, false, 1},

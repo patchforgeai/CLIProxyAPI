@@ -469,9 +469,9 @@ and `refresh_token_invalidated`, Claude's `account_on_hold`, and any other `inva
 is always a 429, whatever its body names). A 401 from either provider's token endpoint that names no
 end of the token (an empty body, an edge proxy's page, OpenAI's `{"error":{"message":"Unauthorized"}}`)
 is passing (`KindRejected`): tried again on the schedule of the rest, and its run of refusals, which
-Anvil judges with the provider's other accounts' (a run on several accounts at once is the
-provider's incident and offers no sign-in; one alone for hours offers one), never the end of the
-sign-in. The credential is never refreshed again until its tokens change, its status says
+Anvil judges with the provider's other grants' (one in the same words on another of the provider's
+accounts, or on the same account's sign-in on another computer, is the provider's incident and
+offers no sign-in; one alone for six hours offers one), never the end of the sign-in. The credential is never refreshed again until its tokens change, its status says
 `sign-in ended by the provider (time limit)` (or `refresh token reused`, `revoked`, `account on
 hold`, `refresh token refused`), and its token file keeps `sign_in_ended` (why, the provider's
 answer, when), so a restart sends the dead token neither. An access token that has not run out
