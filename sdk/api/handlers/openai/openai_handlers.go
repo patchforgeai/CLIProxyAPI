@@ -63,8 +63,13 @@ func (h *OpenAIAPIHandler) Models() []map[string]any {
 func (h *OpenAIAPIHandler) OpenAIModels(c *gin.Context) {
 	if _, ok := c.Request.URL.Query()["client_version"]; ok {
 		clientVersion := c.Query("client_version")
-		// devyre: the Codex accounts' own catalogs for this client's version first.
-		codexaccountmodels.Ensure(c.Request.Context(), clientVersion)
+		// devyre: the Codex accounts' own catalogs for this client's version first,
+		// asked of OpenAI again for a list asked fresh.
+		if handlers.ListAskedFresh(c.Request) {
+			codexaccountmodels.Refresh(c.Request.Context(), clientVersion)
+		} else {
+			codexaccountmodels.Ensure(c.Request.Context(), clientVersion)
+		}
 		// devyre: whether every Codex account has answered in this launch for this client.
 		pending, _ := codexaccountmodels.IsPending(clientVersion)
 		c.Header(handlers.ModelsKnownHeader, handlers.ModelsKnownValue(pending))

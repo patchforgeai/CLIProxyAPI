@@ -156,12 +156,17 @@ func rewriteClaudeDDModelInBody(rawJSON []byte) []byte {
 // Parameters:
 //   - c: The Gin context for the request.
 func (h *ClaudeCodeAPIHandler) ClaudeModels(c *gin.Context) {
-	// devyre: the Claude accounts' own lists first (internal/claudeaccountmodels).
+	// devyre: the Claude accounts' own lists first (internal/claudeaccountmodels),
+	// asked of Anthropic again for a list asked fresh.
 	ctx := context.Background()
 	if c.Request != nil {
 		ctx = c.Request.Context()
 	}
-	claudeaccountmodels.Ensure(ctx)
+	if handlers.ListAskedFresh(c.Request) {
+		claudeaccountmodels.Refresh(ctx)
+	} else {
+		claudeaccountmodels.Ensure(ctx)
+	}
 	// devyre: whether every Claude account has answered in this launch.
 	pending, _ := claudeaccountmodels.IsPending()
 	c.Header(handlers.ModelsKnownHeader, handlers.ModelsKnownValue(pending))

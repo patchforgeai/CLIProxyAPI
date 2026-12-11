@@ -303,6 +303,28 @@ func Ensure(ctx context.Context) {
 	}
 }
 
+// Refresher is the learner's side of a list asked fresh (devyre,
+// handlers.ListAskedFresh): it asks Anthropic again unless a lookup ended within
+// the last minute, and the list waits for the answer, briefly, as it waits for a
+// credential with none.
+type Refresher interface {
+	Refresh(ctx context.Context)
+}
+
+// Refresh asks the installed learner, if any, for a list asked fresh
+// (Refresher); one that cannot is asked what any list asks (Learner.Ensure).
+func Refresh(ctx context.Context) {
+	box := currentLearner.Load()
+	if box == nil {
+		return
+	}
+	if refresher, ok := box.learner.(Refresher); ok {
+		refresher.Refresh(ctx)
+		return
+	}
+	box.learner.Ensure(ctx)
+}
+
 // Resolve asks the installed learner, if any (Learner.Resolve).
 func Resolve(ctx context.Context, model string) bool {
 	if box := currentLearner.Load(); box != nil {

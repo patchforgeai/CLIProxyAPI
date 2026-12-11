@@ -181,6 +181,37 @@ func TestDevyreClaudeModels_StaleAnswersRefreshBehindTheList(t *testing.T) {
 	}
 }
 
+// A list asked fresh (Anvil's menu opening) has Anthropic asked again and waits
+// for its answer, at most once a minute, as Codex's does.
+func TestDevyreClaudeModels_AListAskedFreshAsksAnthropicAgain(t *testing.T) {
+	f := newFakeClaudeModels("claude-a.json")
+	l := f.learner()
+	l.Ensure(context.Background())
+	f.mu.Lock()
+	f.pages["claude-a.json"][""] = `{"data":[{"id":"claude-opus-6"},{"id":"claude-fable-5-2"}],"has_more":false}`
+	f.mu.Unlock()
+
+	f.advance(devyreClaudeModelsFreshGap - time.Second)
+	l.Refresh(context.Background())
+	if fetched, _ := f.snapshot(); len(fetched) != 1 {
+		t.Fatalf("fetched = %v, want no lookup within a minute of the last", fetched)
+	}
+
+	f.advance(time.Second)
+	l.Refresh(context.Background())
+	fetched, registered := f.snapshot()
+	if len(fetched) != 2 {
+		t.Fatalf("fetched = %v, want Anthropic asked again", fetched)
+	}
+	learned, _ := l.store.Get("claude-a.json")
+	if strings.Join(learned.IDs(), ",") != "claude-opus-6,claude-fable-5-2" {
+		t.Fatalf("learned = %v, want Anthropic's new answer before Refresh returned", learned.IDs())
+	}
+	if len(registered) != 2 {
+		t.Fatalf("registered = %v, want the changed credential registered again", registered)
+	}
+}
+
 func TestDevyreClaudeModels_AFailedLookupKeepsWhatItHad(t *testing.T) {
 	f := newFakeClaudeModels("claude-a.json", "claude-b.json")
 	l := f.learner()

@@ -20,6 +20,9 @@ import (
 //   - when a Codex client asks for its model list (/v1/models?client_version=),
 //     for that client's version; the list waits for credentials that have no
 //     answer for it yet, and stale answers are refreshed behind it;
+//   - when such a list is asked fresh (handlers.ListAskedFresh: Anvil's model
+//     menu opening), unless a lookup ended within devyreCodexModelsFreshGap;
+//     the list waits for it;
 //   - when a request names a model no credential serves: it waits for a running
 //     lookup, or starts one unless one ended within devyreCodexModelsRetryGap;
 //   - once at start.
@@ -35,6 +38,10 @@ const (
 	devyreCodexModelsTTL = 15 * time.Minute
 	// devyreCodexModelsRetryGap spaces the lookups an unknown model starts.
 	devyreCodexModelsRetryGap = time.Minute
+	// devyreCodexModelsFreshGap spaces the lookups a list asked fresh starts
+	// (Refresh): Anvil asks so as its model menu opens, at most once a minute
+	// a window.
+	devyreCodexModelsFreshGap = time.Minute
 	// devyreCodexModelsPendingGap spaces them instead while a credential has no
 	// answer in this launch (Pending), as devyreClaudeModelsPendingGap does.
 	devyreCodexModelsPendingGap = 10 * time.Second
@@ -209,6 +216,30 @@ func (l *devyreCodexModelLearner) Ensure(ctx context.Context, clientVersion stri
 	if missing {
 		l.wait(ctx, done)
 	}
+}
+
+// Refresh answers a list asked fresh (codexaccountmodels.Refresher): OpenAI is
+// asked again and the list waits for its answer (devyreCodexModelsWait at most),
+// unless a lookup ended within devyreCodexModelsFreshGap, whose answers stand.
+// One running is joined. Then it is any list (Ensure). A model OpenAI made
+// available since the last answers is listed now, not once they are
+// devyreCodexModelsTTL old and a later list has refreshed them behind it: on
+// 2026-12-11 OpenAI's answer for an account at 19:29 UTC lacked gpt-6.3-astra,
+// released that day, and stood until 19:44, and the first list after that still
+// went without it while it asked behind.
+func (l *devyreCodexModelLearner) Refresh(ctx context.Context, clientVersion string) {
+	version := l.noteVersion(clientVersion)
+	if len(l.credentials()) == 0 {
+		return
+	}
+	l.mu.Lock()
+	running := l.running != nil
+	recent := !l.lastEnded.IsZero() && l.now().Sub(l.lastEnded) < devyreCodexModelsFreshGap
+	l.mu.Unlock()
+	if running || !recent {
+		l.wait(ctx, l.start(version))
+	}
+	l.Ensure(ctx, clientVersion)
 }
 
 func (l *devyreCodexModelLearner) Resolve(ctx context.Context, model string) bool {

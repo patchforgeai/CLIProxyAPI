@@ -182,6 +182,81 @@ func TestDevyreCodexModels_StaleAnswersRefreshBehindTheList(t *testing.T) {
 	}
 }
 
+// A list asked fresh (Anvil's menu opening) has OpenAI asked again and waits for
+// its answer, so a model OpenAI made available since is listed at once; within
+// a minute of a lookup the answers stand, so menus opened often ask OpenAI at
+// most once a minute.
+func TestDevyreCodexModels_AListAskedFreshAsksOpenAIAgain(t *testing.T) {
+	f := newFakeCodexModels("codex-a.json", "codex-b.json")
+	l := f.learner()
+	l.Ensure(context.Background(), "0.177.1")
+	f.mu.Lock()
+	f.answers["codex-a.json"] = `{"models":[{"slug":"gpt-6.3-astra"},{"slug":"gpt-6.2-astra"}]}`
+	f.mu.Unlock()
+
+	// Within the minute, what was answered stands.
+	f.advance(devyreCodexModelsFreshGap - time.Second)
+	l.Refresh(context.Background(), "0.177.1")
+	if fetched, _ := f.snapshot(); len(fetched) != 2 {
+		t.Fatalf("fetched = %v, want no lookup within a minute of the last", fetched)
+	}
+	// Any list, its answers short of the TTL, asks nothing.
+	f.advance(time.Second)
+	l.Ensure(context.Background(), "0.177.1")
+	idle(t, l)
+	if fetched, _ := f.snapshot(); len(fetched) != 2 {
+		t.Fatalf("fetched = %v, want a list not asked fresh to ask nothing", fetched)
+	}
+
+	// Past it, every credential is asked again and the list waits for the answers.
+	l.Refresh(context.Background(), "0.177.1")
+	fetched, registered := f.snapshot()
+	if len(fetched) != 4 || fetched[2] != "codex-a.json@0.177.1" && fetched[3] != "codex-a.json@0.177.1" {
+		t.Fatalf("fetched = %v, want both credentials asked again for 0.177.1", fetched)
+	}
+	learned, _ := l.store.Get("codex-a.json")
+	if strings.Join(learned.Slugs(), ",") != "gpt-6.3-astra,gpt-6.2-astra" {
+		t.Fatalf("learned = %v, want OpenAI's new answer before Refresh returned", learned.Slugs())
+	}
+	if len(registered) != 3 {
+		t.Fatalf("registered = %v, want the changed credential registered again", registered)
+	}
+
+	// One running is joined, not started twice, and waited for.
+	f.advance(devyreCodexModelsFreshGap)
+	gate := make(chan struct{})
+	f.mu.Lock()
+	f.gate = gate
+	f.answers["codex-b.json"] = `{"models":[{"slug":"gpt-6.3-astra"}]}`
+	f.mu.Unlock()
+	returned := make(chan struct{}, 2)
+	for range 2 {
+		go func() {
+			l.Refresh(context.Background(), "0.177.1")
+			returned <- struct{}{}
+		}()
+	}
+	select {
+	case <-returned:
+		t.Fatal("a list asked fresh returned before OpenAI answered")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(gate)
+	for range 2 {
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the lists asked fresh did not return once OpenAI answered")
+		}
+	}
+	if fetched, _ := f.snapshot(); len(fetched) != 6 {
+		t.Fatalf("fetched = %v, want one lookup for both lists", fetched)
+	}
+	if learned, _ := l.store.Get("codex-b.json"); strings.Join(learned.Slugs(), ",") != "gpt-6.3-astra" {
+		t.Fatalf("learned = %v", learned.Slugs())
+	}
+}
+
 func TestDevyreCodexModels_AFailedLookupKeepsWhatItHad(t *testing.T) {
 	f := newFakeCodexModels("codex-a.json", "codex-b.json")
 	l := f.learner()

@@ -437,6 +437,28 @@ func Ensure(ctx context.Context, clientVersion string) {
 	}
 }
 
+// Refresher is the learner's side of a list asked fresh (devyre,
+// handlers.ListAskedFresh): it asks OpenAI again for a Codex client of
+// clientVersion unless a lookup ended within the last minute, and the list waits
+// for the answer, briefly, as it waits for a credential with none.
+type Refresher interface {
+	Refresh(ctx context.Context, clientVersion string)
+}
+
+// Refresh asks the installed learner, if any, for a list asked fresh
+// (Refresher); one that cannot is asked what any list asks (Learner.Ensure).
+func Refresh(ctx context.Context, clientVersion string) {
+	box := currentLearner.Load()
+	if box == nil {
+		return
+	}
+	if refresher, ok := box.learner.(Refresher); ok {
+		refresher.Refresh(ctx, clientVersion)
+		return
+	}
+	box.learner.Ensure(ctx, clientVersion)
+}
+
 // Resolve asks the installed learner, if any (Learner.Resolve).
 func Resolve(ctx context.Context, model string) bool {
 	if box := currentLearner.Load(); box != nil {

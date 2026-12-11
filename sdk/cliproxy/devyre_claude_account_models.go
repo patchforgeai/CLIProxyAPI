@@ -24,6 +24,9 @@ import (
 //   - when a Claude client asks for its model list (GET /v1/models); the list
 //     waits for credentials that have no answer yet, and stale answers are
 //     refreshed behind it;
+//   - when such a list is asked fresh (handlers.ListAskedFresh: Anvil's model
+//     menu opening), unless a lookup ended within devyreClaudeModelsFreshGap;
+//     the list waits for it;
 //   - when a request names a model no credential serves: it waits for a running
 //     lookup, or starts one unless one ended within devyreClaudeModelsRetryGap;
 //   - once at start.
@@ -40,6 +43,10 @@ const (
 	// devyreClaudeModelsRetryGap spaces the lookups an unknown model starts,
 	// and a failed credential's next attempt.
 	devyreClaudeModelsRetryGap = time.Minute
+	// devyreClaudeModelsFreshGap spaces the lookups a list asked fresh starts
+	// (Refresh): Anvil asks so as its model menu opens, at most once a minute
+	// a window.
+	devyreClaudeModelsFreshGap = time.Minute
 	// devyreClaudeModelsPendingGap spaces them instead while a credential has no
 	// answer in this launch (Pending): it may serve a model the router would
 	// otherwise refuse as unknown, so it is asked again soon. On 2026-11-27 the
@@ -192,6 +199,26 @@ func (l *devyreClaudeModelLearner) Ensure(ctx context.Context) {
 	if missing {
 		l.wait(ctx, done)
 	}
+}
+
+// Refresh answers a list asked fresh (claudeaccountmodels.Refresher): Anthropic
+// is asked again and the list waits for its answer (devyreClaudeModelsWait at
+// most), unless a lookup ended within devyreClaudeModelsFreshGap, whose answers
+// stand. One running is joined. Then it is any list (Ensure). A model Anthropic
+// made available since the last answers is listed now, not once they are
+// devyreClaudeModelsTTL old and a later list has refreshed them behind it.
+func (l *devyreClaudeModelLearner) Refresh(ctx context.Context) {
+	if len(l.credentials()) == 0 {
+		return
+	}
+	l.mu.Lock()
+	running := l.running != nil
+	recent := !l.lastEnded.IsZero() && l.now().Sub(l.lastEnded) < devyreClaudeModelsFreshGap
+	l.mu.Unlock()
+	if running || !recent {
+		l.wait(ctx, l.start())
+	}
+	l.Ensure(ctx)
 }
 
 func (l *devyreClaudeModelLearner) Resolve(ctx context.Context, model string) bool {
