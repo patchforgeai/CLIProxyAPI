@@ -29,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,7 +38,8 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
-// effortLevels are the effort levels the Models API reports, in order.
+// effortLevels are the effort levels the Models API reported by 2026-12, in
+// order. A level it reports beyond them is the model's too (EffortLevels).
 var effortLevels = []string{"low", "medium", "high", "xhigh", "max"}
 
 // Entry is one model of Anthropic's answer, as the Models API describes it.
@@ -220,19 +222,38 @@ func ModelInfo(entry Entry) *registry.ModelInfo {
 	return info
 }
 
-// EffortLevels returns the effort levels Anthropic reports for the model, in
-// order; none when it reports no effort support.
+// EffortLevels returns every effort level Anthropic reports supported for the
+// model (each a key of capabilities.effort with its own "supported"): the ones
+// effortLevels names in its order, then any other by name. None when it reports
+// no effort support. A level the router had no name for was left out, so a
+// native request at it was refused as a level the model lacks, until a build
+// named it, while Anthropic served it (OpenAI released gpt-6.3-astra with a new
+// level on 2026-12-11; Anthropic added xhigh after the API's first levels).
 func EffortLevels(entry Entry) []string {
 	if !supported(entry.Capabilities, "effort") {
 		return nil
 	}
-	levels := make([]string, 0, len(effortLevels))
+	reported, _ := entry.Capabilities["effort"].(map[string]any)
+	levels := make([]string, 0, len(reported))
+	known := make(map[string]struct{}, len(effortLevels))
 	for _, level := range effortLevels {
+		known[level] = struct{}{}
 		if supported(entry.Capabilities, "effort", level) {
 			levels = append(levels, level)
 		}
 	}
-	return levels
+	others := make([]string, 0, len(reported))
+	for level := range reported {
+		if _, ok := known[level]; ok {
+			continue
+		}
+		// "supported" is the capability's own flag, a bool, so never a level.
+		if supported(entry.Capabilities, "effort", level) {
+			others = append(others, level)
+		}
+	}
+	sort.Strings(others)
+	return append(levels, others...)
 }
 
 // supported reads capabilities[path...].supported.

@@ -4,6 +4,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/claude"
+	"github.com/tidwall/gjson"
 )
 
 // A page as Anthropic's GET /v1/models answers it (2026-11-09), trimmed.
@@ -93,6 +97,49 @@ func TestModelInfoFromAnthropicsEntry(t *testing.T) {
 	}
 	if ModelInfo(Entry{}) != nil {
 		t.Fatal("an entry without an id describes nothing")
+	}
+}
+
+// newLevelsEntry is Anthropic's entry for a model released with effort levels
+// the router has no name for yet, as OpenAI released gpt-6.3-astra with a
+// "persistent" level on 2026-12-11; and one it reports unsupported.
+func newLevelsEntry() Entry {
+	return Entry{ID: "claude-devyre-levels-1", Capabilities: map[string]any{
+		"thinking": map[string]any{"supported": true, "types": map[string]any{"adaptive": map[string]any{"supported": true}}},
+		"effort": map[string]any{
+			"supported": true,
+			"low":       map[string]any{"supported": true},
+			"high":      map[string]any{"supported": true},
+			"xhigh":     map[string]any{"supported": false},
+			"max":       map[string]any{"supported": true},
+			"zenith":    map[string]any{"supported": true},
+			"beyond":    map[string]any{"supported": true},
+			"retired":   map[string]any{"supported": false},
+			"medium":    nil,
+		},
+	}}
+}
+
+// Every level Anthropic reports supported is the model's, the ones the router
+// knows in their order and any other after them by name: a model released with
+// a new level is served at it from its release, not refused until a build
+// names the level.
+func TestEffortLevelsAsAnthropicReportsThem(t *testing.T) {
+	if got := strings.Join(EffortLevels(newLevelsEntry()), ","); got != "low,high,max,beyond,zenith" {
+		t.Fatalf("levels = %s, want every supported level, the known ones first", got)
+	}
+	info := ModelInfo(newLevelsEntry())
+	if info.Thinking == nil || strings.Join(info.Thinking.Levels, ",") != "low,high,max,beyond,zenith" {
+		t.Fatalf("thinking = %+v", info.Thinking)
+	}
+	// Claude Code's own request at the new level reaches Anthropic as it sent it.
+	body := `{"model":"claude-devyre-levels-1","thinking":{"type":"adaptive"},"output_config":{"effort":"zenith"},"messages":[{"role":"user","content":"go on"}]}`
+	got, err := thinking.ApplyThinkingWithModelInfo([]byte(body), []byte(body), info.ID, "claude", "claude", "claude", info)
+	if err != nil {
+		t.Fatalf("ApplyThinkingWithModelInfo: %v", err)
+	}
+	if effort := gjson.GetBytes(got, "output_config.effort").String(); effort != "zenith" {
+		t.Fatalf("effort = %q in %s, want the level Claude Code sent", effort, got)
 	}
 }
 
