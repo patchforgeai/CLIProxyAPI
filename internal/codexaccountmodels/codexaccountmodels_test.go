@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/thinking/provider/codex"
 )
 
 // completeEntry is a complete Codex client entry for slug: the embedded client
@@ -100,6 +102,64 @@ func TestModelInfo_UnknownModelFromOpenAIsEntry(t *testing.T) {
 	}
 	if ModelInfo(map[string]any{"display_name": "x"}) != nil {
 		t.Fatal("an entry without a slug describes no model")
+	}
+}
+
+// newModelEntry is OpenAI's entry for a model released after the catalogs,
+// shaped as gpt-6.3-astra's was on 2026-12-11: effort updates within a turn,
+// and a level ("persistent") that Codex sends as "disabled".
+func newModelEntry(slug string) map[string]any {
+	return map[string]any{
+		"slug":                              slug,
+		"display_name":                      "GPT New",
+		"supports_reasoning_effort_updates": true,
+		"supported_reasoning_levels": []any{
+			map[string]any{"effort": "low"},
+			map[string]any{"effort": "high"},
+			map[string]any{"effort": "max"},
+			map[string]any{"effort": "ultra"},
+			map[string]any{"effort": "persistent"},
+		},
+	}
+}
+
+func TestModelInfo_EffortUpdatesAsOpenAISaysThem(t *testing.T) {
+	if info := ModelInfo(newModelEntry("gpt-updates")); info == nil || !info.SupportConfigurationUpdate {
+		t.Fatalf("ModelInfo = %+v, want effort updates within a turn, as OpenAI's entry says", info)
+	}
+	for _, said := range []any{false, nil, "true"} {
+		entry := newModelEntry("gpt-no-updates")
+		if said == nil {
+			delete(entry, "supports_reasoning_effort_updates")
+		} else {
+			entry["supports_reasoning_effort_updates"] = said
+		}
+		if info := ModelInfo(entry); info == nil || info.SupportConfigurationUpdate {
+			t.Fatalf("supports_reasoning_effort_updates %#v: ModelInfo = %+v, want none", said, info)
+		}
+	}
+}
+
+// A model OpenAI lists before any catalog does is served as Codex asks for it:
+// its native request (the "disabled" its persistent level goes by, the effort
+// updates within the turn) reaches OpenAI as Codex sent it, as a catalog
+// model's does. Before 2026-12-11 the router judged the effort against the
+// levels it learned, refused "disabled" and dropped the updates.
+func TestModelInfo_NativeCodexRequestPassesAsSent(t *testing.T) {
+	info := ModelInfo(newModelEntry("gpt-native-request"))
+	message := `{"type":"message","role":"user","content":[{"type":"input_text","text":"go on"}]}`
+	for name, body := range map[string]string{
+		"persistent": `{"model":"gpt-native-request","reasoning":{"effort":"disabled"},"input":[` + message + `]}`,
+		"an effort update within the turn": `{"model":"gpt-native-request","reasoning":{"effort":"disabled"},"input":[` +
+			message + `,{"type":"configuration_update","reasoning":{"effort":"high"}}]}`,
+	} {
+		got, err := thinking.ApplyThinkingWithModelInfo([]byte(body), []byte(body), "gpt-native-request", "openai-response", "codex", "codex", info)
+		if err != nil {
+			t.Fatalf("%s: ApplyThinkingWithModelInfo: %v", name, err)
+		}
+		if string(got) != body {
+			t.Fatalf("%s: body = %s\nwant it as Codex sent it: %s", name, got, body)
+		}
 	}
 }
 

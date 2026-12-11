@@ -237,6 +237,16 @@ func ModelInfo(entry map[string]any) *registry.ModelInfo {
 		SupportedParameters:       []string{"tools"},
 		SupportedInputModalities:  entryStrings(entry, "input_modalities"),
 		SupportedOutputModalities: []string{"text"},
+		// OpenAI's word that the model takes effort updates within a turn (Codex's
+		// configuration_update items), as a catalog model's
+		// support_configuration_update says it. With it a native Codex request
+		// reaches OpenAI as Codex sent it (thinking.applyThinking), effort and
+		// updates unjudged: Codex resolved them against this same entry, and names
+		// some on the wire otherwise than the entry lists them (its "persistent"
+		// is the Responses API's "disabled"). Without it the router judged the
+		// effort against the entry's levels, refused "disabled" and dropped the
+		// updates (gpt-6.3-astra, 2026-12-11).
+		SupportConfigurationUpdate: entryBool(entry, "supports_reasoning_effort_updates"),
 	}
 	if info.DisplayName == "" {
 		info.DisplayName = slug
@@ -280,6 +290,12 @@ func entryString(entry map[string]any, key string) string {
 	}
 	value, _ := entry[key].(string)
 	return strings.TrimSpace(value)
+}
+
+// entryBool reports whether entry[key] is JSON true; anything else is false.
+func entryBool(entry map[string]any, key string) bool {
+	value, _ := entry[key].(bool)
+	return value
 }
 
 func entryInt(entry map[string]any, key string) int {
