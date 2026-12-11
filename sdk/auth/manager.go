@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/authseal"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -87,29 +86,20 @@ func (m *Manager) Login(ctx context.Context, provider string, cfg *config.Config
 			}
 		}
 	}
-	legacyClaudeCredential, errLegacy := claudeauth.FindMatchingLegacyCredential(ctx, m.store, record)
-	if errLegacy != nil {
-		return record, "", errLegacy
-	}
-	if legacyClaudeCredential != nil {
-		coreauth.MergeExistingAuthMetadata(record, legacyClaudeCredential.Metadata)
+	// devyre: the account's files under other names (a Claude seat's legacy one, a ChatGPT
+	// account's under its earlier plan) are taken over, and removed once this one is saved
+	// (devyre_earlier_files.go).
+	earlierFiles, errEarlier := TakeEarlierFiles(ctx, m.store, record)
+	if errEarlier != nil {
+		return record, "", errEarlier
 	}
 
 	savedPath, err := m.store.Save(coreauth.WithAuthCreationIntent(ctx), record)
 	if err != nil {
 		return record, "", err
 	}
-	if legacyClaudeCredential != nil {
-		if strings.TrimSpace(savedPath) == "" {
-			return record, "", fmt.Errorf("cliproxy auth: canonical Claude credential was not persisted; legacy credential retained")
-		}
-		legacyID := strings.TrimSpace(legacyClaudeCredential.ID)
-		if legacyID == "" {
-			legacyID = strings.TrimSpace(legacyClaudeCredential.FileName)
-		}
-		if errDelete := m.store.Delete(ctx, legacyID); errDelete != nil {
-			return record, savedPath, fmt.Errorf("cliproxy auth: canonical Claude credential saved but legacy credential cleanup failed: %w", errDelete)
-		}
+	if errRemove := RemoveEarlierFiles(ctx, m.store, record, savedPath, earlierFiles); errRemove != nil {
+		return record, savedPath, fmt.Errorf("cliproxy auth: %w", errRemove)
 	}
 	return record, savedPath, nil
 }

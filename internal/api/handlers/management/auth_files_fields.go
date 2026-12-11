@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	claudeauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/claude"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/authseal"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
@@ -952,12 +951,12 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 	if store == nil {
 		return "", fmt.Errorf("token store unavailable")
 	}
-	legacyClaudeCredential, errLegacy := claudeauth.FindMatchingLegacyCredential(ctx, store, record)
-	if errLegacy != nil {
-		return "", errLegacy
-	}
-	if legacyClaudeCredential != nil {
-		coreauth.MergeExistingAuthMetadata(record, legacyClaudeCredential.Metadata)
+	// devyre: the account's files under other names (a Claude seat's legacy one, a ChatGPT
+	// account's under its earlier plan) are taken over, and removed once this one is saved
+	// (sdk/auth/devyre_earlier_files.go).
+	earlierFiles, errEarlier := sdkAuth.TakeEarlierFiles(ctx, store, record)
+	if errEarlier != nil {
+		return "", errEarlier
 	}
 	if h.postAuthHook != nil {
 		if err := h.postAuthHook(ctx, record); err != nil {
@@ -968,17 +967,8 @@ func (h *Handler) saveTokenRecord(ctx context.Context, record *coreauth.Auth) (s
 	if errSave != nil {
 		return savedPath, errSave
 	}
-	if legacyClaudeCredential != nil {
-		if strings.TrimSpace(savedPath) == "" {
-			return "", fmt.Errorf("canonical Claude credential was not persisted; legacy credential retained")
-		}
-		legacyID := strings.TrimSpace(legacyClaudeCredential.ID)
-		if legacyID == "" {
-			legacyID = strings.TrimSpace(legacyClaudeCredential.FileName)
-		}
-		if errDelete := store.Delete(ctx, legacyID); errDelete != nil {
-			return savedPath, fmt.Errorf("canonical Claude credential saved but legacy credential cleanup failed: %w", errDelete)
-		}
+	if errRemove := sdkAuth.RemoveEarlierFiles(ctx, store, record, savedPath, earlierFiles); errRemove != nil {
+		return savedPath, errRemove
 	}
 	if h.postAuthPersistHook != nil {
 		persistedRecord := record
