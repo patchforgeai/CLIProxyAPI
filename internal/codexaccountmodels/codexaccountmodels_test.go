@@ -203,7 +203,7 @@ func TestStoreTemplates(t *testing.T) {
 	store.Set("auth-b", Learned{ClientVersion: "0.163.0", At: time.Unix(1, 0), Entries: []map[string]any{newer, completeEntry(t, "gpt-only-b")}})
 
 	templates := store.Templates()
-	if got := templates["gpt-shared"]["display_name"]; got != "newer" {
+	if got := templates["gpt-shared"].Entry["display_name"]; got != "newer" {
 		t.Fatalf("shared model's template = %v, want the newest client version's", got)
 	}
 	if _, ok := templates["gpt-only-b"]; !ok {

@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 	"time"
 
@@ -64,5 +65,54 @@ func TestCodexClientModels_AccountModelsUseOpenAIsEntry(t *testing.T) {
 	}
 	if _, ok := templates[slug]; ok {
 		t.Fatal("the account's entry leaked into the cached catalog")
+	}
+}
+
+func TestAccountEffortsReachCodexPicker(t *testing.T) {
+	store := codexaccountmodels.Default()
+	t.Cleanup(func() { store.Retain(nil) })
+	const version = "0.177.3"
+	const fresh = "gpt-new-model"
+	levels := []any{
+		map[string]any{"effort": "medium", "description": "Usual"},
+		map[string]any{"effort": "ultra", "description": "Delegate"},
+		map[string]any{"effort": "persistent", "description": "Long tasks"},
+		map[string]any{"effort": "future", "description": "New level"},
+	}
+	for _, slug := range []string{fresh, "gpt-5.5"} {
+		entry := openAIEntry(t, slug, "From account")
+		entry["supported_reasoning_levels"] = levels
+		entry["default_reasoning_level"] = "future"
+		store.Set("account", codexaccountmodels.Learned{ClientVersion: version, Entries: []map[string]any{entry}})
+		list := func(client string, providers []string, override bool) map[string]any {
+			model := map[string]any{"id": slug}
+			if override {
+				model["thinking"] = &registry.ThinkingSupport{Levels: []string{"low"}}
+			}
+			resp := BuildResponseForClient([]map[string]any{model}, func(string) []string { return providers }, false, client)
+			return resp["models"].([]map[string]any)[0]
+		}
+		native := []string{"codex"}
+		got := list(version, native, false)
+		if !reflect.DeepEqual(got["supported_reasoning_levels"], levels) || got["default_reasoning_level"] != "future" {
+			t.Errorf("%s: got %v, default %v", slug, got["supported_reasoning_levels"], got["default_reasoning_level"])
+		}
+		for name, other := range map[string]map[string]any{
+			"older":    list("0.176.0", native, false),
+			"unknown":  list("", native, false),
+			"mixed":    list(version, []string{"codex", "other"}, false),
+			"explicit": list(version, native, true),
+		} {
+			for _, raw := range other["supported_reasoning_levels"].([]any) {
+				level := raw.(map[string]any)["effort"]
+				if level == "persistent" || level == "future" || (name == "explicit" && level != "low") {
+					t.Errorf("%s %s leaked %v", slug, name, level)
+				}
+			}
+		}
+		got["supported_reasoning_levels"].([]any)[0].(map[string]any)["description"] = "changed"
+		if levels[0].(map[string]any)["description"] != "Usual" {
+			t.Fatal("the response shares the account's entry")
+		}
 	}
 }

@@ -119,11 +119,17 @@ func (s *Store) Retain(keep map[string]struct{}) {
 	}
 }
 
+// Template keeps the client version for which OpenAI advertised these capabilities.
+type Template struct {
+	ClientVersion string
+	Entry         map[string]any
+}
+
 // Templates returns OpenAI's entry for each learned model whose entry is a
 // complete Codex client catalog entry, by slug. When accounts disagree, the one
 // asked for the newest client version wins, then the most recent answer, then
 // the lowest credential ID, so the result does not depend on map order.
-func (s *Store) Templates() map[string]map[string]any {
+func (s *Store) Templates() map[string]Template {
 	if s == nil {
 		return nil
 	}
@@ -150,7 +156,7 @@ func (s *Store) Templates() map[string]map[string]any {
 		}
 		return ids[i] < ids[j]
 	})
-	out := make(map[string]map[string]any)
+	out := make(map[string]Template)
 	for _, id := range ids {
 		for _, entry := range learned[id].Entries {
 			slug := entrySlug(entry)
@@ -163,7 +169,7 @@ func (s *Store) Templates() map[string]map[string]any {
 			if !IsCompleteClientEntry(entry) {
 				continue
 			}
-			out[slug] = entry
+			out[slug] = Template{ClientVersion: learned[id].ClientVersion, Entry: entry}
 		}
 	}
 	return out

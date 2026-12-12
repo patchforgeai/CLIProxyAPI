@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexaccountmodels"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
@@ -94,7 +95,9 @@ func buildCodexClientModels(models []map[string]any, providersForModel Providers
 }
 
 func buildCodexClientModelsWithToolCapabilities(models []map[string]any, providersForModel ProvidersForModelFunc, webSearchCapabilityForModel WebSearchCapabilityForModelFunc, applyPatchCapabilityForModel ApplyPatchCapabilityForModelFunc, optimizeMultiAgentV2 bool, clientVersion string) []map[string]any {
-	templates, defaultTemplate, errLoadCodexClientModelTemplates := loadCodexClientModelTemplates()
+	accounts := codexaccountmodels.Default().Templates()
+	templates, defaultTemplate, errLoadCodexClientModelTemplates := loadCodexClientModelTemplatesSnapshot(registry.GetCodexClientModelsSnapshot())
+	templates = devyreWithAccountTemplates(accounts, templates)
 	if errLoadCodexClientModelTemplates != nil || defaultTemplate == nil {
 		return nil
 	}
@@ -111,6 +114,9 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 		if template, ok := templates[metadataID]; ok {
 			entry := cloneCodexClientModelMap(template)
 			entry["slug"] = id
+			if !devyreAccountEfforts(entry, accounts[id], id, clientVersion, providersForModel) {
+				sanitizeCodexClientReasoningMetadata(entry, clientVersion)
+			}
 			info := registry.LookupModelInfo(id)
 			applyCodexClientModelCapabilities(entry, id, metadataID, info, providersForModel, clientVersion)
 			applyCodexClientDisplayName(entry, model)
@@ -123,7 +129,6 @@ func buildCodexClientModelsWithToolCapabilities(models []map[string]any, provide
 			}
 			applyCodexClientProviderCapabilities(entry, id, true, providersForModel)
 			applyCPAWebSearchCapability(entry, id, webSearchCapabilityForModel, clientVersion)
-			sanitizeCodexClientReasoningMetadata(entry, clientVersion)
 			applyCodexClientVisibilityOverride(entry, id)
 			if optimizeMultiAgentV2 {
 				entry["multi_agent_version"] = "v2"
@@ -207,13 +212,6 @@ func applyCodexClientNonTemplatePriorities(result []map[string]any, templates ma
 	for rank, entry := range pending {
 		result[entry.index]["priority"] = basePriority + 100*(rank+1)
 	}
-}
-
-func loadCodexClientModelTemplates() (map[string]map[string]any, map[string]any, error) {
-	raw, revision := registry.GetCodexClientModelsSnapshot()
-	templates, defaultTemplate, err := loadCodexClientModelTemplatesSnapshot(raw, revision)
-	// devyre: OpenAI's own entries for the models the catalog has no template for.
-	return devyreWithAccountTemplates(templates), defaultTemplate, err
 }
 
 func loadCodexClientModelTemplatesSnapshot(raw []byte, revision uint64) (map[string]map[string]any, map[string]any, error) {
