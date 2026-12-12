@@ -396,7 +396,7 @@ func TestDevyreWithAccountCodexModels(t *testing.T) {
 	store.Set("codex-a.json", codexaccountmodels.Learned{
 		ClientVersion: "0.163.0",
 		Entries: []map[string]any{
-			{"slug": "GPT-6.1-SOL", "display_name": "OpenAI's"},
+			{"slug": "GPT-6.1-SOL", "display_name": "OpenAI's", "supports_reasoning_effort_updates": true},
 			{"slug": "gpt-7-from-openai", "display_name": "GPT 7"},
 		},
 	})
@@ -407,6 +407,9 @@ func TestDevyreWithAccountCodexModels(t *testing.T) {
 	}
 	if strings.Join(ids, ",") != "gpt-6.1-sol,"+image.ID+",gpt-7-from-openai" || got[0].DisplayName != "catalog's" {
 		t.Fatalf("models = %v, want the catalog's listed one, the image model, the missing one added, and the catalog's guess OpenAI does not list gone", ids)
+	}
+	if !got[0].SupportConfigurationUpdate || catalog[0].SupportConfigurationUpdate {
+		t.Fatal("the registered model must use the account capability without changing the plan")
 	}
 }
 

@@ -123,6 +123,17 @@ func newModelEntry(slug string) map[string]any {
 	}
 }
 
+func TestLearnedResolvePreservesPlanUnlessOpenAISaysOtherwise(t *testing.T) {
+	plan := &registry.ModelInfo{ID: "gpt-plan", SupportConfigurationUpdate: true}
+	for _, value := range []any{nil, "false", false, true} {
+		learned := Learned{Entries: []map[string]any{{"slug": plan.ID, "supports_reasoning_effort_updates": value}}}
+		got := learned.Resolve(plan.ID, plan)
+		if got.SupportConfigurationUpdate != (value != false) || !plan.SupportConfigurationUpdate {
+			t.Fatalf("flag %v: got %+v, plan %+v", value, got, plan)
+		}
+	}
+}
+
 func TestModelInfo_EffortUpdatesAsOpenAISaysThem(t *testing.T) {
 	if info := ModelInfo(newModelEntry("gpt-updates")); info == nil || !info.SupportConfigurationUpdate {
 		t.Fatalf("ModelInfo = %+v, want effort updates within a turn, as OpenAI's entry says", info)

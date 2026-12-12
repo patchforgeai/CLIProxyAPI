@@ -211,8 +211,35 @@ func IsCompleteClientEntry(entry map[string]any) bool {
 	return registry.ValidateCodexClientModel(entry) == nil
 }
 
-// ModelInfos returns the registry's description of each learned model: the
-// catalog's own when it knows the model, else one built from OpenAI's entry.
+// Resolve returns the selected account's capabilities for the upstream model.
+// Keep the plan's metadata where available. A model outside the plan must
+// also bind to this account, not another credential in the global registry.
+func (l Learned) Resolve(id string, plan *registry.ModelInfo) *registry.ModelInfo {
+	for _, entry := range l.Entries {
+		if strings.EqualFold(entrySlug(entry), id) {
+			if plan != nil {
+				return withAccountCapabilities(plan, entry)
+			}
+			return ModelInfo(entry)
+		}
+	}
+	return plan
+}
+
+// OpenAI's client catalog says whether native Responses may carry effort
+// updates. Plan catalogs can lag or list only fixed levels. A missing field
+// leaves the fallback intact. Never mutate a shared plan across accounts.
+func withAccountCapabilities(plan *registry.ModelInfo, entry map[string]any) *registry.ModelInfo {
+	updates, ok := entry["supports_reasoning_effort_updates"].(bool)
+	if !ok || plan.SupportConfigurationUpdate == updates {
+		return plan
+	}
+	info := *plan
+	info.SupportConfigurationUpdate = updates
+	return &info
+}
+
+// ModelInfos returns the registry descriptions with account capabilities.
 func ModelInfos(learned Learned) []*registry.ModelInfo {
 	out := make([]*registry.ModelInfo, 0, len(learned.Entries))
 	for _, entry := range learned.Entries {
@@ -230,7 +257,7 @@ func ModelInfo(entry map[string]any) *registry.ModelInfo {
 		return nil
 	}
 	if known := registry.LookupStaticModelInfoByChannel(slug, "codex"); known != nil {
-		return known
+		return withAccountCapabilities(known, entry)
 	}
 	info := &registry.ModelInfo{
 		ID:                        slug,

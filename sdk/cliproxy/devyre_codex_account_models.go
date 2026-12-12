@@ -171,7 +171,7 @@ func devyreWithAccountCodexModels(authID string, models []*ModelInfo) []*ModelIn
 			continue
 		}
 		have[key] = struct{}{}
-		kept = append(kept, model)
+		kept = append(kept, learned.Resolve(model.ID, model))
 	}
 	models = kept
 	for _, info := range codexaccountmodels.ModelInfos(learned) {

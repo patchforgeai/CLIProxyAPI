@@ -5,6 +5,7 @@ import (
 	"maps"
 	"strings"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexaccountmodels"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/modelconfig"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -275,12 +276,17 @@ func lookupCodexOAuthModelCapability(auth *Auth, upstreamModel string) (*registr
 		models = registry.GetCodexProModels()
 	}
 	selected := strings.TrimSpace(thinking.ParseSuffix(strings.TrimSpace(upstreamModel)).ModelName)
+	var plan *registry.ModelInfo
 	for _, model := range models {
 		if model != nil && strings.EqualFold(model.ID, selected) {
-			return model, true
+			plan = model
+			break
 		}
 	}
-	return nil, false
+	// Resolve on every attempt, including a resumed stream or an account switch.
+	learned, _ := codexaccountmodels.Default().Get(auth.ID)
+	info := learned.Resolve(selected, plan)
+	return info, info != nil
 }
 
 func attachResolvedHomeModelInfo(req cliproxyexecutor.Request, auth *Auth, routeModel string, modelInfo *registry.ModelInfo, support *bool) cliproxyexecutor.Request {

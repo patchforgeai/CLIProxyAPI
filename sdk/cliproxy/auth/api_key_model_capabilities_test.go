@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexaccountmodels"
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
@@ -218,6 +219,43 @@ func TestAttachResolvedAPIKeyModelInfoBindsUnknownConfiguredCapability(t *testin
 	fallbackReq := manager.attachResolvedAPIKeyModelInfo(cliproxyexecutor.Request{}, auth, "tenant/not-configured", "not-configured")
 	if fallbackInfo, fallbackOK := ResolvedAPIKeyModelInfo(fallbackReq); fallbackOK || fallbackInfo != nil {
 		t.Fatalf("unconfigured model info = (%+v, %t), want registry fallback", fallbackInfo, fallbackOK)
+	}
+}
+
+func TestCodexOAuthAccountCapabilitiesFollowExecution(t *testing.T) {
+	store := codexaccountmodels.Default()
+	t.Cleanup(func() { store.Retain(nil) })
+	account := &Auth{ID: "first", Provider: "codex", Attributes: map[string]string{AttributeAuthKind: AuthKindOAuth, "plan_type": "pro"}}
+	manager := NewManager(nil, nil, nil)
+	manager.SetConfig(&internalconfig.Config{})
+	for _, id := range []string{"first", "second"} {
+		store.Set(id, codexaccountmodels.Learned{Entries: []map[string]any{
+			{"slug": "gpt-5.5", "supports_reasoning_effort_updates": id == "first"},
+			{"slug": "gpt-newly-listed", "supports_reasoning_effort_updates": id == "second"},
+		}})
+	}
+	// Reuse the previous attempt's metadata as a retry may do. The chosen
+	// upstream model and credential must win over the route and prior attempt.
+	var req cliproxyexecutor.Request
+	for _, tc := range []struct {
+		id, model string
+		want      bool
+	}{
+		{"first", "gpt-5.5", true}, {"second", "gpt-5.5", false},
+		{"second", "gpt-newly-listed", true}, {"first", "gpt-newly-listed", false},
+		{"first", "gpt-5.5", true},
+	} {
+		account.ID = tc.id
+		req = manager.attachResolvedAPIKeyModelInfo(req, account, "public", tc.model)
+		info, ok := ResolvedModelInfo(req)
+		if !ok || info.ID != tc.model || info.SupportConfigurationUpdate != tc.want {
+			t.Fatalf("%+v: got %+v", tc, info)
+		}
+	}
+	store.Set("first", codexaccountmodels.Learned{Entries: []map[string]any{{"slug": "gpt-5.5", "supports_reasoning_effort_updates": false}}})
+	req = manager.attachResolvedAPIKeyModelInfo(req, account, "public", "gpt-5.5")
+	if info, ok := ResolvedModelInfo(req); !ok || info.SupportConfigurationUpdate {
+		t.Fatal("kept stale support after a refresh")
 	}
 }
 
