@@ -52,6 +52,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.PATCH("/credentials/status", s.mgmt.PatchAuthFileStatus)
 	v8.PATCH("/credentials/fields", s.mgmt.PatchAuthFileFields)
 	v8.POST("/credentials/refresh", s.mgmt.RefreshAuthFiles)
+	v8.POST("/credentials/vault", s.mgmt.DevyreCodexVault)
 	v8.GET("/credentials/carry", s.mgmt.DevyreCarryOut)              // devyre: a long-lived token to carry (devyre_carry.go)
 	v8.POST("/credentials/carry", s.mgmt.DevyreCarryIn)              // devyre: a long-lived token carried here
 	v8.POST("/credentials/carry/release", s.mgmt.DevyreCarryRelease) // devyre: a replaced token no computer serves with

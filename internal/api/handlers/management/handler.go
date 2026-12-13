@@ -38,6 +38,7 @@ const attemptMaxIdleTime = 2 * time.Hour
 
 // Handler aggregates config reference, persistence path and helpers.
 type Handler struct {
+	devyreVaultMu           sync.Mutex // serialize replacement with sign-in and removal
 	cfg                     *config.Config
 	configFilePath          string
 	mu                      sync.Mutex

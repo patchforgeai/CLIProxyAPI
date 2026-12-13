@@ -349,6 +349,8 @@ func uniqueAuthFileNames(names []string) []string {
 }
 
 func (h *Handler) deleteAuthFileByName(ctx context.Context, name string) (string, int, error) {
+	h.devyreVaultMu.Lock()
+	defer h.devyreVaultMu.Unlock()
 	name = strings.TrimSpace(name)
 	if isUnsafeAuthFileName(name) {
 		return "", http.StatusBadRequest, fmt.Errorf("invalid name")

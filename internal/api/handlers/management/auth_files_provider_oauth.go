@@ -247,6 +247,10 @@ func (h *Handler) RequestAnthropicToken(c *gin.Context) {
 }
 
 func (h *Handler) RequestCodexToken(c *gin.Context) {
+	vault, okVault := devyreCodexVault(c)
+	if !okVault {
+		return
+	}
 	ctx := context.Background()
 	ctx = PopulateAuthContext(ctx, c)
 	// devyre: an opt-in redirect port for the caller's own listener (devyre_oauth_redirect.go).
@@ -392,10 +396,16 @@ func (h *Handler) RequestCodexToken(c *gin.Context) {
 				"plan_type": planType,
 			},
 		}
+		if errVault := devyreDelegateCodex(vault, tokenStorage, record.Metadata); errVault != nil {
+			SetOAuthSessionError(state, "Could not protect the shared sign-in")
+			return
+		}
 		if errGuard := guardOAuthSessionPendingForSave(state, "codex"); errGuard != nil {
 			return
 		}
+		h.devyreVaultMu.Lock()
 		savedPath, errSave := h.saveTokenRecord(ctx, record)
+		h.devyreVaultMu.Unlock()
 		if errSave != nil {
 			SetOAuthSessionError(state, "Failed to save authentication tokens")
 			log.Errorf("Failed to save authentication tokens: %v", errSave)

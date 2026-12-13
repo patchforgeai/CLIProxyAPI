@@ -23,6 +23,9 @@ func (h *Handler) devyreFolderSaid(answer gin.H, v8 bool) gin.H {
 	// supervising app carries long-lived tokens only to and from such a router (devyre_carry.go).
 	if v8 && authseal.Enabled() {
 		answer["auth_files_sealed"] = true
+		if !authdir.Unheld() {
+			answer["codex_vault"] = true
+		}
 	}
 	// devyre: the long-lived tokens held for the account's other computers (devyre_held_tokens.go),
 	// which the app releases once none of them serves with one: listed while there are any, each
@@ -100,6 +103,13 @@ func (h *Handler) devyreListSignIn(entry gin.H, auth *coreauth.Auth) {
 	devyreAddSignIn(entry, auth)
 	if h == nil || h.authManager == nil || auth == nil {
 		return
+	}
+	if vault, ok := auth.Metadata["anvil_vault"].(string); ok && vault != "" && auth.Provider == "codex" {
+		entry["anvil_vault"] = vault
+		_, entry["anvil_pending"] = auth.Metadata["anvil_handoff"]
+		if access, ok := auth.Metadata["access_token"].(string); ok && access != "" {
+			entry["anvil_access_stamp"] = devyreAccessStamp(access)
+		}
 	}
 	pending, ok := h.authManager.PendingSaveOf(auth.ID)
 	if !ok {
