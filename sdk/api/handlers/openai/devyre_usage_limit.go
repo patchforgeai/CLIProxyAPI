@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -81,4 +82,39 @@ func usageLimitBody(body string, hold time.Duration, now time.Time) (string, boo
 // long model cooldown as a usage limit (asUsageLimitRefusal), anything else as the base handler does.
 func (h *OpenAIResponsesAPIHandler) WriteErrorResponse(c *gin.Context, errMsg *interfaces.ErrorMessage) {
 	h.BaseAPIHandler.WriteErrorResponse(c, asUsageLimitRefusal(errMsg, time.Now()))
+}
+
+// lastUsageLimitError is an upstream's usage limit, in its own words, that no other credential can
+// serve the request past: a websocket client is told it, for a reconnect would only meet it again.
+// Beside a credential that serves, the socket closes unsaid and the reconnect lands on that one.
+type lastUsageLimitError struct{ error }
+
+func (e lastUsageLimitError) Unwrap() error { return e.error }
+
+func isLastUsageLimitError(err error) bool {
+	var last lastUsageLimitError
+	return errors.As(err, &last)
+}
+
+// isLastUsageLimit reports whether errMsg is the usage limit credential authID met, with no other
+// credential to serve model now, as selection would find it.
+func (h *OpenAIResponsesAPIHandler) isLastUsageLimit(ctx context.Context, errMsg *interfaces.ErrorMessage, model, authID string) bool {
+	if h == nil || h.AuthManager == nil || errMsg == nil || !coreauth.DevyreUsageLimitReached(errMsg.Error) {
+		return false
+	}
+	providerSet, _ := responsesWebsocketProviderSetForModel(responsesWebsocketResolvedModelName(model))
+	providers := make([]string, 0, len(providerSet))
+	for provider := range providerSet {
+		providers = append(providers, provider)
+	}
+	return !h.AuthManager.DevyreAnotherServes(ctx, providers, model, authID)
+}
+
+func (o responsesWebsocketForwardOptions) withLastUsageLimit(errMsg *interfaces.ErrorMessage) *interfaces.ErrorMessage {
+	if o.limitIsLast == nil || !o.limitIsLast(errMsg) {
+		return errMsg
+	}
+	last := *errMsg
+	last.Error = lastUsageLimitError{errMsg.Error}
+	return &last
 }

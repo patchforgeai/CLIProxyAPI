@@ -1243,6 +1243,10 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 				continue
 			}
+			// devyre: a usage limit met on the client's websocket ends it (devyre_socket_limit.go).
+			if !homeMode && devyreSocketMetLimit(ctx, auth, errStream) {
+				return nil, wrapRequestStopError(errStream)
+			}
 			if isRequestInvalidError(errStream) {
 				return nil, errStream
 			}

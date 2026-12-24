@@ -292,6 +292,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	wsDone := make(chan struct{})
 	defer close(wsDone)
 	var codexDuplexStream atomic.Bool
+	var responding atomic.Bool // devyre: a response is being streamed to the client
 
 	if h != nil && h.AuthManager != nil {
 		type upstreamDisconnectSubscriber interface {
@@ -314,6 +315,11 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 								// Only the selected credential's duplex stream owns closure:
 								// drain its acknowledgements and pending events in order.
 								// OAuth-only steering still leaves API keys in normal mode.
+								return
+							}
+							// devyre: a running stream ends the socket on a usage limit, once
+							// the credential is held for it (devyre_usage_limit.go).
+							if responding.Load() && coreauth.DevyreUsageLimitReached(disconnectErr) {
 								return
 							}
 							writer.closeForUpstreamDisconnect(disconnectErr)
@@ -729,17 +735,22 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		if executionAuthID != "" && !isPluginExecutorRoute {
 			cliCtx = handlers.WithPinnedAuthID(cliCtx, executionAuthID)
 		}
+		responding.Store(true)
 		dataChan, _, errChan := h.ExecuteStreamWithAuthManager(cliCtx, h.HandlerType(), modelName, requestJSON, "")
 		if !selectedAuthObserved {
 			// Plugin/alternate routes bypass auth selection. Keep canonical HTTP-mode
 			// state instead of inheriting the previous pinned websocket mode.
 			attemptedUpstreamMode = responsesWebsocketUpstreamModeHTTP
 		}
+		// devyre: a usage limit no other credential can serve the request past.
+		limitIsLast := func(errMsg *interfaces.ErrorMessage) bool {
+			return !routeOverridesModelResolution && !isPluginExecutorRoute && h.isLastUsageLimit(cliCtx, errMsg, modelName, lastAttemptedAuthID)
+		}
 		// A connection-scoped continuation cannot rotate credentials in place. Suppress
 		// credential errors and make the client replay the full turn on a new socket.
 		replayPinnedAuthFailure := func(errMsg *interfaces.ErrorMessage) bool {
 			return nativeWebsocketPassthrough && requestRequiresCurrentUpstreamWebsocket && pinnedAuthAttempted &&
-				shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg)
+				shouldReplayResponsesWebsocketPinnedAuthFailure(errMsg) && !limitIsLast(errMsg)
 		}
 
 		completedOutput, completedResponseID, completedPendingToolCallIDs, forwardErrMsg, errForward := h.forwardResponsesWebsocket(
@@ -756,8 +767,10 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 				toolCacheTurn:            toolCacheTurn,
 				suppressError:            replayPinnedAuthFailure,
 				pinned:                   executionAuthID != "",
+				limitIsLast:              limitIsLast,
 			},
 		)
+		responding.Store(false)
 		if errForward != nil {
 			wsTerminateErr = errForward
 			switch {

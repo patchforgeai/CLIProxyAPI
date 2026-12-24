@@ -30,6 +30,9 @@ type responsesWebsocketForwardOptions struct {
 	// devyre: the request may use one credential alone, so a model cooldown is that one's hold,
 	// not every credential's (devyre_usage_limit.go).
 	pinned bool
+	// devyre: whether an upstream's usage limit is told to the client, as no other credential
+	// serves the request (devyre_usage_limit.go).
+	limitIsLast func(*interfaces.ErrorMessage) bool
 }
 
 func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
@@ -112,6 +115,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 			if !opts.pinned {
 				errMsg = asUsageLimitRefusal(errMsg, time.Now())
 			}
+			errMsg = opts.withLastUsageLimit(errMsg)
 			errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, errMsg, nil)
 			if wrote {
 				log.Infof(
@@ -207,6 +211,7 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 						}
 						return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), payloadErrMsg, websocket.ErrCloseSent
 					}
+					payloadErrMsg = opts.withLastUsageLimit(payloadErrMsg)
 					errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, payloadErrMsg, payloads[i])
 					if wrote {
 						log.Infof(
@@ -277,7 +282,7 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 		return true
 	}
 	// devyre: nor every credential's limit (devyre_usage_limit.go).
-	if isUsageLimitRefusal(errMsg.Error) {
+	if isUsageLimitRefusal(errMsg.Error) || isLastUsageLimitError(errMsg.Error) {
 		return true
 	}
 	return clienterror.IsRequestFault(responsesWebsocketErrorStatus(errMsg), errMsg.Error)
