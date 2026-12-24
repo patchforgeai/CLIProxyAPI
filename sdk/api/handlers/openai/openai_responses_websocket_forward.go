@@ -27,6 +27,9 @@ type responsesWebsocketForwardOptions struct {
 	toolCacheTurn            *responsesWebsocketToolCacheTurn
 	suppressError            func(*interfaces.ErrorMessage) bool
 	keepAliveInterval        *time.Duration
+	// devyre: the request may use one credential alone, so a model cooldown is that one's hold,
+	// not every credential's (devyre_usage_limit.go).
+	pinned bool
 }
 
 func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
@@ -105,6 +108,10 @@ func (h *OpenAIResponsesAPIHandler) forwardResponsesWebsocket(
 				return completedOutput, completedResponseID, sortedStringSet(pendingToolCallIDs), errMsg, websocket.ErrCloseSent
 			}
 
+			// devyre: every credential is held for long, which no reconnect changes.
+			if !opts.pinned {
+				errMsg = asUsageLimitRefusal(errMsg, time.Now())
+			}
 			errorPayload, wrote, errTerminate := writeResponsesWebsocketTerminalError(writer, wsTimelineLog, errMsg, nil)
 			if wrote {
 				log.Infof(
@@ -267,6 +274,10 @@ func shouldExposeResponsesUpstreamError(errMsg *interfaces.ErrorMessage) bool {
 	}
 	// devyre: nor the service or the model at capacity (devyre_responses_close.go).
 	if isUpstreamCapacityError(errMsg) {
+		return true
+	}
+	// devyre: nor every credential's limit (devyre_usage_limit.go).
+	if isUsageLimitRefusal(errMsg.Error) {
 		return true
 	}
 	return clienterror.IsRequestFault(responsesWebsocketErrorStatus(errMsg), errMsg.Error)

@@ -133,6 +133,16 @@ func (s devyreLimitSummary) devyreRefusal(model, provider string, now time.Time,
 	return nil
 }
 
+// DevyreModelCooldownLeft is how long the hold behind err lasts, when err is the model cooldown: the
+// refusal of a request every credential for which is held for a limit (or the one it is pinned to).
+func DevyreModelCooldownLeft(err error) (time.Duration, bool) {
+	var cooldown *modelCooldownError
+	if !errors.As(err, &cooldown) || cooldown == nil {
+		return 0, false
+	}
+	return cooldown.resetIn, true
+}
+
 // reconnectingTryFloor is when a reconnecting candidate whose refresh is due now is said to be
 // tried: the refresh loop takes it within seconds.
 const reconnectingTryFloor = 5 * time.Second

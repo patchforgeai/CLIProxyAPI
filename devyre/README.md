@@ -31,6 +31,7 @@ The design, the verified facts and the decisions behind this fork are in [PLAN.m
 - **Sealed auth files.** `-auth-files-key-stdin` keeps the credentials in `auth-dir` encrypted at rest with a key handed over on stdin after the password: AES-256-GCM, each file bound to its name, the plaintext files sealed at the first start with the key. Every auth file is written atomically, with or without a key. Off by default. See [Sealed auth files](#sealed-auth-files).
 - **OAuth redirect port.** The Claude, Codex and Antigravity OAuth starts take an opt-in `redirect_port`, used for the authorize URL and the token exchange, so a caller with its own callback listener on an OS-assigned port never collides with whatever holds 54545, 1455 or 51121. Without it nothing changes. See [OAuth redirect port](#oauth-redirect-port).
 - **Codex `response.interrupt`.** The router writes Codex's interrupt, unchanged, to the upstream socket its response runs on and never answers one with an error, and a Responses websocket client that leaves mid-response ends its upstream response at once, with or without steering. See [Codex response.interrupt](#codex-responseinterrupt).
+- **A long limit ends a Codex turn at once.** While every credential that serves a model is held for a limit for more than two minutes, a Responses client is refused with the `usage_limit_reached` error OpenAI gives a used-up plan, and when it resets, over HTTP and as an `error` event on the websocket. Codex ended no turn on the router's own refusal: it slept until the reset. See [A long limit ends a Codex turn at once](#a-long-limit-ends-a-codex-turn-at-once).
 - **Codex models from OpenAI.** Each Codex account's models come from OpenAI itself, asked with the account's own credential for the Codex client version asking, so a model OpenAI released after the build is served without upstream's remote catalog. A model no credential serves is answered on the Responses websocket at once, not with a closed socket. See [Codex account models](#codex-account-models).
 - **Claude models from Anthropic.** Each Claude account's models come from Anthropic too, asked with the account's own credential, so a model Anthropic releases is routed and listed the moment its accounts can use it, not after a third party's catalog and the next download. See [Claude account models](#claude-account-models).
 - **Antigravity models from Google.** Each Antigravity account's models come from Google, asked with the account's own credential, and are served under the Gemini API's names too: a model family under its key, answered by the variant for the request's thinking level, and a retired model by its replacement, so Anvil needs no alias table for the names Google lists. See [Antigravity account models](#antigravity-account-models).
@@ -220,6 +221,9 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/api/handlers/openai/devyre_responses_socket_test.go` | The real handler, auth manager and Codex executor against a scripted upstream websocket (the harness the interrupt tests share); a client that closes its socket mid-response closes the upstream socket, in both modes |
 | `sdk/api/handlers/openai/devyre_responses_close.go` | `closeForSilentUpstreamError`: an upstream failure the client is not shown ends its socket with a close frame (1013 for a 429 or a 503, else 1011) naming the upstream's status and error code alone, never a bare close; `isUpstreamCapacityError`: a 429 "at capacity" that is no account's usage limit, shown to the client as the upstream said it |
 | `sdk/api/handlers/openai/devyre_responses_close_test.go` | The close frame's code and reason for a capacity, a credential and a transport failure, with nothing of their messages or addresses |
+| `sdk/api/handlers/openai/devyre_usage_limit.go` | `asUsageLimitRefusal`: the router's model cooldown, its hold longer than `longestWaitedHold` (two minutes), as OpenAI's `usage_limit_reached` with `resets_at`; `OpenAIResponsesAPIHandler.WriteErrorResponse` sends it over HTTP, compaction's requests included |
+| `sdk/api/handlers/openai/devyre_usage_limit_test.go` | The exact body for a 61-hour hold and the two-minute edge; through the real handler and auth manager, a long hold over HTTP (streaming, whole, compaction) and over the websocket, a short hold as it was over both, and a request pinned to one credential closed unsaid, then told once it reconnects |
+| `sdk/api/handlers/claude/devyre_usage_limit_test.go` | The same long hold in Claude's form, byte for byte the `rate_limit_error` it was |
 | `sdk/api/handlers/openai/devyre_responses_interrupt.go` | `devyreInterruptResponse`: the interrupt through the Codex executor, or answered locally, never with an error; the connection's live credential check |
 | `sdk/api/handlers/openai/devyre_responses_interrupt_test.go` | In both modes: what Codex does on a steer (the interrupt unchanged on the upstream socket, its zero-output end passed through, the next create on the same socket, no error); interrupts before any response, after one ended and for an unknown id, answered without reaching upstream; the disabled-credential refusal |
 | `sdk/auth/devyre_filestore_seal_test.go` | The store with a key: a sign-in's file and a refresh's written sealed and listed back, an unchanged save not written, another key's file replaced by a save, nothing sealed listed without the key |
@@ -262,7 +266,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/devyre_network.go`, `devyre_network_test.go` | The probe: a TCP connection to the token endpoint of each provider with a credential the loop renews, or to the proxy its refreshes go through (its own, else the configured one), worked out at each look; nothing with no such credential; tested for each way out and against a refused and an answering address |
 | `sdk/cliproxy/auth/devyre_focus.go` | `devyreFocusTakesOver`: whether session affinity gives a bound session up to a usable focus |
 | `sdk/cliproxy/auth/devyre_focus_test.go` | The focus in the selector (urgency, 5h, 7d and model-scoped gates, tiers, other providers, ends, rotation, the `focus` log reason) and under session affinity (explicit sessions, the fallback key, LCP, the log line, through the manager) |
-| `sdk/cliproxy/auth/devyre_limit_refusal.go` | `devyreLimitSummary`: a request no credential can take, while each one that takes it again in time is held for a limit, is refused as that limit (the model cooldown, ending as the first hold does) whatever keeps the others out until someone acts, a refused sign-in among it (`devyreSignedOut`); beside credentials reconnecting it is refused as passing (`accountsReconnectingError`, 503 `accounts_reconnecting`, Retry-After at the first try: `devyreReconnecting`, `devyreRefusal`); `devyreLimitOverSignIn`: a request whose last try met a refused sign-in while the rest are so held ends as that refusal too |
+| `sdk/cliproxy/auth/devyre_limit_refusal.go` | `devyreLimitSummary`: a request no credential can take, while each one that takes it again in time is held for a limit, is refused as that limit (the model cooldown, ending as the first hold does) whatever keeps the others out until someone acts, a refused sign-in among it (`devyreSignedOut`); beside credentials reconnecting it is refused as passing (`accountsReconnectingError`, 503 `accounts_reconnecting`, Retry-After at the first try: `devyreReconnecting`, `devyreRefusal`); `DevyreModelCooldownLeft`: how long the hold behind a model cooldown lasts; `devyreLimitOverSignIn`: a request whose last try met a refused sign-in while the rest are so held ends as that refusal too |
 | `sdk/cliproxy/auth/devyre_limit_refusal_test.go` | A credential signed out (with no retry, or tried again in 30 minutes after a 401 or an invalid grant) and a turned-off one beside one held for the model's limit give the model cooldown with that hold's end, through the conductor's selection, the scheduler and the mixed scheduler; one failing for a moment beside it keeps the 503; every credential signed out keeps the terminal refusal; a request whose last try met a refused sign-in ends as the limit, and as the limit's own refusal when that came last; every account out of a token, beside signed-out, turned-off and held ones, refused as reconnecting at the first try or hold's end through every way of picking, never beside a transient failure nor for an ended sign-in, and in place of a refused sign-in that met the last try |
 | `sdk/cliproxy/auth/devyre_model_allowance_recovery_test.go` | A credential-wide hold a Fable-only rejection set, as 2026-11-16's were, lifted by a usage reading with room in both shared windows: every other model served, Fable held while its own window is spent; kept with a shared window spent and for a rejection no window explains; `back in use` said only once the credential is |
 | `sdk/cliproxy/auth/devyre_placement.go` | What `SessionAffinitySelector` tells its fallback about a pick (new placement or failover, the credential left, the active bindings), the bindings a credential failure suspended, whether a subagent joins its parent's credential, and `CarrySessionBindings` for a rebuilt selector |
@@ -369,8 +373,8 @@ These are all the upstream files the fork edits. Each edit is a small hunk, mark
 | `sdk/api/handlers/gemini/gemini_handlers.go` | `GeminiModels` calls `antigravityaccountmodels.Ensure` before it builds the list. |
 | `sdk/api/handlers/handlers_routing.go` | `getRequestDetailsWithOptions`, when no provider serves the model, asks `codexaccountmodels.Resolve` once and looks again, then `claudeaccountmodels.Resolve`, then `antigravityaccountmodels.Resolve`; its "unknown provider for model" answer is a `NewUnroutableModelError`, not a plain error (the `errors` import went with it). |
 | `sdk/api/handlers/openai/openai_handlers.go` | `OpenAIModels` calls `codexaccountmodels.Ensure` with the client's version before it builds a Codex client's list, `codexaccountmodels.Refresh` for a list asked fresh (`handlers.ListAskedFresh`). |
-| `sdk/api/handlers/openai/openai_responses_websocket.go` | Three hunks in `ResponsesWebsocket`: it starts `devyreStartSocketReader` in both modes (with steering on, the duplex input is that reader's channel, and upstream's `readResponsesWebsocketInput` is left unused); the loop reads every frame from that channel, taking the context's cancel cause as the read error; and a forward that ended because the reader cancelled the request logs at info, not as a failure. |
-| `sdk/api/handlers/openai/openai_responses_websocket_forward.go` | `forwardResponsesWebsocket` ends a response on `response.incomplete` as on `response.completed`, so an interrupted response no longer closes the client socket. `shouldExposeResponsesUpstreamError` exposes the router's own unroutable model answer (`handlers.IsUnroutableModel`). |
+| `sdk/api/handlers/openai/openai_responses_websocket.go` | Four hunks in `ResponsesWebsocket`: it starts `devyreStartSocketReader` in both modes (with steering on, the duplex input is that reader's channel, and upstream's `readResponsesWebsocketInput` is left unused); the loop reads every frame from that channel, taking the context's cancel cause as the read error; and a forward that ended because the reader cancelled the request logs at info, not as a failure; and it tells the forward whether the request is pinned to one credential (`devyre_usage_limit.go`). |
+| `sdk/api/handlers/openai/openai_responses_websocket_forward.go` | `forwardResponsesWebsocket` ends a response on `response.incomplete` as on `response.completed`, so an interrupted response no longer closes the client socket. `shouldExposeResponsesUpstreamError` exposes the router's own unroutable model answer (`handlers.IsUnroutableModel`). A model cooldown goes through `asUsageLimitRefusal` before it is written, unless the request is pinned to one credential (`pinned`, a new option), and the usage limit it may become is exposed too (`devyre_usage_limit.go`). |
 | `sdk/auth/filestore.go` | `Save` reads and writes a metadata-only auth through `authseal` (a sealed file it cannot open is replaced like a missing one), and `readAuthFiles` reads through `authseal.ReadFile`. |
 | `sdk/auth/manager.go` | `Login` reads the existing file through `authseal.ReadFile`, and takes the account's earlier files over through `TakeEarlierFiles` and `RemoveEarlierFiles`, in place of upstream's Claude-only legacy migration. |
 | `sdk/cliproxy/auth/conductor.go` | The `devyre` field (`devyreManagerState`) on `Manager`. `RefreshFollower`: an executor's work once a refresh's tokens are saved. `Result.SentWith`: the digest of the token the request carried. |
@@ -1298,6 +1302,37 @@ address or a credential), and a 429 that says "at capacity" and is no account's
 (`isUpstreamCapacityError`): no other credential and no reconnect serves it for now. Anvil reads it
 as the provider's outage, which passes (providers/codex/failures.ts).
 
+### A long limit ends a Codex turn at once
+
+On 2026-12-23 and 24 every ChatGPT account on one computer was at its limit until December 26, and
+Codex 0.180.0 sessions showed "retrying" for up to ten hours without a word more. The router's
+refusal while it holds every credential, the model cooldown, was a 429 that Codex reads as
+retryable: it ends a turn as a usage limit only on `error.type` `usage_limit_reached`
+(`codex-api/src/api_bridge.rs`), and waits out any other 429's `Retry-After`, however long
+(`core/src/responses_retry.rs`), which here ran to the reset, two and a half days on. The websocket
+closed on the same refusal first, so Codex reconnected five times before it asked over HTTP. A
+session whose request still reached OpenAI got OpenAI's own `usage_limit_reached`, and ended as it
+should.
+
+Now a model cooldown whose hold lasts longer than two minutes (`longestWaitedHold`) is told to a
+Responses client as that error (`asUsageLimitRefusal`, `devyre_usage_limit.go`): the same 429 with
+`error.type` `usage_limit_reached` and `error.resets_at`, the first hold's end in Unix seconds,
+beside the `code`, message, `reset_seconds` and `Retry-After` it had. It goes out over HTTP,
+compaction's requests included, and as an `error` event on the websocket, where no reconnect would
+change it. What stays as it was:
+
+- A hold of two minutes or less: Codex waits it out and goes on with the turn by itself.
+- A websocket request pinned to one credential: the refusal is that credential's alone, and another
+  may serve the client, so the socket closes and the client reconnects, pinned to none.
+- A credential's own `usage_limit_reached` from OpenAI on the websocket: closed unsaid, for the same
+  reason.
+- Claude's form of the refusal, `rate_limit_error`, which Claude Code reads. The type is added in the
+  Responses handlers, never in the model cooldown's own text (`modelCooldownError.Error`), whose
+  `error.type` Claude's form would take over.
+
+`TestDevyreUsageLimit*` in `sdk/api/handlers/openai` and `TestDevyreALongLimitStaysClaudesRateLimit`
+in `sdk/api/handlers/claude` cover it.
+
 ### Every account reconnecting is a passing refusal
 
 A request every candidate of which is reconnecting (its access token ran out and the router renews
@@ -1846,7 +1881,7 @@ go test ./internal/api/handlers/management/ -run 'UsageCache|QuotaObserver|Routi
 go test ./internal/auth/claude/ ./internal/auth/codex/ -run Devyre
 go test ./sdk/cliproxy/auth/ -run 'ExpiringFirst|Focus|DevyreSession|DevyreTransient|DevyreLimitRefusal'
 go test ./sdk/cliproxy/ -run 'ExpiringFirst|DevyreSession'
-go test ./sdk/api/handlers/openai/ ./internal/runtime/executor/ -run Devyre
+go test ./sdk/api/handlers/openai/ ./sdk/api/handlers/claude/ ./internal/runtime/executor/ -run Devyre
 go test ./internal/codexaccountmodels/
 go test ./internal/registry/ -run 'DevyreCatalogRetry|DevyreRefreshLoop'
 go test ./internal/client/codex/models/ -run AccountModels
