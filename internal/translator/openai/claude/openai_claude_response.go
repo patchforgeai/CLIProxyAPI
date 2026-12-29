@@ -235,77 +235,29 @@ func convertOpenAIStreamingChunkToAnthropic(rawJSON []byte, param *ConvertOpenAI
 
 		// Handle reasoning content delta
 		for _, reasoningText := range collectOpenAIObjectReasoningTexts(delta) {
-			if reasoningText == "" {
-				continue
-			}
-			if param.OpenToolCallIndex != -1 {
-				if n := len(param.InterleavedContentChunks); n > 0 && param.InterleavedContentChunks[n-1].Type == "thinking" {
-					param.InterleavedContentChunks[n-1].Text += reasoningText
-				} else {
-					param.InterleavedContentChunks = append(param.InterleavedContentChunks, InterleavedContentChunk{
-						Type: "thinking",
-						Text: reasoningText,
-					})
-				}
-			} else {
-				stopTextContentBlock(param, &results)
-				if !param.ThinkingContentBlockStarted {
-					if param.ThinkingContentBlockIndex == -1 {
-						param.ThinkingContentBlockIndex = param.NextContentBlockIndex
-						param.NextContentBlockIndex++
-					}
-					contentBlockStartJSON := `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`
-					contentBlockStartJSONBytes := []byte(contentBlockStartJSON)
-					contentBlockStartJSONBytes, _ = sjson.SetBytes(contentBlockStartJSONBytes, "index", param.ThinkingContentBlockIndex)
-					results = append(results, translatorcommon.AppendSSEEventBytes(nil, "content_block_start", contentBlockStartJSONBytes, 2))
-					param.ThinkingContentBlockStarted = true
-				}
-
-				thinkingDeltaJSON := `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}`
-				thinkingDeltaJSONBytes := []byte(thinkingDeltaJSON)
-				thinkingDeltaJSONBytes, _ = sjson.SetBytes(thinkingDeltaJSONBytes, "index", param.ThinkingContentBlockIndex)
-				thinkingDeltaJSONBytes, _ = sjson.SetBytes(thinkingDeltaJSONBytes, "delta.thinking", reasoningText)
-				results = append(results, translatorcommon.AppendSSEEventBytes(nil, "content_block_delta", thinkingDeltaJSONBytes, 2))
-			}
+			emitStreamingThinkingDelta(param, reasoningText, &results)
 		}
 
 		// Handle content delta
-		if content := delta.Get("content"); content.Exists() && content.String() != "" {
-			if param.OpenToolCallIndex != -1 {
-				// Tool call content block is currently active on the wire.
-				// Buffer this text so content blocks remain strictly sequential.
-				if n := len(param.InterleavedContentChunks); n > 0 && param.InterleavedContentChunks[n-1].Type == "text" {
-					param.InterleavedContentChunks[n-1].Text += content.String()
-				} else {
-					param.InterleavedContentChunks = append(param.InterleavedContentChunks, InterleavedContentChunk{
-						Type: "text",
-						Text: content.String(),
-					})
-				}
-				param.ContentAccumulator.WriteString(content.String())
-			} else {
-				// Send content_block_start for text if not already sent
-				if !param.TextContentBlockStarted {
-					stopThinkingContentBlock(param, &results)
-					if param.TextContentBlockIndex == -1 {
-						param.TextContentBlockIndex = param.NextContentBlockIndex
-						param.NextContentBlockIndex++
+		if content := delta.Get("content"); content.Exists() {
+			if content.IsArray() {
+				content.ForEach(func(_, part gjson.Result) bool {
+					if part.Type == gjson.String {
+						emitStreamingTextDelta(param, part.String(), &results)
+						return true
 					}
-					contentBlockStartJSON := `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
-					contentBlockStartJSONBytes := []byte(contentBlockStartJSON)
-					contentBlockStartJSONBytes, _ = sjson.SetBytes(contentBlockStartJSONBytes, "index", param.TextContentBlockIndex)
-					results = append(results, translatorcommon.AppendSSEEventBytes(nil, "content_block_start", contentBlockStartJSONBytes, 2))
-					param.TextContentBlockStarted = true
-				}
-
-				contentDeltaJSON := `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}`
-				contentDeltaJSONBytes := []byte(contentDeltaJSON)
-				contentDeltaJSONBytes, _ = sjson.SetBytes(contentDeltaJSONBytes, "index", param.TextContentBlockIndex)
-				contentDeltaJSONBytes, _ = sjson.SetBytes(contentDeltaJSONBytes, "delta.text", content.String())
-				results = append(results, translatorcommon.AppendSSEEventBytes(nil, "content_block_delta", contentDeltaJSONBytes, 2))
-
-				// Accumulate content
-				param.ContentAccumulator.WriteString(content.String())
+					switch part.Get("type").String() {
+					case "thinking", "reasoning":
+						emitStreamingThinkingDelta(param, extractOpenAIContentPartThinkingText(part), &results)
+					case "text":
+						emitStreamingTextDelta(param, part.Get("text").String(), &results)
+					default:
+						emitStreamingTextDelta(param, part.String(), &results)
+					}
+					return true
+				})
+			} else if content.Type == gjson.String && content.String() != "" {
+				emitStreamingTextDelta(param, content.String(), &results)
 			}
 		}
 
@@ -480,15 +432,10 @@ func convertOpenAINonStreamingToAnthropic(rawJSON []byte) [][]byte {
 			contentBlocks = append(contentBlocks, block)
 		}
 
-		// Handle text content
-		if content := choice.Get("message.content"); content.Exists() && content.String() != "" {
-			block := []byte(`{"type":"text","text":""}`)
-			block, _ = sjson.SetBytes(block, "text", content.String())
-			contentBlocks = append(contentBlocks, block)
-		}
+		hasToolCall := false
+		appendOpenAINonStreamingMessageContent(choice.Get("message.content"), nil, &contentBlocks, &hasToolCall)
 
 		// Handle tool calls
-		hasToolCall := false
 		if toolCalls := choice.Get("message.tool_calls"); toolCalls.Exists() && toolCalls.IsArray() {
 			toolCalls.ForEach(func(_, toolCall gjson.Result) bool {
 				hasToolCall = true
@@ -585,6 +532,173 @@ func collectOpenAIObjectReasoningTexts(obj gjson.Result) []string {
 		}
 	}
 	return nil
+}
+
+func extractOpenAIContentPartThinkingText(part gjson.Result) string {
+	for _, field := range []string{"thinking", "reasoning", "reasoning_content", "text"} {
+		if texts := collectOpenAIReasoningTexts(part.Get(field)); len(texts) > 0 {
+			return strings.Join(texts, "")
+		}
+	}
+	return ""
+}
+
+func emitStreamingThinkingDelta(param *ConvertOpenAIResponseToAnthropicParams, reasoningText string, results *[][]byte) {
+	if reasoningText == "" {
+		return
+	}
+	if param.OpenToolCallIndex != -1 {
+		if n := len(param.InterleavedContentChunks); n > 0 && param.InterleavedContentChunks[n-1].Type == "thinking" {
+			param.InterleavedContentChunks[n-1].Text += reasoningText
+		} else {
+			param.InterleavedContentChunks = append(param.InterleavedContentChunks, InterleavedContentChunk{
+				Type: "thinking",
+				Text: strings.Clone(reasoningText),
+			})
+		}
+		return
+	}
+	stopTextContentBlock(param, results)
+	if !param.ThinkingContentBlockStarted {
+		if param.ThinkingContentBlockIndex == -1 {
+			param.ThinkingContentBlockIndex = param.NextContentBlockIndex
+			param.NextContentBlockIndex++
+		}
+		contentBlockStartDoc := []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`)
+		contentBlockStartDoc, _ = sjson.SetBytes(contentBlockStartDoc, "index", param.ThinkingContentBlockIndex)
+		*results = append(*results, translatorcommon.AppendSSEEventBytes(nil, "content_block_start", contentBlockStartDoc, 2))
+		param.ThinkingContentBlockStarted = true
+	}
+
+	thinkingDeltaDoc := []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":""}}`)
+	thinkingDeltaDoc, _ = sjson.SetBytes(thinkingDeltaDoc, "index", param.ThinkingContentBlockIndex)
+	thinkingDeltaDoc, _ = sjson.SetBytes(thinkingDeltaDoc, "delta.thinking", reasoningText)
+	*results = append(*results, translatorcommon.AppendSSEEventBytes(nil, "content_block_delta", thinkingDeltaDoc, 2))
+}
+
+func emitStreamingTextDelta(param *ConvertOpenAIResponseToAnthropicParams, text string, results *[][]byte) {
+	if text == "" {
+		return
+	}
+	if param.OpenToolCallIndex != -1 {
+		// Tool call content block is currently active on the wire.
+		// Buffer this text so content blocks remain strictly sequential.
+		if n := len(param.InterleavedContentChunks); n > 0 && param.InterleavedContentChunks[n-1].Type == "text" {
+			param.InterleavedContentChunks[n-1].Text += text
+		} else {
+			param.InterleavedContentChunks = append(param.InterleavedContentChunks, InterleavedContentChunk{
+				Type: "text",
+				Text: strings.Clone(text),
+			})
+		}
+		param.ContentAccumulator.WriteString(text)
+		return
+	}
+	// Send content_block_start for text if not already sent
+	if !param.TextContentBlockStarted {
+		stopThinkingContentBlock(param, results)
+		if param.TextContentBlockIndex == -1 {
+			param.TextContentBlockIndex = param.NextContentBlockIndex
+			param.NextContentBlockIndex++
+		}
+		contentBlockStartDoc := []byte(`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`)
+		contentBlockStartDoc, _ = sjson.SetBytes(contentBlockStartDoc, "index", param.TextContentBlockIndex)
+		*results = append(*results, translatorcommon.AppendSSEEventBytes(nil, "content_block_start", contentBlockStartDoc, 2))
+		param.TextContentBlockStarted = true
+	}
+
+	contentDeltaDoc := []byte(`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}`)
+	contentDeltaDoc, _ = sjson.SetBytes(contentDeltaDoc, "index", param.TextContentBlockIndex)
+	contentDeltaDoc, _ = sjson.SetBytes(contentDeltaDoc, "delta.text", text)
+	*results = append(*results, translatorcommon.AppendSSEEventBytes(nil, "content_block_delta", contentDeltaDoc, 2))
+
+	// Accumulate content
+	param.ContentAccumulator.WriteString(text)
+}
+
+func appendOpenAINonStreamingMessageContent(contentResult gjson.Result, toolNameMap map[string]string, blocks *[][]byte, hasToolCall *bool) {
+	if !contentResult.Exists() {
+		return
+	}
+	if contentResult.IsArray() {
+		var textBuilder strings.Builder
+		var thinkingBuilder strings.Builder
+
+		flushText := func() {
+			if textBuilder.Len() == 0 {
+				return
+			}
+			blockDoc := []byte(`{"type":"text","text":""}`)
+			blockDoc, _ = sjson.SetBytes(blockDoc, "text", textBuilder.String())
+			*blocks = append(*blocks, blockDoc)
+			textBuilder.Reset()
+		}
+
+		flushThinking := func() {
+			if thinkingBuilder.Len() == 0 {
+				return
+			}
+			blockDoc := []byte(`{"type":"thinking","thinking":""}`)
+			blockDoc, _ = sjson.SetBytes(blockDoc, "thinking", thinkingBuilder.String())
+			*blocks = append(*blocks, blockDoc)
+			thinkingBuilder.Reset()
+		}
+
+		for _, item := range contentResult.Array() {
+			switch item.Get("type").String() {
+			case "text":
+				if text := item.Get("text").String(); text != "" {
+					flushThinking()
+					textBuilder.WriteString(text)
+				}
+			case "tool_calls":
+				flushThinking()
+				flushText()
+				toolCalls := item.Get("tool_calls")
+				if toolCalls.IsArray() {
+					toolCalls.ForEach(func(_, tc gjson.Result) bool {
+						*hasToolCall = true
+						toolUseDoc := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
+						toolUseDoc, _ = sjson.SetBytes(toolUseDoc, "id", util.SanitizeClaudeToolID(tc.Get("id").String()))
+						toolUseDoc, _ = sjson.SetBytes(toolUseDoc, "name", util.MapToolName(toolNameMap, tc.Get("function.name").String()))
+
+						argsStr := util.FixJSON(tc.Get("function.arguments").String())
+						if argsStr != "" && gjson.Valid(argsStr) {
+							argsJSON := gjson.Parse(argsStr)
+							if argsJSON.IsObject() {
+								toolUseDoc, _ = sjson.SetRawBytes(toolUseDoc, "input", []byte(argsJSON.Raw))
+							} else {
+								toolUseDoc, _ = sjson.SetRawBytes(toolUseDoc, "input", []byte(`{}`))
+							}
+						} else {
+							toolUseDoc, _ = sjson.SetRawBytes(toolUseDoc, "input", []byte(`{}`))
+						}
+
+						*blocks = append(*blocks, toolUseDoc)
+						return true
+					})
+				}
+			case "reasoning", "thinking":
+				if thinkingText := extractOpenAIContentPartThinkingText(item); thinkingText != "" {
+					flushText()
+					thinkingBuilder.WriteString(thinkingText)
+				}
+			default:
+				flushThinking()
+				flushText()
+			}
+		}
+
+		flushThinking()
+		flushText()
+	} else if contentResult.Type == gjson.String {
+		textContent := contentResult.String()
+		if textContent != "" {
+			blockDoc := []byte(`{"type":"text","text":""}`)
+			blockDoc, _ = sjson.SetBytes(blockDoc, "text", textContent)
+			*blocks = append(*blocks, blockDoc)
+		}
+	}
 }
 
 func collectOpenAIReasoningTexts(node gjson.Result) []string {
@@ -837,86 +951,6 @@ func ConvertOpenAIResponseToClaudeNonStream(_ context.Context, _ string, origina
 		finishReason = choice.Get("finish_reason").String()
 
 		if message := choice.Get("message"); message.Exists() {
-			if contentResult := message.Get("content"); contentResult.Exists() {
-				if contentResult.IsArray() {
-					var textBuilder strings.Builder
-					var thinkingBuilder strings.Builder
-
-					flushText := func() {
-						if textBuilder.Len() == 0 {
-							return
-						}
-						block := []byte(`{"type":"text","text":""}`)
-						block, _ = sjson.SetBytes(block, "text", textBuilder.String())
-						blocks = append(blocks, block)
-						textBuilder.Reset()
-					}
-
-					flushThinking := func() {
-						if thinkingBuilder.Len() == 0 {
-							return
-						}
-						block := []byte(`{"type":"thinking","thinking":""}`)
-						block, _ = sjson.SetBytes(block, "thinking", thinkingBuilder.String())
-						blocks = append(blocks, block)
-						thinkingBuilder.Reset()
-					}
-
-					for _, item := range contentResult.Array() {
-						switch item.Get("type").String() {
-						case "text":
-							flushThinking()
-							textBuilder.WriteString(item.Get("text").String())
-						case "tool_calls":
-							flushThinking()
-							flushText()
-							toolCalls := item.Get("tool_calls")
-							if toolCalls.IsArray() {
-								toolCalls.ForEach(func(_, tc gjson.Result) bool {
-									hasToolCall = true
-									toolUse := []byte(`{"type":"tool_use","id":"","name":"","input":{}}`)
-									toolUse, _ = sjson.SetBytes(toolUse, "id", util.SanitizeClaudeToolID(tc.Get("id").String()))
-									toolUse, _ = sjson.SetBytes(toolUse, "name", util.MapToolName(toolNameMap, tc.Get("function.name").String()))
-
-									argsStr := util.FixJSON(tc.Get("function.arguments").String())
-									if argsStr != "" && gjson.Valid(argsStr) {
-										argsJSON := gjson.Parse(argsStr)
-										if argsJSON.IsObject() {
-											toolUse, _ = sjson.SetRawBytes(toolUse, "input", []byte(argsJSON.Raw))
-										} else {
-											toolUse, _ = sjson.SetRawBytes(toolUse, "input", []byte(`{}`))
-										}
-									} else {
-										toolUse, _ = sjson.SetRawBytes(toolUse, "input", []byte(`{}`))
-									}
-
-									blocks = append(blocks, toolUse)
-									return true
-								})
-							}
-						case "reasoning":
-							flushText()
-							if thinking := item.Get("text"); thinking.Exists() {
-								thinkingBuilder.WriteString(thinking.String())
-							}
-						default:
-							flushThinking()
-							flushText()
-						}
-					}
-
-					flushThinking()
-					flushText()
-				} else if contentResult.Type == gjson.String {
-					textContent := contentResult.String()
-					if textContent != "" {
-						block := []byte(`{"type":"text","text":""}`)
-						block, _ = sjson.SetBytes(block, "text", textContent)
-						blocks = append(blocks, block)
-					}
-				}
-			}
-
 			for _, reasoningText := range collectOpenAIObjectReasoningTexts(message) {
 				if reasoningText == "" {
 					continue
@@ -925,6 +959,8 @@ func ConvertOpenAIResponseToClaudeNonStream(_ context.Context, _ string, origina
 				block, _ = sjson.SetBytes(block, "thinking", reasoningText)
 				blocks = append(blocks, block)
 			}
+
+			appendOpenAINonStreamingMessageContent(message.Get("content"), toolNameMap, &blocks, &hasToolCall)
 
 			if toolCalls := message.Get("tool_calls"); toolCalls.Exists() && toolCalls.IsArray() {
 				toolCalls.ForEach(func(_, toolCall gjson.Result) bool {
