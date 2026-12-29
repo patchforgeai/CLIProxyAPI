@@ -192,6 +192,13 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/runtime/executor/devyre_codex_account_models_test.go` | Against a stand-in: the path, version, token, account and identity headers through the auto executor; a refusal names its status without echoing the body; no token, no credential |
 | `internal/runtime/executor/devyre_codex_interrupt.go` | `devyreCodexResponses`: which response runs on a session's upstream socket, from its `response.created` to its terminal event as the session's upstream reader reads them; `DevyreInterruptResponse`, which writes a `response.interrupt` to that socket only while its response runs there; the duplex's `devyreDuplexInterrupt`; and `devyreInterruptedEnd`, an interrupted response's end without output |
 | `internal/runtime/executor/devyre_codex_interrupt_test.go` | Against a scripted upstream: the frame forwarded byte for byte and the socket kept for the next request after a zero-output interrupted end; nothing written for a response that ended, an unknown one or a missing session, with the local answers; the disabled-credential refusal; only the router's own interrupt exempting an empty end, and the bounded history; and in the duplex, the interrupt from its input and from the reader path, the duplex settling and taking the next create |
+| `internal/runtime/executor/devyre_codex_deadline.go` | A ping during a running response and the start of a request begin the wait for a Codex socket's next frame anew (`extendCodexWebsocketReadDeadline`, `devyreHeardFrom`) |
+| `internal/runtime/executor/devyre_codex_deadline_test.go` | Over real sockets: a ping keeps a running response's socket and not an idle one's; a reused socket waits its whole time for the first event |
+| `internal/runtime/executor/devyre_truncated_stream.go` | `devyreTruncatedStreamErr`: a custom provider's stream that closed early, told to the client, its key not held for it |
+| `internal/runtime/executor/devyre_truncated_stream_test.go` | A Claude client is told of a stream closed mid-answer; one with a `finish_reason` and no `[DONE]` ends its turn |
+| `internal/translator/openai/openai/responses/devyre_typed_content.go` | `contentPieces`: a Chat Completions reply's content sent as typed parts, read as thinking and text |
+| `internal/translator/openai/openai/responses/devyre_tool_images.go` | `relayToolImages`: the images of tool messages in a user message after them |
+| `internal/translator/openai/openai/responses/devyre_stream_test.go` | Tool calls without an index stay apart, an early `finish_reason` waits for a call's arguments, typed parts are thinking and text |
 | `internal/runtime/executor/helps/devyre_claude_continuity.go` | `ClaudeContinuityPersistence`: each cloaked Claude conversation's continuity (its pinned date, previous message and request, prompt id) in `claude-continuity.json`, loaded at start and saved when it changed, at most every 30 seconds, and on close |
 | `internal/runtime/executor/helps/devyre_claude_continuity_test.go` | With a fake timer: save and restore (the first day kept on a later one, the new process's commits applied), no timer while nothing changed, the flush on close, expired, malformed and repeated entries, corrupt and foreign files, live conversations kept, the capacity bound, the atomic replace, one persistence attached at a time |
 | `internal/runtime/executor/helps/devyre_claude_model_allowance.go` | `devyreModelAllowanceRejection`: a 429 whose claim names a model's own weekly allowance, with neither shared window reported at its limit, holds that model alone ([A model's own allowance holds that model alone](#a-models-own-allowance-holds-that-model-alone)) |
@@ -207,6 +214,8 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/watcher/devyre_auth_seal.go` | `devyreAuthFileExists`, which the remove debounce asks |
 | `internal/watcher/devyre_auth_seal_test.go` | A sealed file loaded from its plaintext and hashed by it, a changed one and one without the key not loaded; a remove right after a replace; through real file events, sealed files added, changed and removed |
 | `internal/watcher/devyre_event_words_test.go` | A token file saved by an atomic replace, its remove or rename looked at with the file there, logged as replaced; one really removed logged as removed |
+| `internal/watcher/devyre_config_dir.go` | `devyreWatchConfigDir`: on Linux and Windows the config file's folder is watched beside the file, which a rename over it takes away |
+| `internal/watcher/devyre_config_dir_test.go` | A config file replaced by a rename three times in a row is read each time |
 | `internal/watcher/diff/devyre_config_diff_test.go` | A reload's change to `claude-code.mcp-alias-secret` reported as created, updated or deleted, never with its value, and an unchanged one not at all |
 | `sdk/api/handlers/devyre_unroutable_model.go` | `UnroutableModelError`: the router's own "unknown provider for model" answer as a type of its own, `IsUnroutableModel`; `ModelsNotKnownYetError` (503 `models_not_known_yet`, Retry-After) for a model no credential serves while one is pending, `ModelsPending`, the lists' `X-Models-Known` header ("When the accounts' models are known") |
 | `internal/runtime/executor/devyre_model_list_refused.go`, `sdk/cliproxy/devyre_models_pending.go` | `DevyreModelListRefused`: an account's model lookup its provider refused with a status and the API's words (its error's code and message, `Words`, `ListWords`: never the rest of the body), `Definitive` for a 4xx but 401, 403, 408 or 429, which the learners count as an answer with no models of its own, and `SignInRefused` (401, 403), an answer once it is known not to be passing (`devyreDefinitiveRefusal`, one rule for both learners: reads held, an inference-only scope, a request through it worked in this launch, a sign-in that ended, or every lookup refused from the first across the backstop; `devyreJudgeLookup`, `devyreRefusedLookups`); `devyreStartAccountModels`, the learners started and the start's hold on every model lifted ("When the accounts' models are known") |
@@ -356,7 +365,7 @@ These are all the upstream files the fork edits. Each edit is a small hunk, mark
 | `internal/pluginhost/auth_callbacks.go` | The auth-file listing, `authPhysicalJSONByIndex` and `buildAuthFromFileData` read through `authseal.ReadFile`, `saveAuthFile` writes through `authseal.WriteFile`. |
 | `internal/pluginhost/auth_provider.go` | `pluginTokenStorageFileCurrent` reads through `authseal.ReadFile`, and `atomicWriteFile` writes through `authseal.WriteFile`. |
 | `internal/runtime/executor/claude_executor_execute.go` | Passes `e.cfg` to `resolveClaudeMCPAliasOptions`. Each Claude upstream refusal goes through `devyreClaudeRefusal` (devyre_claude_long_lived.go). |
-| `internal/runtime/executor/claude_executor_request.go` | `resolveClaudeMCPAliasOptions` takes the config and returns its `devyreClaudeMCPAliasSecret` first, when one is set. |
+| `internal/runtime/executor/claude_executor_request.go` | `resolveClaudeMCPAliasOptions` takes the config and returns its `devyreClaudeMCPAliasSecret` first, when one is set. A confirmed native client's `X-Claude-1P-Request-Class` and `X-Claude-Code-Prompt-Id` are passed on as it sent them, and `claudeWireHeaderCasing` knows its `x-claude-*` names; upstream makes them up too, which is left out ([Upstream reviewed](#upstream-reviewed)). `claudeRequestSupportsEffort` keeps the effort beta of a Haiku request that sets an effort. |
 | `internal/runtime/executor/claude_executor_stream.go` | Passes `e.cfg` to `resolveClaudeMCPAliasOptions`. Each Claude upstream refusal goes through `devyreClaudeRefusal` (devyre_claude_long_lived.go). |
 | `internal/runtime/executor/claude_executor_test.go` | `TestResolveClaudeMCPAliasOptions` passes a nil config to `resolveClaudeMCPAliasOptions`. |
 | `internal/runtime/executor/claude_executor_tokens.go` | Passes `e.cfg` to `resolveClaudeMCPAliasOptions`. Each Claude upstream refusal goes through `devyreClaudeRefusal` (devyre_claude_long_lived.go). |
@@ -364,12 +373,16 @@ These are all the upstream files the fork edits. Each edit is a small hunk, mark
 | `internal/runtime/executor/helps/claude_diagnostics.go` | `claudeDiagnosticsState` carries `devyrePersistence`, and `BeginClaudeContinuity`, `PinClaudeSessionDate` (when it pins) and `CommitClaudeContinuity` end their change with `devyreContinuityChangedLocked()`, so every change to the continuity schedules a save. |
 | `internal/runtime/executor/helps/claude_ratelimit.go` | `isOverageOrFableOnlyRejection` answers yes, right after its shared-window check, for a rejection `devyreModelAllowanceRejection` reads as the model's own (`devyre_claude_model_allowance.go`): it is then neither credential-wide nor given the allowance's long deadline. |
 | `internal/runtime/executor/helps/claude_ratelimit_test.go` | The `missing utilization` case of `TestClaudeHeadersIndicateUnifiedRateLimitRejection_OverageRejection_UtilizationBoundaries` expects the model's own rejection: a 5-hour window the 429 reports nothing of is none every model shares. |
-| `internal/runtime/executor/codex_websockets_duplex.go` | A `response.interrupt` case next to `response.steer` in the writer's switch hands the frame to `devyreDuplexInterrupt` instead of the `default:` rejection. |
-| `internal/runtime/executor/codex_websockets_session.go` | The `devyre` field (`devyreCodexResponses`) on `codexWebsocketSession`, and one line in `readUpstreamLoop` that calls `devyreObserveUpstream` for every text frame before any request reads it. |
+| `internal/runtime/executor/codex_websockets_duplex.go` | A `response.interrupt` case next to `response.steer` in the writer's switch hands the frame to `devyreDuplexInterrupt` instead of the `default:` rejection. The writer begins the read deadline anew before a create sent while no response runs (`devyre_codex_deadline.go`). |
+| `internal/runtime/executor/codex_websockets_session.go` | The `devyre` field (`devyreCodexResponses`) on `codexWebsocketSession`, and one line in `readUpstreamLoop` that calls `devyreObserveUpstream` for every text frame before any request reads it. `activate` begins the read deadline anew, and the ping and pong handlers do while a response runs (`devyreHeardFrom`). |
 | `internal/runtime/executor/codex_websockets_stream.go` | The per-response read loop's empty `response.incomplete` check skips the end of a response this router interrupted (`devyreInterruptedEnd`). |
+| `internal/runtime/executor/openai_compat_executor.go` | A stream that closed with neither `finish_reason` nor `[DONE]` fails for a Claude client as for a Responses one, with an error that does not hold the key (`devyre_truncated_stream.go`). |
+| `internal/translator/openai/openai/responses/openai_openai-responses_response.go` | Content comes through `contentPieces`; a streamed tool call without an index takes `omittedToolIndex`; a call whose arguments are not yet JSON is not done at `finish_reason`. |
+| `internal/translator/openai/openai/responses/openai_openai-responses_request.go` | `relayToolImages` after the tool messages are aligned; a call without arguments is sent with `{}`. |
+| `internal/translator/claude/openai/responses/claude_openai-responses_response.go` | `model_context_window_exceeded` ends a response as incomplete. A refusal stays completed and `pause_turn` incomplete, unlike upstream's ([Upstream reviewed](#upstream-reviewed)). |
 | `internal/store/gitstore.go` | `isRepositoryCorruptionError` also takes a file missing from the object store (`isObjectStorePath`): go-git v6 keeps a packfile's handle once it has opened it, and reports a `.pack` gone after that as the file's own "not exist", not as `ErrPackfileNotFound`. |
 | `internal/watcher/clients.go` | `reloadClients`, `addOrUpdateClientLocked` and `loadFileClients` read through `authseal.ReadFile`, so the hash is the plaintext's. |
-| `internal/watcher/events.go` | `authFileUnchanged` reads through `authseal.ReadFile`, and `handleEvent` debounces a remove only while the file is there (`devyreAuthFileExists`); a remove or rename that finds the file there with new contents logs "auth file replaced", a removal "auth file removed" (round 17 of Anvil's convenience audit, A9: both logged "auth file changed (REMOVE)… processing incrementally", 398 lines on a Mac, each a save). |
+| `internal/watcher/events.go` | `authFileUnchanged` reads through `authseal.ReadFile`, and `handleEvent` debounces a remove only while the file is there (`devyreAuthFileExists`); a remove or rename that finds the file there with new contents logs "auth file replaced", a removal "auth file removed" (round 17 of Anvil's convenience audit, A9: both logged "auth file changed (REMOVE)… processing incrementally", 398 lines on a Mac, each a save). `start` calls `devyreWatchConfigDir`. |
 | `internal/watcher/synthesizer/file.go` | `Synthesize` reads through `authseal.ReadFile`. |
 | `internal/watcher/diff/config_diff.go` | `BuildConfigChangeDetails` reports `claude-code.mcp-alias-secret` created, updated or deleted, never its value. |
 | `sdk/api/handlers/claude/code_handlers.go` | `ClaudeModels` calls `claudeaccountmodels.Ensure` before it builds the list, `claudeaccountmodels.Refresh` for a list asked fresh (`handlers.ListAskedFresh`). |
@@ -1866,6 +1879,10 @@ In every other build `standin.Transport` hands back the transport it is given.
 
 ## Sync with upstream
 
+Read [Upstream reviewed](#upstream-reviewed) first: since 2026-11-03 upstream's code reads and writes
+JSON with moego, so a merge takes that too, and what is wanted from it is taken by hand, with gjson
+and sjson. The steps below are for a merge.
+
 1. Run `devyre\scripts\sync-upstream.ps1`. It requires a clean tree, fast-forwards `main` from `origin`, creates `sync/upstream-YYYYMMDD` and merges `upstream/main`. It then runs the checks: `gofmt -l`, `go build ./cmd/server` and `go build -tags devyre_nopanel ./cmd/server`, `go test ./...`, and `go test -tags devyre_nopanel ./internal/managementasset/ ./internal/api/ -run DevyrePanel`. It never pushes.
 2. If the merge conflicts, resolve the conflicts at the hotspots above, keeping upstream's behavior plus our hunks. Commit the merge, then run the checks by hand. `go test ./internal/api/ -run T3Hub` must stay green. Code the merge adds that reads or writes an auth file must go through `authseal.ReadFile` and `authseal.WriteFile` ([Sealed auth files](#sealed-auth-files)): look for new `os.ReadFile`, `os.WriteFile`, `os.Create` and `SaveTokenToFile` on auth paths in the diff.
 3. Push the branch and open the PR against the fork, never against upstream:
@@ -1873,6 +1890,100 @@ In every other build `standin.Transport` hands back the transport it is given.
 4. Merge the PR, tag `v<upstream version>-devyre.<n>`, and run `up.ps1`.
 
 The panel fork syncs separately in its own repository: merge `upstream/main`, check `chhoumann/dev` for ledger updates, run `bun run verify`, then tag `v<upstream version>-devyre.<n>` and push the tag; its release workflow publishes `management.html`. Then embed that release here with `devyre\scripts\update-panel.ps1 -Tag <tag>`, commit, and run `up.ps1`.
+
+## Upstream reviewed
+
+Upstream's `main` was read up to `d7cf8b619` (2026-12-28): 1,611 commits since the merge base
+`d7914afde` (2026-10-03), 1,464 without merges. Every subject was read, and the diffs of some sixty
+commits on the paths the Anvil app uses; the rest was judged by area, and both servers were run side by
+side against local stand-ins. **It was not merged.** What helps was taken onto ours
+commit by commit, on `sync/upstream-20261229`. Start the next review from `d7cf8b619`; the merge base
+stays where it is, so `git log` goes on listing these commits as missing.
+
+Why no merge:
+
+- **Most of it is for providers the Anvil app does not route.** Of 870,960 added lines, 573,177 are
+  tests and 277,905 Go code. Antigravity alone is some 201,000 of both, and Google accounts have
+  not gone through this router since 2026-11-26. The Copilot and Google Ultra providers, plugins (ABI
+  v2), the tunnel, the Home cluster and Sign in with ChatGPT are most of the rest.
+- **Every JSON read and write moved to `github.com/MoeForge/moego`**, a pre-release (v0.1.0-alpha.6)
+  with hand-written assembly, on the path of every request.
+- **New behaviour that is on by default**: a `kv.db` in the auth folder, unsealed beside the sealed
+  token files; a `server-id` written into `config.yaml`; a request to `registry.npmjs.org` at each
+  start; compressed responses; `GET /v1/tunnel`, `POST /v1/decisions` and `POST /v1/audio/speech`.
+- **It speaks in the client's name.** For a native Claude Code request it adds a prompt id, turn
+  counters, `diagnostics`, five betas and a request class the client did not send
+  (`704d76b3b`, `1fb379b7f`), to look like a client that reaches Anthropic without a router.
+- **It meets the fork's own refresh, placement and cooldown code** in 205 conflict hunks over 83
+  files, and in what merges cleanly beside them.
+- **Its modules are older than ours**: govulncheck finds eight vulnerabilities its server reaches
+  that ours does not (pion/dtls, golang.org/x/net, brotli, compress).
+
+### Taken
+
+| Upstream | How | What it brings |
+|---|---|---|
+| `888f23824` | picked | One line of 22 bytes to the router's port, from any program on the computer and with no key, ended the process: its RESP reader allocated whatever length it was told |
+| `179d43dc7` | picked | Request log file names (the Anvil app keeps the request log off) |
+| `4337f1f00` | picked | A path in the access log cannot forge a line |
+| `808096799` | picked | A month's billing reset is not taken for a rate limit's end |
+| `db1bab011` | picked | A per-minute limit is held for its own Retry-After, not until the window's reset |
+| `e9c8769a7` | picked | Tool call ids another provider made (`functions.Bash:0`) in a form Claude takes, so a session can go on with Claude. Claude's part alone, not Devin's |
+| `1e37b52b2` | picked | A config reload or an account's removal leaves the other sessions' Codex sockets open |
+| `d31b61cb8` | picked | A Codex socket that ended says so to the request that takes it |
+| `5dbd92a0e` | picked | A limit is kept when the client left as it came |
+| `97dd9eec6` | picked | A Chat Completions client is told of a stream that closed early |
+| `0ea4e1dcb` | picked | A provider that leaves `[DONE]` out: Codex's response completed, where it failed |
+| `ee5225e16` | picked | A fork that failed leaves its parent's binding alone (`devyreBindingKeys` too) |
+| `56eee6a4c` | picked | A closed HTTP/2 connection holds no account |
+| `6876a2eb4` | by hand | Claude Code in a background session is Claude Code |
+| `1fb379b7f`, `704d76b3b`, `53e6d28df` | by hand | The client's own headers passed on; none made up |
+| `c59cd6c16` | by hand | A 405 refuses the request, not the key |
+| `f4d3f0618` | by hand | A turn stopped mid-call does not send the context twice |
+| `b2e9927fc` | by hand | `x-codex-exclude` and `x-codex-exclude-stream-fields` passed on |
+| `c449529ec` | by hand | Tool calls without an index, for Claude Code |
+| `99d1698f7` | by hand | One call at a time where the client asked for that |
+| `6044c5d14` | by hand | Typed content parts, for Claude Code |
+| `69637a662` | by hand | No empty thinking block |
+| `d65cad05e`, `c3a6c7416` | by hand | The same for Codex, and calls cut at an early `finish_reason` |
+| `d039fe22e`, `927ed3980` | by hand | Images Codex looked at, for a provider that takes text alone from tools |
+| `d495e24cb`, `c2dfec28d` | by hand | A full context window ends an answer as cut |
+| `dbe641f28` | by hand | On Linux and Windows: without it no replaced file was read on Linux (in a VM), and none but the first on Windows |
+| `46c3467a2` | by hand | Five minutes without a frame |
+| `9037d5430` | picked | A replayed item without the count another account refuses |
+| `4f2e52709`, `f013eb662` | by hand | A truncated answer is no finished one |
+| `b4e7dbd2c` | by hand | Haiku 5.5's effort setting keeps its beta |
+
+### Kept as ours, where the two differ
+
+- **Which Claude Code is native.** Ours goes by the request's form, any version; upstream takes
+  2.1.321 and later patches of 2.1 alone, so a 2.2.0 would be rewritten as another client.
+- **A refusal and `pause_turn` in a Responses reply.** Upstream ends a refusal as incomplete with
+  `content_filter`: Codex 0.180 then sent the refused request six times. It ends `pause_turn` as
+  completed with `end_turn: false`: against a stand-in that always pauses, Codex went on without end.
+- **A provider's error in passing.** Upstream holds a custom provider's one key after one failed
+  stream or one 400 for an empty credit balance, and answers "no auth available" in place of the
+  provider's words. Ours keeps the first minute soft and passes the 400 on.
+- **Refreshes, sign-in ends, placement, focus, cooldown resets, account models, the interrupt**: each
+  is the fork's own (above), and upstream's answers other questions.
+- **`developer` messages to a Chat Completions provider** stay `user`, which every one takes.
+- **The User-Agent sent to a custom provider** stays the router's, not the client's, which names the
+  person's system.
+- **Connections to Anthropic are reused**; upstream opens one for each request.
+- **The TLS hello to Anthropic** stays as it was. Upstream's `6a44d386e` and `04727dfc4` copy the hello
+  of the Claude Code of today, field for field, and have no other use than to make the router's
+  connection pass for the client's own. The app poses as no other client to a maker beyond what the
+  owner chose (Anvil's `docs/DECISIONS.md` section 6, "Each maker's terms decide what the app does with
+  its plan"), and Anthropic's terms forbid it. Taking them is the owner's to decide.
+
+### Left out, worth another look
+
+- `9a35fa12b`: Codex's `turn_rate_limit_exceeded` as a passing lack of capacity, with its Retry-After
+  (29 files, across the conductor).
+- `35af74f92`: a success that began before a cooldown no longer clears it.
+- `86a1aabf0`, `f73e66ac2`: a failover and an upstream disconnect without closing Codex's socket. The
+  fork ends the socket with a close frame, and Codex connects again.
+- `6e7a1b294`: gzip request bodies on the Claude routes. Claude Code 2.1.358 sends none to a router.
 
 ## Rollback
 
@@ -1916,6 +2027,7 @@ go test ./internal/auth/claude/ ./internal/auth/codex/ -run Devyre
 go test ./sdk/cliproxy/auth/ -run 'ExpiringFirst|Focus|DevyreSession|DevyreTransient|DevyreLimitRefusal|DevyreAnotherServes'
 go test ./sdk/cliproxy/ -run 'ExpiringFirst|DevyreSession'
 go test ./sdk/api/handlers/openai/ ./sdk/api/handlers/claude/ ./internal/runtime/executor/ -run Devyre
+go test ./internal/translator/openai/openai/responses/ -run Devyre
 go test ./internal/codexaccountmodels/
 go test ./internal/registry/ -run 'DevyreCatalogRetry|DevyreRefreshLoop'
 go test ./internal/client/codex/models/ -run AccountModels
