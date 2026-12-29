@@ -451,6 +451,7 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 			streamFailed = true
 		}
 
+		sawFinishReason := false // devyre: devyre_truncated_stream.go
 		processFrame := func() bool {
 			eventName := upstreamEvent
 			upstreamEvent = ""
@@ -489,6 +490,9 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 				}
 			}
 
+			if !isDone && !sawFinishReason {
+				sawFinishReason = devyreChunkHasFinishReason(dataPayload)
+			}
 			streamLine := append([]byte("data: "), dataPayload...)
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, helps.ApplyPatchOriginalRequest(req, opts), translated, streamLine, &param, claudeInputTokens)
 			helps.RecordApplyPatchStreamFailure(ctx, param, reporter, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage})
@@ -575,9 +579,10 @@ func (e *OpenAICompatExecutor) ExecuteStream(ctx context.Context, auth *cliproxy
 			}
 		} else if !seenDone {
 			// Without a translator-confirmed terminal state, a clean Responses EOF
-			// without [DONE] remains a failed stream instead of completing it.
-			if responseFormat == sdktranslator.FormatOpenAIResponse {
-				streamErr := statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before [DONE]"}
+			// without [DONE] remains a failed stream instead of completing it. devyre: and so does a
+			// Claude one that no finish_reason ended (devyre_truncated_stream.go).
+			if responseFormat == sdktranslator.FormatOpenAIResponse || (responseFormat == sdktranslator.FormatClaude && !sawFinishReason) {
+				streamErr := devyreTruncatedStreamErr{statusErr{code: http.StatusBadGateway, msg: "upstream stream closed before [DONE]"}}
 				helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
 				reporter.PublishFailure(ctx, streamErr)
 				select {
