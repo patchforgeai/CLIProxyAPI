@@ -1392,6 +1392,10 @@ func applyClaudeHeadersWithNativeProfile(
 	// confirmed native client; an unconfirmed caller must not spoof its class.
 	if confirmedClaudeCode {
 		for _, hdr := range []string{
+			// devyre: forwarded only as the client sent them. Upstream (704d76b3b, 1fb379b7f) also
+			// makes them up, and billing fields with them, for a client that sent none.
+			"X-Claude-1P-Request-Class",
+			"X-Claude-Code-Prompt-Id",
 			"X-Claude-Code-Request-Class",
 			"X-Claude-Code-Agent-Type",
 			"X-Claude-Code-Prev-Tool-Durations",
@@ -1481,14 +1485,20 @@ func doClaudeUpstreamRequest(client *http.Client, req *http.Request) (*http.Resp
 }
 
 // claudeWireHeaderCasing maps Go's canonical header name to the exact casing
-// Claude Code 2.1.220 puts on the wire. Only the names that differ are listed;
-// the other twelve already survive canonicalisation unchanged.
+// Claude Code puts on the wire (2.1.358's, for the x-claude-code ones). Only the names
+// that differ are listed; the others already survive canonicalisation unchanged.
 var claudeWireHeaderCasing = map[string]string{
-	"X-Stainless-Os":      "X-Stainless-OS",
-	"Anthropic-Beta":      "anthropic-beta",
-	"Anthropic-Version":   "anthropic-version",
-	"X-App":               "x-app",
-	"X-Client-Request-Id": "x-client-request-id",
+	"X-Stainless-Os":                    "X-Stainless-OS",
+	"Anthropic-Beta":                    "anthropic-beta",
+	"Anthropic-Version":                 "anthropic-version",
+	"X-App":                             "x-app",
+	"X-Claude-1p-Request-Class":         "x-claude-1p-request-class",
+	"X-Claude-Code-Agent-Id":            "x-claude-code-agent-id",
+	"X-Claude-Code-Agent-Type":          "x-claude-code-agent-type",
+	"X-Claude-Code-Prev-Tool-Durations": "x-claude-code-prev-tool-durations",
+	"X-Claude-Code-Prompt-Id":           "x-claude-code-prompt-id",
+	"X-Claude-Code-Request-Class":       "x-claude-code-request-class",
+	"X-Client-Request-Id":               "x-client-request-id",
 
 	"Anthropic-Dangerous-Direct-Browser-Access": "anthropic-dangerous-direct-browser-access",
 }

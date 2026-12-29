@@ -35,6 +35,9 @@ func TestDevyreClaudeAgentSDKForwarding(t *testing.T) {
 					headers.Set("X-Stainless-Runtime-Version", "v26.12.1")
 					headers.Set("X-Stainless-Os", "Windows")
 					headers.Set("X-Stainless-Arch", "x64")
+					headers.Set("x-claude-1p-request-class", "main")
+					headers.Set("x-claude-code-prompt-id", "a0f52034-4425-4a12-ae36-bc8b45bfcf42")
+					headers.Set("x-claude-code-request-class", "main")
 					payload := []byte(`{"model":"claude-fable-5-2","max_tokens":16000,"system":[{"type":"text","text":` + fmt.Sprintf("%q", billing) + `},{"type":"text","text":"You are a Claude agent, built on Anthropic's Claude Agent SDK.","cache_control":{"type":"ephemeral"}}],"messages":[{"role":"user","content":[{"type":"text","text":"Say ok.","cache_control":{"type":"ephemeral"}}]}],"tools":[{"name":"Read","description":"Read a file","input_schema":{"type":"object","properties":{}}}],"metadata":{"user_id":` + fmt.Sprintf("%q", claudeNativeHelperUserID) + `},"thinking":{"type":"adaptive","display":"updates"},"fallbacks":[{"model":"claude-opus-5-5"}]}`)
 					if subagent {
 						headers.Set("X-Claude-Code-Agent-Id", "agent-test")
@@ -98,7 +101,7 @@ func TestDevyreClaudeAgentSDKForwarding(t *testing.T) {
 					if calls != 1 {
 						t.Fatalf("upstream calls = %d, want exactly one", calls)
 					}
-					for _, name := range []string{"User-Agent", "X-Client-App", "X-Stainless-Package-Version", "X-Stainless-Runtime-Version", "X-Stainless-Os", "X-Stainless-Arch", "X-Claude-Code-Agent-Id"} {
+					for _, name := range []string{"User-Agent", "X-Client-App", "X-Stainless-Package-Version", "X-Stainless-Runtime-Version", "X-Stainless-Os", "X-Stainless-Arch", "X-Claude-Code-Agent-Id", "X-Claude-1p-Request-Class", "X-Claude-Code-Prompt-Id", "X-Claude-Code-Request-Class"} {
 						if got, want := helps.HeaderValueCaseInsensitive(seenHeaders, name), headers.Get(name); got != want {
 							t.Errorf("%s = %q, want %q", name, got, want)
 						}
@@ -124,6 +127,33 @@ func TestDevyreClaudeAgentSDKForwarding(t *testing.T) {
 						t.Error("injected diagnostics into native request")
 					}
 				})
+			}
+		}
+	}
+}
+
+// A client that names no request class or prompt gets none made up for it, on Anthropic's own host
+// too, and another client's are not passed on.
+func TestDevyreClaudeHeadersAreTheClientsOwn(t *testing.T) {
+	const userAgent = "claude-cli/2.1.358 (external, sdk-ts, agent-sdk/0.3.296)"
+	made := []string{"X-Claude-1p-Request-Class", "X-Claude-Code-Prompt-Id", "X-Claude-Code-Request-Class", "X-Claude-Code-Sandy-Plover"}
+	for _, confirmed := range []bool{true, false} {
+		req, errRequest := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages?beta=true", nil)
+		if errRequest != nil {
+			t.Fatal(errRequest)
+		}
+		incoming := http.Header{"User-Agent": {userAgent}}
+		if !confirmed {
+			for _, name := range made {
+				incoming.Set(name, "spoofed")
+			}
+		}
+		if errApply := applyClaudeHeaders(req, claudeNativeHelperOAuthAuth("https://api.anthropic.com"), "sk-ant-oat01-test", true, nil, []byte(`{"model":"claude-sonnet-5-6"}`), &config.Config{}, incoming, confirmed); errApply != nil {
+			t.Fatal(errApply)
+		}
+		for _, name := range made {
+			if got := helps.HeaderValueCaseInsensitive(req.Header, name); got != "" {
+				t.Errorf("confirmed=%v: %s = %q, want none", confirmed, name, got)
 			}
 		}
 	}

@@ -67,6 +67,9 @@ func TestApplyClaudeHeaders_LeavesHeadersCanonicalForThePipeline(t *testing.T) {
 		t.Fatalf("applyClaudeHeaders: %v", err)
 	}
 	for canonical := range claudeWireHeaderCasing {
+		if strings.HasPrefix(canonical, "X-Claude-") {
+			continue // devyre: forwarded only as the client sent them
+		}
 		if req.Header.Get(canonical) == "" {
 			t.Fatalf("%s is unreadable through Header.Get right after applyClaudeHeaders", canonical)
 		}
@@ -184,6 +187,9 @@ func TestApplyClaudeHeaders_WireCasingIsAnthropicOnly(t *testing.T) {
 func TestApplyClaudeHeaders_WireCasingPreservesValues(t *testing.T) {
 	req := newClaudeWireProbeRequest(t, "https://api.anthropic.com/v1/messages?beta=true")
 	for canonical, wire := range claudeWireHeaderCasing {
+		if strings.HasPrefix(canonical, "X-Claude-") {
+			continue // devyre: forwarded only as the client sent them
+		}
 		if _, stillCanonical := req.Header[canonical]; stillCanonical {
 			t.Fatalf("%s was not rewritten to %s", canonical, wire)
 		}
