@@ -66,6 +66,38 @@ type oaiToResponsesState struct {
 	TotalTokens      int64
 	ReasoningTokens  int64
 	UsageSeen        bool
+	// omittedToolIndexes maps a choice's tool_calls position to the call it goes on with, for a
+	// provider that sends no index (devyre).
+	omittedToolIndexes map[string]int
+}
+
+func toolStateKey(choice, toolIndex int) string { return fmt.Sprintf("%d:%d", choice, toolIndex) }
+
+// omittedToolIndex is the index of a streamed tool call whose provider sends none: its position in
+// the chunk, until a call there comes with an id of its own, which starts another. Without it two
+// calls in a row were joined into one whose arguments are no JSON (upstream's c449529ec does this
+// for Claude's replies).
+func (st *oaiToResponsesState) omittedToolIndex(choice, position int, id string) int {
+	place := toolStateKey(choice, position)
+	index, known := st.omittedToolIndexes[place]
+	if !known {
+		index = position
+	}
+	open := st.FuncCallIDs[toolStateKey(choice, index)]
+	if id == "" || open == "" || open == id {
+		return index
+	}
+	for next := index + 1; ; next++ {
+		if _, taken := st.FuncArgsBuf[toolStateKey(choice, next)]; !taken {
+			index = next
+			break
+		}
+	}
+	if st.omittedToolIndexes == nil {
+		st.omittedToolIndexes = make(map[string]int)
+	}
+	st.omittedToolIndexes[place] = index
+	return index
 }
 
 // responseIDCounter provides a process-wide unique counter for synthesized response identifiers.
@@ -355,7 +387,6 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 		st.NextOutputIx++
 		return ix
 	}
-	toolStateKey := func(outputIndex, toolIndex int) string { return fmt.Sprintf("%d:%d", outputIndex, toolIndex) }
 	var out [][]byte
 	failToolInput := func(err error) {
 		if st.ToolInputError() == nil {
@@ -483,6 +514,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 		st.UsageSeen = false
 		st.CompletedEmitted = false
 		st.CompletionPending = false
+		st.omittedToolIndexes = nil
 		// response.created
 		created := []byte(`{"type":"response.created","sequence_number":0,"response":{"id":"","object":"response","created_at":0,"status":"in_progress","background":false,"error":null,"output":[]}}`)
 		created, _ = sjson.SetBytes(created, "sequence_number", nextSeq())
@@ -623,6 +655,12 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 			if !st.ToolIndex.isApplyPatch(name) && st.FinishReason == "" && (!hasArgs || !gjson.Valid(b.String())) {
 				continue
 			}
+			// devyre: some providers say finish_reason before the last of a call's arguments. Its item
+			// waits for them, or for [DONE]: ended here, it held half of them (upstream d65cad05e). A
+			// freeform tool's input need not be JSON.
+			if _, freeform := st.CustomToolNames[name]; !freeform && !isDone && !isIncomplete && hasArgs && !gjson.Valid(b.String()) {
+				continue
+			}
 
 			emitToolItem(key, true)
 			emitPendingFunctionArgs(key)
@@ -737,7 +775,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 				if !rc.Exists() || rc.String() == "" {
 					rc = delta.Get("reasoning")
 				}
-				if rc.Exists() && rc.String() != "" {
+				emitReasoning := func(text string) {
 					// On first appearance, add reasoning item and part
 					if st.ReasoningID == "" {
 						st.ReasoningID = fmt.Sprintf("rs_%s_%d", st.ResponseID, idx)
@@ -754,16 +792,19 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 						out = append(out, emitRespEvent("response.reasoning_summary_part.added", part))
 					}
 					// Append incremental text to reasoning buffer
-					st.ReasoningBuf.WriteString(rc.String())
+					st.ReasoningBuf.WriteString(text)
 					msg := []byte(`{"type":"response.reasoning_summary_text.delta","sequence_number":0,"item_id":"","output_index":0,"summary_index":0,"delta":""}`)
 					msg, _ = sjson.SetBytes(msg, "sequence_number", nextSeq())
 					msg, _ = sjson.SetBytes(msg, "item_id", st.ReasoningID)
 					msg, _ = sjson.SetBytes(msg, "output_index", st.ReasoningIndex)
-					msg, _ = sjson.SetBytes(msg, "delta", rc.String())
+					msg, _ = sjson.SetBytes(msg, "delta", text)
 					out = append(out, emitRespEvent("response.reasoning_summary_text.delta", msg))
 				}
+				if rc.Exists() && rc.String() != "" {
+					emitReasoning(rc.String())
+				}
 
-				if c := delta.Get("content"); c.Exists() && c.String() != "" {
+				emitText := func(text string) {
 					// Ensure the message item and its first content part are announced before any text deltas
 					if st.ReasoningID != "" {
 						stopReasoning(st.ReasoningBuf.String())
@@ -796,13 +837,21 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 					msg, _ = sjson.SetBytes(msg, "item_id", fmt.Sprintf("msg_%s_%d", st.ResponseID, idx))
 					msg, _ = sjson.SetBytes(msg, "output_index", msgOutputIndex)
 					msg, _ = sjson.SetBytes(msg, "content_index", 0)
-					msg, _ = sjson.SetBytes(msg, "delta", c.String())
+					msg, _ = sjson.SetBytes(msg, "delta", text)
 					out = append(out, emitRespEvent("response.output_text.delta", msg))
 					// aggregate for response.output
 					if st.MsgTextBuf[idx] == nil {
 						st.MsgTextBuf[idx] = &strings.Builder{}
 					}
-					st.MsgTextBuf[idx].WriteString(c.String())
+					st.MsgTextBuf[idx].WriteString(text)
+				}
+				// devyre: content may come as typed parts, thinking among them (devyre_typed_content.go).
+				for _, piece := range contentPieces(delta.Get("content")) {
+					if piece.thinking {
+						emitReasoning(piece.text)
+					} else {
+						emitText(piece.text)
+					}
 				}
 
 				// tool calls
@@ -815,8 +864,11 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponses(ctx context.Context, 
 					// close its text/content to match Codex expected ordering.
 					emitMessageItemDone(idx)
 
-					tcs.ForEach(func(_, tc gjson.Result) bool {
+					tcs.ForEach(func(position, tc gjson.Result) bool {
 						toolIndex := int(tc.Get("index").Int())
+						if !tc.Get("index").Exists() {
+							toolIndex = st.omittedToolIndex(idx, int(position.Int()), tc.Get("id").String())
+						}
 						key := toolStateKey(idx, toolIndex)
 						if st.FuncArgsBuf[key] == nil {
 							st.FuncArgsBuf[key] = &strings.Builder{}
@@ -995,6 +1047,13 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(_ context.Co
 		rc = gjson.GetBytes(rawJSON, "choices.0.message.reasoning")
 	}
 	rcText := rc.String()
+	if rcText == "" {
+		for _, piece := range contentPieces(gjson.GetBytes(rawJSON, "choices.0.message.content")) {
+			if piece.thinking {
+				rcText += piece.text
+			}
+		}
+	}
 	includeReasoning := rcText != ""
 	if !includeReasoning && len(requestRawJSON) > 0 {
 		includeReasoning = gjson.GetBytes(requestRawJSON, "reasoning").Exists()
@@ -1019,7 +1078,13 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(_ context.Co
 			msg := choice.Get("message")
 			if msg.Exists() {
 				// Text message part
-				if c := msg.Get("content"); c.Exists() && c.String() != "" {
+				text := ""
+				for _, piece := range contentPieces(msg.Get("content")) {
+					if !piece.thinking {
+						text += piece.text
+					}
+				}
+				if text != "" {
 					itemStatus := "completed"
 					if isIncomplete {
 						itemStatus = "incomplete"
@@ -1027,7 +1092,7 @@ func ConvertOpenAIChatCompletionsResponseToOpenAIResponsesNonStream(_ context.Co
 					item := []byte(`{"id":"","type":"message","status":"completed","content":[{"type":"output_text","annotations":[],"logprobs":[],"text":""}],"role":"assistant"}`)
 					item, _ = sjson.SetBytes(item, "id", fmt.Sprintf("msg_%s_%d", id, int(choice.Get("index").Int())))
 					item, _ = sjson.SetBytes(item, "status", itemStatus)
-					item, _ = sjson.SetBytes(item, "content.0.text", c.String())
+					item, _ = sjson.SetBytes(item, "content.0.text", text)
 					outputItems = append(outputItems, item)
 				}
 
