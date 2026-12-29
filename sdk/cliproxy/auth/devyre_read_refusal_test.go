@@ -244,6 +244,10 @@ func TestDevyreAReadThatWorksLeavesARequestsRefusalStanding(t *testing.T) {
 	if _, works := ReadWorksAt(held); works {
 		t.Fatal("a read works before any read was answered")
 	}
+	// Windows' clock may give the refusal and the read that follows at once the same time.
+	for !time.Now().After(held.devyreAPIRefused.at) {
+		time.Sleep(time.Millisecond)
+	}
 	m.NoteReadAnswered(context.Background(), held)
 	after, _ := m.GetByID(read.ID)
 	if !after.Unavailable || !after.NextRetryAfter.Equal(held.NextRetryAfter) || after.devyreAPIRefused != held.devyreAPIRefused {
