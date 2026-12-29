@@ -129,7 +129,6 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 	tests := []struct {
 		name         string
 		output       string
-		imageIndex   int
 		expectedURL  string
 		expectedText string
 		detail       string
@@ -137,7 +136,6 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 		{
 			name:         "Codex input image",
 			output:       `[{"type":"input_text","text":"Captured screenshot."},{"detail":"original","image_url":"data:image/png;base64,AA==","type":"input_image"}]`,
-			imageIndex:   1,
 			expectedURL:  "data:image/png;base64,AA==",
 			expectedText: "Captured screenshot.",
 			detail:       "high",
@@ -145,7 +143,6 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 		{
 			name:        "OpenAI image URL",
 			output:      `[{"type":"image_url","image_url":{"url":"https://example.com/generated.png","detail":"high"}}]`,
-			imageIndex:  0,
 			expectedURL: "https://example.com/generated.png",
 			detail:      "high",
 		},
@@ -161,15 +158,20 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 			}`, tt.output))
 
 			out := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("k3", raw, false)
-			content := gjson.GetBytes(out, "messages.1.content")
-			if !content.IsArray() {
-				t.Fatalf("expected tool content array, got %s; output=%s", content.Raw, out)
+			// devyre: the tool's message keeps its text, and the image follows in a user message.
+			tool := gjson.GetBytes(out, "messages.1.content")
+			wantTool := tt.expectedText
+			if wantTool == "" {
+				wantTool = toolImagePlaceholder
 			}
-			parts := content.Array()
-			if len(parts) <= tt.imageIndex {
-				t.Fatalf("expected image part at index %d, got %s", tt.imageIndex, content.Raw)
+			if tool.Type != gjson.String || tool.String() != wantTool {
+				t.Fatalf("tool content = %s, want %q", tool.Raw, wantTool)
 			}
-			imagePart := parts[tt.imageIndex]
+			relayed := gjson.GetBytes(out, "messages.2")
+			if relayed.Get("role").String() != "user" || relayed.Get("content.0.text").String() != toolImageRelayNotice {
+				t.Fatalf("message after the tool's = %s, want the images", relayed.Raw)
+			}
+			imagePart := relayed.Get("content.1")
 			if got := imagePart.Get("type").String(); got != "image_url" {
 				t.Fatalf("image type = %q, want image_url; part=%s", got, imagePart.Raw)
 			}
@@ -178,14 +180,6 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 			}
 			if got := imagePart.Get("image_url.detail").String(); got != tt.detail {
 				t.Fatalf("image detail = %q, want %q; part=%s", got, tt.detail, imagePart.Raw)
-			}
-			if tt.expectedText != "" {
-				if got := parts[0].Get("type").String(); got != "text" {
-					t.Fatalf("text type = %q, want text; part=%s", got, parts[0].Raw)
-				}
-				if got := parts[0].Get("text").String(); got != tt.expectedText {
-					t.Fatalf("text = %q, want %q; part=%s", got, tt.expectedText, parts[0].Raw)
-				}
 			}
 		})
 	}
@@ -200,17 +194,17 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_UnwrapsStringified
 	}`)
 
 	out := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("kimi-k3", raw, false)
-	content := gjson.GetBytes(out, "messages.1.content")
+	content := gjson.GetBytes(out, "messages.2.content") // devyre: devyre_tool_images.go
 	if !content.IsArray() {
-		t.Fatalf("expected custom tool content array, got %s; output=%s", content.Raw, out)
+		t.Fatalf("expected relayed image array, got %s; output=%s", content.Raw, out)
 	}
-	if got := content.Get("0.type").String(); got != "image_url" {
+	if got := content.Get("1.type").String(); got != "image_url" {
 		t.Fatalf("image type = %q, want image_url; output=%s", got, out)
 	}
-	if got := content.Get("0.image_url.url").String(); got != "data:image/png;base64,AA==" {
+	if got := content.Get("1.image_url.url").String(); got != "data:image/png;base64,AA==" {
 		t.Fatalf("image URL = %q, want data URL; output=%s", got, out)
 	}
-	if got := content.Get("0.image_url.detail").String(); got != "high" {
+	if got := content.Get("1.image_url.detail").String(); got != "high" {
 		t.Fatalf("image detail = %q, want high; output=%s", got, out)
 	}
 }
@@ -263,9 +257,9 @@ func TestConvertOpenAIResponsesRequestToOpenAIChatCompletions_ConvertsStructured
 	}`)
 
 	out := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("k3", raw, false)
-	content := gjson.GetBytes(out, "messages.1.content")
+	content := gjson.GetBytes(out, "messages.2.content") // devyre: devyre_tool_images.go
 	if !content.IsArray() {
-		t.Fatalf("expected tool content array, got %s; output=%s", content.Raw, out)
+		t.Fatalf("expected relayed image array, got %s; output=%s", content.Raw, out)
 	}
 	if got := content.Get("1.type").String(); got != "image_url" {
 		t.Fatalf("image type = %q, want image_url; output=%s", got, out)
@@ -2639,5 +2633,33 @@ func TestApplyPatchChatRequestContractAndHistory(t *testing.T) {
 	call := result.Get("messages.0.tool_calls.0")
 	if call.Get("function.name").String() != "editor__apply_patch" || gjson.Get(call.Get("function.arguments").String(), "input").String() != "*** Begin Patch\n*** Add File: a.txt\n+hello\n*** End Patch" || call.Get("id").String() != "c1" || result.Get("messages.1.tool_call_id").String() != "c1" || result.Get("messages.1.content").String() != "done" {
 		t.Fatalf("history mismatch: %s", result.Raw)
+	}
+}
+
+// Two tools' images, answered in one run of tool messages, follow the whole run: a tool message
+// after a user message would answer no call.
+func TestDevyreToolImagesFollowTheWholeRunOfToolMessages(t *testing.T) {
+	out := ConvertOpenAIResponsesRequestToOpenAIChatCompletions("m", []byte(`{"input":[
+		{"type":"function_call","call_id":"a","name":"view_image","arguments":""},
+		{"type":"function_call","call_id":"b","name":"view_image","arguments":"{}"},
+		{"type":"function_call_output","call_id":"a","output":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]},
+		{"type":"function_call_output","call_id":"b","output":[{"type":"input_text","text":"two"},{"type":"input_image","image_url":"data:image/png;base64,BB=="}]},
+		{"type":"message","role":"user","content":[{"type":"input_text","text":"go on"}]}
+	]}`), false)
+	var roles []string
+	for _, message := range gjson.GetBytes(out, "messages").Array() {
+		roles = append(roles, message.Get("role").String())
+	}
+	if got := strings.Join(roles, " "); got != "assistant tool tool user user" {
+		t.Fatalf("roles = %s in %s", got, out)
+	}
+	if got := gjson.GetBytes(out, "messages.0.tool_calls.0.function.arguments").String(); got != "{}" {
+		t.Errorf("arguments the call left empty = %q, want {}", got)
+	}
+	if got := gjson.GetBytes(out, "messages.3.content.#").Int(); got != 3 {
+		t.Errorf("relayed parts = %d, want the notice and two images: %s", got, gjson.GetBytes(out, "messages.3").Raw)
+	}
+	if got := gjson.GetBytes(out, "messages.2.content").String(); got != "two" {
+		t.Errorf("second tool's text = %q", got)
 	}
 }
