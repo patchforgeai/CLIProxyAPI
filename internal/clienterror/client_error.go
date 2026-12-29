@@ -105,6 +105,7 @@ func IsRequestFault(status int, err error) bool {
 	}
 	switch status {
 	case http.StatusBadRequest,
+		http.StatusMethodNotAllowed,
 		http.StatusConflict,
 		http.StatusRequestEntityTooLarge,
 		http.StatusUnprocessableEntity:
