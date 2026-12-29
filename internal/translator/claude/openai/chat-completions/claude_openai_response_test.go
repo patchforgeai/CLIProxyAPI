@@ -144,6 +144,11 @@ func TestConvertClaudeResponseToOpenAI_RefusalStopReason(t *testing.T) {
 			wantFinishReason:    "content_filter",
 		},
 		{
+			name:                "a full context window maps to length",
+			anthropicStopReason: "model_context_window_exceeded",
+			wantFinishReason:    "length",
+		},
+		{
 			name:                "sensitive maps to content_filter",
 			anthropicStopReason: "sensitive",
 			wantFinishReason:    "content_filter",
@@ -185,6 +190,11 @@ func TestConvertClaudeResponseToOpenAINonStream_RefusalStopReason(t *testing.T) 
 			name:                "refusal maps to content_filter",
 			anthropicStopReason: "refusal",
 			wantFinishReason:    "content_filter",
+		},
+		{
+			name:                "a full context window maps to length",
+			anthropicStopReason: "model_context_window_exceeded",
+			wantFinishReason:    "length",
 		},
 		{
 			name:                "sensitive maps to content_filter",

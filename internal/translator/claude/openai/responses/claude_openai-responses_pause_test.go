@@ -18,6 +18,9 @@ func TestClaudeResponsesServerToolStopReason(t *testing.T) {
 		{"pause_turn", "incomplete", "null"},
 		{" PAUSE_TURN ", "incomplete", "null"},
 		{"max_tokens", "incomplete", `{"reason":"max_output_tokens"}`},
+		{"model_context_window_exceeded", "incomplete", `{"reason":"max_output_tokens"}`},
+		// devyre: finished, so that Codex does not send a refused request again and again.
+		{"refusal", "completed", ""},
 		{"end_turn", "completed", ""},
 		{"tool_use", "completed", ""},
 		{"stop_sequence", "completed", ""},

@@ -165,8 +165,11 @@ func (u claudeResponsesUsageTokens) OpenAIResponsesUsage() (inputTokens, outputT
 
 func claudeResponsesIncompleteDetails(stopReason string) ([]byte, bool) {
 	switch strings.ToLower(strings.TrimSpace(stopReason)) {
-	case "max_tokens":
+	case "max_tokens", "model_context_window_exceeded":
 		return []byte(`{"reason":"max_output_tokens"}`), true
+	// devyre: a refusal stays a finished answer. Upstream (aadb34f91) makes it incomplete with
+	// reason content_filter, which Codex 0.180 takes for a lost stream: it sent the refused request
+	// five times more.
 	case "pause_turn":
 		// Anthropic's server-tool iteration pause is unfinished, not a token limit:
 		// https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons#pause_turn
