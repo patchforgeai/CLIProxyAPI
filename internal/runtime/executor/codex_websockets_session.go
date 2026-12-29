@@ -136,6 +136,7 @@ func (s *codexWebsocketSession) activate(conn *websocket.Conn) chan codexWebsock
 		return ch
 	}
 	s.setActiveLocked(conn, ch)
+	extendCodexWebsocketReadDeadline(conn) // devyre: devyre_codex_deadline.go
 	return ch
 }
 
@@ -307,6 +308,7 @@ func (s *codexWebsocketSession) configureConn(conn *websocket.Conn) {
 		sessionKind := sessionObjectKind(s)
 		log.Debugf("codex websockets: upstream ping received session=%s session_object=%s ping_bytes=%d", sessionID, sessionKind, len(appData))
 		log.Debugf("codex websockets: upstream pong write started session=%s session_object=%s", sessionID, sessionKind)
+		s.devyreHeardFrom(conn) // devyre: devyre_codex_deadline.go
 		start := time.Now()
 		// Gorilla websocket allows concurrent WriteControl with WriteMessage.
 		// Avoid writeMu here so keepalive pongs are not starved by long payload writes.
@@ -317,6 +319,10 @@ func (s *codexWebsocketSession) configureConn(conn *websocket.Conn) {
 			log.Debugf("codex websockets: upstream pong replied session=%s session_object=%s duration=%v", sessionID, sessionKind, time.Since(start))
 		}
 		return errPong
+	})
+	conn.SetPongHandler(func(string) error {
+		s.devyreHeardFrom(conn)
+		return nil
 	})
 	defaultCloseHandler := conn.CloseHandler()
 	conn.SetCloseHandler(func(code int, text string) error {
