@@ -100,6 +100,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `internal/api/handlers/management/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token ended at Anthropic as the router lets go of it: a deletion (`devyreDeleteAuthFileByName`, answered `long_lived_token`) and a sign-in that replaces it (`devyreKeepReplacedTokens`, kept in the file until due, `devyreSettleReplacedTokens`) |
 | `internal/api/handlers/management/devyre_long_lived_refusals.go`, `devyre_long_lived_refusals_test.go` | The long-lived tokens Claude refused, by account, kept in the auth folder: a day of four-week sign-ins for the account refused alone (`devyreNoteSignInKind`, `devyreNoteSpentRefusal`); what a Claude start asks for, four weeks too after a refusal of its sequence's (`devyreClaudeSignInKind`, `long_life_refused`) |
 | `internal/api/handlers/management/devyre_passed_readings.go` | `POST /v8/management/routing/quota-readings`: an inference-only Claude credential's reading another computer took, into the quota store as `passed` |
+| `internal/api/handlers/management/devyre_first_reading.go`, `devyre_first_reading_test.go` | `POST /v8/management/routing/quota-readings/ask`: the first reading of an inference-only account no request reached, asked for |
 | `internal/api/handlers/management/devyre_oauth_redirect_test.go` | Through `StartOAuthV8`: the default redirects unchanged, the moved ones per provider, every refused value and the `is_webui` combination, a Codex exchange that uses the moved redirect, and a service that cannot move it |
 | `internal/api/handlers/management/devyre_quota_observer.go` | Idle-credential usage poller; also forgets the readings and the focus of removed credentials A long-lived Claude token is never polled. |
 | `internal/api/handlers/management/devyre_quota_observer_test.go` | Poller scheduling, min-gap, backoff and pruning tests |
@@ -243,6 +244,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 | `sdk/cliproxy/auth/devyre_sign_in.go` | A sign-in's life: its end in the token file (`MetadataSignInEndsAt`, `SignInEndsAt`, `NoteSignInEnd`, learned from two answers that agree through `MetadataSignInEndAnswered`), how it stands (`SignInStatusOf`: fine, retrying or ended), the ended mark the token file keeps (`MetadataSignInEnded`, with its `cause`), what the same tokens read again keep of it (`devyreKeepSignInState`), and how it is listed and decided on while the API refuses its access token (`SignInListedStatusOf`, `devyreAPIRefusalHold`, `apiRefusals`); the moments a refresh goes by whatever holds it, its access token's end and a lost answer's while, which a 429's hold and the journal's read alike (`refreshEnds`) |
 | `sdk/cliproxy/auth/devyre_account_hold.go`, `devyre_account_hold_try.go`, `devyre_account_hold_test.go` | A Claude account refused whatever it is asked, for its terms or its organization (`accountRefusalOf`), held whole (`devyreHoldAccount`) until a request on it works (`devyreReleaseHold`), and at each hold's end the router's own question whether it is refused still (`devyreTryHold`) |
 | `sdk/cliproxy/auth/devyre_ask.go` | The one request the router sends of its own with a Claude sign-in (`devyreAsk`): one token, on the models `devyreAskModels` names, through its executor, marked as any request's with its headers |
+| `sdk/cliproxy/auth/devyre_first_reading.go`, `devyre_first_reading_test.go` | The first reading of an inference-only account no request reached (`DevyreAskReading`) |
 | `sdk/cliproxy/auth/devyre_carry.go` | A carried long-lived token's name among the computers (`LongLivedMadeAt`, `CarriedIn`), and what another computer found of it told the manager (`DevyreEndCarried`, `DevyreHoldTermsFrom`) |
 | `sdk/cliproxy/auth/devyre_long_lived.go`, `devyre_long_lived_test.go` | A long-lived token: `LongLived`, a Claude credential that `SetupTokenMarked` (its mark, `setup_token`, or a scope without the profile; the executor's reading too), `keepsSignIn` (its 401 a passing refusal), `longLivedEnd` (ended past its end), and the API's words that end it (`devyreLongLivedRefusal`, `devyreEndLongLivedSignIn`) |
 | `sdk/cliproxy/auth/devyre_refresh_journal.go` | The journal of the refreshes whose answer has not reached the token file (`.devyre-refreshes`, `SetRefreshJournal`, sealed with the auth files): what an ended sign-in's `cause` `answer_lost` is told by, a lost answer's token tried again at the start within its while (`restoreLostAnswers`, from the entry's `sent`), and the answers whose save never landed, put back at the next start; a refresh whose entry cannot be written held while its access token has time, never past a lost answer's while (`refreshEnds`), listed as a save that keeps failing, sent unjournaled at its last moment or once a request had its access token refused (`journalBeforeSend`), said no more once the journal writes again (its next try, or a save of the credential that lands and finds it writable: `journalSavedBeside`) or the credential is signed in again or removed (`journalHeldOf`) |
@@ -662,6 +664,18 @@ in the bundle of Claude Code 2.1.296 (`@anthropic-ai/claude-agent-sdk` 0.3.296) 
   supervising app also passes again after a restart: the newer reading of each window wins, so every
   computer routes on the account's freshest, a window taken as read no later than it arrived. The first reply of a
   long-lived token in a run logs whether its rate-limit headers came.
+- `POST /v8/management/routing/quota-readings/ask` with `{"auth_index":"<index>"}` asks for the first
+  reading of an inference-only account (`DevyreAskReading`, `devyre_first_reading.go`). Such a token
+  has no usage page, so an account no request reached has no reading, and `expiring-first` ranks it
+  behind every account it can weigh: while another serves, no request reaches it, and it stays
+  unread, its quota unused. The router sends one request of one token on the cheapest model the
+  account serves, the next cheapest where the account does not have that one (404), marked as any
+  request's, and the reply's headers are the reading. `200` with `status` `read` (the router holds a
+  reading of a shared limit now, asked for or there already) or `unread` (the answer gave none), and
+  `upstream_status` where something was asked and answered; `409` `not_asked` for an account the
+  router reads otherwise, one turned off, signed out or held, and one a request of the router's own is
+  on its way for; `404` for an unknown index. The supervising app decides when and which of the
+  account's computers asks (Anvil's `firstReadings.ts`).
 - `DELETE /v8/management/credentials?name=` of one asks `platform.claude.com/v1/oauth/token/revoke`
   (RFC 7009, where Claude Code's sign-out sends its refresh token; the body in that order:
   `token`, `token_type_hint`, `client_id`) for the kept refresh token and the token itself, and for
