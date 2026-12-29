@@ -237,7 +237,7 @@ func (m *Manager) DevyreEndCarried(ctx context.Context, id string, madeAt time.T
 
 // DevyreHoldTermsFrom holds the credential id, a long-lived token made at madeAt, for its account's
 // terms as another computer holding the same token found them refused since since: as a refusal
-// here would hold it (devyreAfterResult), its try armed at the hold's end, unless a request on it
+// here would hold it (devyreHoldAccount), its try armed at the hold's end, unless a request on it
 // worked here since then (the terms were accepted). It reports whether it holds it now;
 // ErrNotCarriedToken where the credential holds another token.
 func (m *Manager) DevyreHoldTermsFrom(ctx context.Context, id string, madeAt, since, now time.Time) (bool, error) {
@@ -250,7 +250,7 @@ func (m *Manager) DevyreHoldTermsFrom(ctx context.Context, id string, madeAt, si
 		m.mu.Unlock()
 		return false, errHeld
 	}
-	if !auth.devyreLongLived.termsSince.IsZero() {
+	if auth.devyreHold.held() {
 		m.mu.Unlock()
 		return true, nil
 	}
@@ -269,14 +269,14 @@ func (m *Manager) DevyreHoldTermsFrom(ctx context.Context, id string, madeAt, si
 			HTTPStatus: http.StatusBadRequest,
 		},
 	}
-	if !devyreAfterResult(auth, refusal, nil, now) {
+	if !devyreHoldAccount(auth, refusal, now) {
 		m.mu.Unlock()
 		return false, nil
 	}
 	if since.Before(now) {
-		auth.devyreLongLived.termsSince = since
+		auth.devyreHold.since = since
 	}
-	m.devyreArmTermsTry(auth.ID, auth.devyreLongLived.termsNextTry)
+	m.devyreArmHoldTry(auth.ID, auth.devyreHold.nextTry)
 	auth.Generation++
 	auth.UpdatedAt = now
 	_ = m.persist(ctx, auth)

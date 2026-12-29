@@ -72,7 +72,7 @@ func (m *Manager) StartAutoRefresh(parent context.Context, interval time.Duratio
 // StopAutoRefresh cancels the background refresh loop, if running.
 // It also stops the selector if it implements StoppableSelector.
 func (m *Manager) StopAutoRefresh() {
-	m.devyreStopTermsTries() // devyre: no terms try outlives the manager (devyre_terms_try.go)
+	m.devyreStopHoldTries() // devyre: no hold's try outlives the manager (devyre_account_hold_try.go)
 	m.mu.Lock()
 	cancel := m.refreshCancel
 	m.refreshCancel = nil

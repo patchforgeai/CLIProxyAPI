@@ -334,12 +334,12 @@ func TestDevyreAnAPIKeysRefusalIsNeverAReplacedTokens(t *testing.T) {
 	}
 }
 
-// devyreTermsBack moves a held credential's next try to the past, as if its hold had run out with
+// devyreHoldBack moves a held credential's next try to the past, as if its hold had run out with
 // no request sent since (every account held: Anvil routes none).
-func devyreTermsBack(m *Manager, id string) {
+func devyreHoldBack(m *Manager, id string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.auths[id].devyreLongLived.termsNextTry = time.Now().Add(-time.Second)
+	m.auths[id].devyreHold.nextTry = time.Now().Add(-time.Second)
 }
 
 // The attack's second round, its major (its probe): an account held for its terms, every other one
@@ -351,11 +351,11 @@ func TestDevyreAnAccountHeldForItsTermsIsAskedAgainAtTheHoldsEnd(t *testing.T) {
 	quotaCooldownDisabled.Store(false)
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a", "claude-haiku-4-5")
-	t.Cleanup(m.devyreStopTermsTries)
+	t.Cleanup(m.devyreStopHoldTries)
 	terms := &Error{HTTPStatus: http.StatusBadRequest, Message: termsRefusal{}.Error()}
 	var asked []string
 	var answer error
-	m.devyre.termsAsk = func(_ context.Context, auth *Auth, model string) error {
+	m.devyre.ask = func(_ context.Context, auth *Auth, model string) error {
 		asked = append(asked, model+" "+authAccessToken(auth))
 		return answer
 	}
@@ -366,16 +366,16 @@ func TestDevyreAnAccountHeldForItsTermsIsAskedAgainAtTheHoldsEnd(t *testing.T) {
 		t.Fatalf("held since %v, next try %v; want held, asked again in about %v", since, next, termsHold)
 	}
 	m.mu.Lock()
-	armed := m.devyre.termsTries[a.ID] != nil
+	armed := m.devyre.holdTries[a.ID] != nil
 	m.mu.Unlock()
 	if !armed {
 		t.Fatal("no try set for the hold's end")
 	}
 
 	// Not accepted yet: held again for another termsHold.
-	devyreTermsBack(m, a.ID)
+	devyreHoldBack(m, a.ID)
 	answer = terms
-	m.devyreTryTerms(a.ID)
+	m.devyreTryHold(a.ID)
 	if len(asked) != 1 || asked[0] != "model-a devyre-test-long-lived" {
 		t.Fatalf("asked %v, want one request on the refused model with the account's token", asked)
 	}
@@ -385,15 +385,15 @@ func TestDevyreAnAccountHeldForItsTermsIsAskedAgainAtTheHoldsEnd(t *testing.T) {
 	}
 
 	// Another answer says nothing of the terms: still held, asked again at the next end.
-	devyreTermsBack(m, a.ID)
+	devyreHoldBack(m, a.ID)
 	answer = &Error{HTTPStatus: http.StatusServiceUnavailable, Message: "overloaded"}
-	m.devyreTryTerms(a.ID)
+	m.devyreTryHold(a.ID)
 	other, _ := m.GetByID(a.ID)
 	if since3, next3 := TermsHeldSince(other); since3.IsZero() || !next3.After(time.Now().Add(termsHold-time.Minute)) {
 		t.Fatalf("after another answer: held since %v, next try %v; want held, asked again later", since3, next3)
 	}
 	m.mu.Lock()
-	armed = m.devyre.termsTries[a.ID] != nil
+	armed = m.devyre.holdTries[a.ID] != nil
 	m.mu.Unlock()
 	if !armed {
 		t.Fatal("no try set after an answer that said nothing of the terms")
@@ -401,9 +401,9 @@ func TestDevyreAnAccountHeldForItsTermsIsAskedAgainAtTheHoldsEnd(t *testing.T) {
 
 	// Accepted: the request (on the cheapest model, after an answer that said nothing of the terms)
 	// works, the hold is let go, and the account serves.
-	devyreTermsBack(m, a.ID)
+	devyreHoldBack(m, a.ID)
 	answer = nil
-	m.devyreTryTerms(a.ID)
+	m.devyreTryHold(a.ID)
 	if last := asked[len(asked)-1]; last != "claude-haiku-4-5 devyre-test-long-lived" {
 		t.Fatalf("asked last %q, want the cheapest model", last)
 	}
@@ -415,7 +415,7 @@ func TestDevyreAnAccountHeldForItsTermsIsAskedAgainAtTheHoldsEnd(t *testing.T) {
 		t.Fatal("the account does not serve once its terms were accepted")
 	}
 	// Asked nothing more: no hold, no try.
-	m.devyreTryTerms(a.ID)
+	m.devyreTryHold(a.ID)
 	if len(asked) != 3 {
 		t.Fatalf("asked %d times, want 3", len(asked))
 	}
@@ -428,7 +428,7 @@ func TestDevyreARenewingInferenceOnlySignInIsHeldForItsTerms(t *testing.T) {
 	quotaCooldownDisabled.Store(false)
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 	m, a := newCooldownMonotonicManager(t, "model-a")
-	t.Cleanup(m.devyreStopTermsTries)
+	t.Cleanup(m.devyreStopHoldTries)
 	cur, _ := m.GetByID(a.ID)
 	cur.Metadata = map[string]any{"access_token": "devyre-test-short", "refresh_token": "devyre-test-refresh",
 		"expired": time.Now().Add(8 * time.Hour).UTC().Format(time.RFC3339), "scope": "user:inference"}
@@ -481,9 +481,9 @@ func TestDevyreAnAccountTurnedOffWhileHeldIsAskedByItsNextRequest(t *testing.T) 
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 	terms := &Error{HTTPStatus: http.StatusBadRequest, Message: termsRefusal{}.Error()}
 	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
-	t.Cleanup(m.devyreStopTermsTries)
+	t.Cleanup(m.devyreStopHoldTries)
 	asks := 0
-	m.devyre.termsAsk = func(_ context.Context, _ *Auth, _ string) error { asks++; return nil }
+	m.devyre.ask = func(_ context.Context, _ *Auth, _ string) error { asks++; return nil }
 	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: terms, SentWith: TokenDigest("devyre-test-long-lived")})
 	set := func(disabled bool) {
 		cur, _ := m.GetByID(a.ID)
@@ -494,8 +494,8 @@ func TestDevyreAnAccountTurnedOffWhileHeldIsAskedByItsNextRequest(t *testing.T) 
 		}
 	}
 	set(true)
-	devyreTermsBack(m, a.ID)
-	m.devyreTryTerms(a.ID) // the try comes while it is off
+	devyreHoldBack(m, a.ID)
+	m.devyreTryHold(a.ID) // the try comes while it is off
 	off, _ := m.GetByID(a.ID)
 	if since, _ := TermsHeldSince(off); !since.IsZero() || off.Status != StatusDisabled {
 		t.Fatalf("off: held since %v, status %v; want the hold let go, still off", since, off.Status)
@@ -503,7 +503,7 @@ func TestDevyreAnAccountTurnedOffWhileHeldIsAskedByItsNextRequest(t *testing.T) 
 	set(false)
 	after, _ := m.GetByID(a.ID)
 	m.mu.Lock()
-	armed := m.devyre.termsTries[a.ID] != nil
+	armed := m.devyre.holdTries[a.ID] != nil
 	m.mu.Unlock()
 	blocked, _, _ := isAuthBlockedForModel(after, "model-a", time.Now())
 	if since, _ := TermsHeldSince(after); !since.IsZero() || armed || blocked || asks != 0 {
@@ -520,25 +520,25 @@ func TestDevyreAnAskThatMeetsAnotherAnswerAsksOnTheCheapestModel(t *testing.T) {
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 	terms := &Error{HTTPStatus: http.StatusBadRequest, Message: termsRefusal{}.Error()}
 	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a", "claude-haiku-4-5-20251001")
-	t.Cleanup(m.devyreStopTermsTries)
+	t.Cleanup(m.devyreStopHoldTries)
 	var asked []string
 	answer := error(&Error{HTTPStatus: http.StatusBadRequest, Message: `{"type":"error","error":{"type":"invalid_request_error","message":"model: this model needs another request shape"}}`})
-	m.devyre.termsAsk = func(_ context.Context, _ *Auth, model string) error { asked = append(asked, model); return answer }
+	m.devyre.ask = func(_ context.Context, _ *Auth, model string) error { asked = append(asked, model); return answer }
 	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: terms, SentWith: TokenDigest("devyre-test-long-lived")})
 	for round := 0; round < 2; round++ {
-		devyreTermsBack(m, a.ID)
-		m.devyreTryTerms(a.ID)
+		devyreHoldBack(m, a.ID)
+		m.devyreTryHold(a.ID)
 	}
 	if len(asked) != 2 || asked[0] != "model-a" || asked[1] != "claude-haiku-4-5-20251001" {
 		t.Fatalf("asked on %v, want the refused model, then the cheapest the account serves", asked)
 	}
 	// It serves on the cheapest one: the hold is let go.
 	answer = nil
-	devyreTermsBack(m, a.ID)
-	m.devyreTryTerms(a.ID)
+	devyreHoldBack(m, a.ID)
+	m.devyreTryHold(a.ID)
 	served, _ := m.GetByID(a.ID)
 	m.mu.Lock()
-	timers := len(m.devyre.termsTries)
+	timers := len(m.devyre.holdTries)
 	m.mu.Unlock()
 	if since, _ := TermsHeldSince(served); !since.IsZero() || timers != 0 {
 		t.Fatalf("held since %v with %d timers once the cheapest model served", since, timers)
@@ -614,12 +614,12 @@ func TestDevyreAHoldDueByTheWallClockIsAskedAtTheTickAfterASleep(t *testing.T) {
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 	terms := &Error{HTTPStatus: http.StatusBadRequest, Message: termsRefusal{}.Error()}
 	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
-	t.Cleanup(m.devyreStopTermsTries)
+	t.Cleanup(m.devyreStopHoldTries)
 	asked := make(chan string, 4)
-	m.devyre.termsAsk = func(_ context.Context, _ *Auth, model string) error { asked <- model; return nil }
+	m.devyre.ask = func(_ context.Context, _ *Auth, model string) error { asked <- model; return nil }
 	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: terms, SentWith: TokenDigest("devyre-test-long-lived")})
 	// Before its end by the wall clock: nothing asked.
-	m.DevyreAskDueTerms(time.Now())
+	m.DevyreAskDueHolds(time.Now())
 	select {
 	case model := <-asked:
 		t.Fatalf("asked on %q before the hold's end", model)
@@ -628,8 +628,8 @@ func TestDevyreAHoldDueByTheWallClockIsAskedAtTheTickAfterASleep(t *testing.T) {
 	// A wake after a sleep longer than the hold: the wall clock is past its end, while its timer, on
 	// the monotonic clock that stopped, has yet to fire. The tick asks, once though it ticks twice.
 	woke := time.Now().Add(termsHold + time.Minute).Round(0)
-	m.DevyreAskDueTerms(woke)
-	m.DevyreAskDueTerms(woke)
+	m.DevyreAskDueHolds(woke)
+	m.DevyreAskDueHolds(woke)
 	select {
 	case model := <-asked:
 		if model != "model-a" {
@@ -655,7 +655,7 @@ func TestDevyreAHoldDueByTheWallClockIsAskedAtTheTickAfterASleep(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 	m.mu.Lock()
-	timers := len(m.devyre.termsTries)
+	timers := len(m.devyre.holdTries)
 	m.mu.Unlock()
 	if timers != 0 {
 		t.Fatalf("%d timers left once the hold was let go", timers)
@@ -672,9 +672,9 @@ func TestDevyreAHoldAfterTheClockSteppedBackArmsOnce(t *testing.T) {
 	t.Cleanup(func() { quotaCooldownDisabled.Store(previous) })
 	terms := &Error{HTTPStatus: http.StatusBadRequest, Message: termsRefusal{}.Error()}
 	m, a := devyreLongLivedManager(t, time.Now().Add(300*24*time.Hour), "model-a")
-	t.Cleanup(m.devyreStopTermsTries)
+	t.Cleanup(m.devyreStopHoldTries)
 	asks := 0
-	m.devyre.termsAsk = func(context.Context, *Auth, string) error { asks++; return nil }
+	m.devyre.ask = func(context.Context, *Auth, string) error { asks++; return nil }
 	m.MarkResult(context.Background(), Result{AuthID: a.ID, Provider: a.Provider, Model: "model-a", Error: terms, SentWith: TokenDigest("devyre-test-long-lived")})
 
 	// A time an hour ahead by the wall clock and a second behind by the monotonic one, as a step
@@ -691,15 +691,15 @@ func TestDevyreAHoldAfterTheClockSteppedBackArmsOnce(t *testing.T) {
 		t.Fatalf("could not build the stepped time: wall ahead %v, monotonic remainder %v", next.Round(0).After(time.Now().Round(0)), time.Until(next))
 	}
 	m.mu.Lock()
-	m.auths[a.ID].devyreLongLived.termsNextTry = next
+	m.auths[a.ID].devyreHold.nextTry = next
 	m.mu.Unlock()
 
-	m.devyreTryTerms(a.ID) // the hold's timer firing at its monotonic end
+	m.devyreTryHold(a.ID) // the hold's timer firing at its monotonic end
 	seen := map[*time.Timer]bool{}
 	deadline := time.Now().Add(300 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		m.mu.Lock()
-		if timer := m.devyre.termsTries[a.ID]; timer != nil {
+		if timer := m.devyre.holdTries[a.ID]; timer != nil {
 			seen[timer] = true
 		}
 		m.mu.Unlock()

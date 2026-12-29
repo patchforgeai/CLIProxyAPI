@@ -833,6 +833,10 @@ func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, block
 	if exp, ok := auth.AccessTokenExpirationTime(); ok && !exp.IsZero() && !exp.After(now) {
 		return true, blockReasonOther, time.Time{}
 	}
+	// devyre: its account refused, for a model never asked of it too (devyre_account_hold.go)
+	if auth.devyreHold.held() && auth.devyreHold.nextTry.After(now) {
+		return true, blockReasonOther, auth.devyreHold.nextTry
+	}
 	if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
 		return true, blockReasonCooldown, auth.Quota.NextRecoverAt
 	}

@@ -168,13 +168,8 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	if left, ok := devyreReplacedTokenLeftAt(auth); ok && time.Since(left) < devyreReplacedTokenLeftFor {
 		entry["replaced_token_left"] = left.UTC()
 	}
-	if since, until := coreauth.TermsHeldSince(auth); !since.IsZero() {
-		held := gin.H{"since": since.UTC()}
-		if !until.IsZero() {
-			held["next_try_at"] = until.UTC()
-		}
-		entry["terms_held"] = held
-	}
+	devyreAddHold(entry, "terms_held", auth, coreauth.TermsHeldSince)
+	devyreAddHold(entry, "organization_held", auth, coreauth.OrganizationHeldSince)
 	status := coreauth.SignInListedStatusAcrossRestarts(auth, time.Now())
 	// Since when the token file keeps the API refusing the token, null for none: a request on it
 	// worked since (or it never kept refusing), which a supervising app reads so (the attack's
@@ -233,8 +228,23 @@ func devyreAddSignIn(entry gin.H, auth *coreauth.Auth) {
 	// Listed even with nothing to say: a supervising app then knows this router says it, and
 	// reads an end it does not give as unknown rather than as a router that never would. Beside
 	// it, `terms_held`: an inference-only token Claude refused for terms its owner has not
-	// accepted, held since `since` and asked again at `next_try_at` (devyre_terms_try.go); and
+	// accepted, held since `since` and asked again at `next_try_at` (devyre_account_hold_try.go);
+	// `organization_held`: the same for an account Claude refuses for its organization; and
 	// `replaced_token_left`: when a long-lived token a new sign-in replaced could not be proved
 	// ended, for 30 days (devyre_long_lived.go).
 	entry["sign_in"] = signIn
+}
+
+// devyreAddHold lists an account's hold (coreauth devyre_account_hold.go) under key, where heldSince
+// says there is one: since when, and when the router asks again.
+func devyreAddHold(entry gin.H, key string, auth *coreauth.Auth, heldSince func(*coreauth.Auth) (since, until time.Time)) {
+	since, until := heldSince(auth)
+	if since.IsZero() {
+		return
+	}
+	held := gin.H{"since": since.UTC()}
+	if !until.IsZero() {
+		held["next_try_at"] = until.UTC()
+	}
+	entry[key] = held
 }

@@ -1031,9 +1031,10 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			}
 		}
 
-		devyreNoteAPIRefusalHeld(auth, result)                     // devyre: held whole by the API's refusal (devyre_sign_in.go)
-		if devyreAfterResult(auth, result, responseHeaders, now) { // devyre: an inference-only token's terms and first reply (devyre_long_lived.go)
-			m.devyreArmTermsTry(auth.ID, auth.devyreLongLived.termsNextTry) // devyre: asked again at the hold's end (devyre_terms_try.go)
+		devyreNoteAPIRefusalHeld(auth, result)                // devyre: held whole by the API's refusal (devyre_sign_in.go)
+		devyreAfterResult(auth, result, responseHeaders, now) // devyre: an inference-only token's first reply (devyre_long_lived.go)
+		if devyreHoldAccount(auth, result, now) {             // devyre: the account refused, whatever the request (devyre_account_hold.go)
+			m.devyreArmHoldTry(auth.ID, auth.devyreHold.nextTry) // devyre: asked again at the hold's end (devyre_account_hold_try.go)
 		}
 		_ = m.persist(ctx, auth)
 		authSnapshot = auth.Clone()

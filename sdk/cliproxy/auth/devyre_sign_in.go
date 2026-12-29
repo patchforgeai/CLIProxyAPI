@@ -289,7 +289,6 @@ func devyreNoteAPIRefusal(auth *Auth, result Result, now time.Time) {
 	}
 	if result.Success {
 		auth.devyreAPIRefused = apiRefusals{}
-		auth.devyreLongLived.termsSince = time.Time{}
 		delete(auth.Metadata, MetadataAPIRefusedSince)
 		return
 	}
@@ -555,6 +554,9 @@ func devyreKeepSignInState(existing, replacement *Auth) {
 	}
 	if replacement.devyreLongLived == (longLivedState{}) {
 		replacement.devyreLongLived = existing.devyreLongLived
+	}
+	if !replacement.devyreHold.held() {
+		replacement.devyreHold = existing.devyreHold
 	}
 	if replacement.devyreReadRefused == (readRefusal{}) {
 		replacement.devyreReadRefused = existing.devyreReadRefused

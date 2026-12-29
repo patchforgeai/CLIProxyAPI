@@ -113,8 +113,11 @@ type Auth struct {
 	// devyre: the tries in a row whose access token the provider's API refused (devyre_sign_in.go
 	// apiRefusals), in memory.
 	devyreAPIRefused apiRefusals
-	// devyre: a long-lived token's terms hold and first reply (devyre_long_lived.go), in memory.
+	// devyre: an inference-only token's first and last reply (devyre_long_lived.go), in memory.
 	devyreLongLived longLivedState
+	// devyre: its account refused by its provider, whatever it is asked (devyre_account_hold.go), in
+	// memory.
+	devyreHold accountHold
 	// devyre: the provider's API refusing its reads, which holds them (devyre_read_refusal.go), in
 	// memory; when a read last renewed its token is kept in its file (MetadataReadRenewedAt).
 	devyreReadRefused readRefusal

@@ -61,15 +61,16 @@ type devyreManagerState struct {
 	networkUp func(ctx context.Context) bool
 	// journal holds the refreshes whose answer has not reached the token file (devyre_refresh_journal.go).
 	journal refreshJournal
-	// termsTries are the timers that ask again, at a terms hold's end, whether an account's terms
-	// were accepted, by credential (devyre_terms_try.go). Guarded by the manager's mu.
-	termsTries map[string]*time.Timer
-	// termsAsking are the credentials whose terms ask is on its way (devyre_terms_try.go), asked
-	// by a hold's timer or the minute tick, never both. Guarded by the manager's mu.
-	termsAsking map[string]bool
-	// termsAsk sends the request that asks (devyre_terms_try.go); a test hook, nil asks the
-	// provider's executor.
-	termsAsk func(ctx context.Context, auth *Auth, model string) error
+	// holdTries are the timers that ask again, at an account hold's end, whether its provider refuses
+	// it still, by credential (devyre_account_hold_try.go). Guarded by the manager's mu.
+	holdTries map[string]*time.Timer
+	// asking are the credentials a request of the router's own is on its way for (devyre_ask.go):
+	// one at a time each, whether it asks after the account's hold (its timer or the minute
+	// tick) or for its first reading. Guarded by the manager's mu.
+	asking map[string]bool
+	// ask sends such a request (devyre_ask.go); a test hook, nil asks the provider's executor.
+	// Guarded by the manager's mu.
+	ask func(ctx context.Context, auth *Auth, model string) error
 }
 
 // devyreMarkBound tells the conductor that the request's session was already
