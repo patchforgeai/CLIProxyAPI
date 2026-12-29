@@ -144,7 +144,7 @@ func DetectClaudeCodeRequest(headers http.Header, payload []byte, countTokens bo
 	userAgent := headerValue(headers, "User-Agent")
 	entrypoint, agentSDKVersion := parseClaudeCodeUserAgentDetails(userAgent)
 	detection := ClaudeCodeRequestDetection{
-		XAppCLI:         headerValue(headers, "X-App") == "cli",
+		XAppCLI:         isNativeClaudeXApp(headerValue(headers, "X-App")),
 		UserAgent:       plausibleClaudeCodeUserAgent(userAgent),
 		BetasPresent:    headerContainsClaudeCodeBeta(headers),
 		Entrypoint:      entrypoint,
@@ -163,6 +163,17 @@ func DetectClaudeCodeRequest(headers http.Header, payload []byte, countTokens bo
 	detection.StrongSignals = standardSignals || detection.HelperProfile
 	detection.Confirmed = detection.StrongSignals && detection.NativeClient
 	return detection
+}
+
+// isNativeClaudeXApp takes what Claude Code names itself in X-App: "cli", and "cli-bg" in a
+// background session.
+func isNativeClaudeXApp(value string) bool {
+	switch value {
+	case "cli", "cli-bg":
+		return true
+	default:
+		return false
+	}
 }
 
 func claudeCodeHelperBetaProfile(redactThinking bool, trailing ...string) string {
