@@ -419,7 +419,9 @@ func claudeRequestSupportsEffort(body []byte, requested map[string]bool) bool {
 			return false
 		}
 		model := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "model").String()))
-		if isClaudeHaikuModel(model) {
+		// devyre: Claude Code sets an effort for Haiku 5.5 (measured with 2.1.358) and for no Haiku
+		// before it. Its beta was taken out all the same, which left the setting without it.
+		if isClaudeHaikuModel(model) && !gjson.GetBytes(body, "output_config.effort").Exists() {
 			return false
 		}
 		thinkingType := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "thinking.type").String()))

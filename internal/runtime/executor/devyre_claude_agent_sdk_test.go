@@ -158,3 +158,28 @@ func TestDevyreClaudeHeadersAreTheClientsOwn(t *testing.T) {
 		}
 	}
 }
+
+// Claude Code asks an effort of Haiku 5.5, and of no Haiku before it: the beta goes with the setting.
+func TestDevyreHaikusEffortKeepsItsBeta(t *testing.T) {
+	const betas = "claude-code-20250219,effort-2025-11-24"
+	for _, test := range []struct {
+		body string
+		want bool
+	}{
+		{`{"model":"claude-haiku-5-5","thinking":{"type":"adaptive"},"output_config":{"effort":"medium"},"messages":[]}`, true},
+		{`{"model":"claude-haiku-4-5-20251001","messages":[]}`, false},
+		{`{"model":"claude-sonnet-5-6","messages":[]}`, true},
+	} {
+		req, errRequest := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages?beta=true", nil)
+		if errRequest != nil {
+			t.Fatal(errRequest)
+		}
+		incoming := http.Header{"User-Agent": {"claude-cli/2.1.358 (external, sdk-ts, agent-sdk/0.3.296)"}, "Anthropic-Beta": {betas}}
+		if errApply := applyClaudeHeaders(req, claudeNativeHelperOAuthAuth("https://api.anthropic.com"), "sk-ant-oat01-test", true, nil, []byte(test.body), &config.Config{}, incoming, true); errApply != nil {
+			t.Fatal(errApply)
+		}
+		if got := strings.Contains(req.Header.Get("Anthropic-Beta"), "effort-2025-11-24"); got != test.want {
+			t.Errorf("%s: effort beta = %v, want %v (%s)", test.body, got, test.want, req.Header.Get("Anthropic-Beta"))
+		}
+	}
+}
