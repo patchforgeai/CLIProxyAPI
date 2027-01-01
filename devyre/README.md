@@ -45,6 +45,7 @@ Every file the fork adds. Together with the hotspots below, this is exactly the 
 |---|---|
 | `devyre/PLAN.md` | Implementation plan and decision log |
 | `devyre/README.md` | This file |
+| `internal/testnetworks/testnetworks.go`, `testnetworks_test.go` | `Need`: a test that listens beyond loopback is skipped on Windows unless `ANVIL_TEST_NETWORKS=1`, as Windows Firewall asks whoever sits there about each new build of a test's program; and the check that every test that listens so calls it |
 | `internal/runtime/executor/devyre_claude_agent_sdk_test.go` | Native SDK forwarding through Messages, streaming and token counting, preserving identity, tools and cache markers with one upstream call |
 | `internal/runtime/executor/helps/devyre_claude_agent_sdk_test.go` | SDK envelope recognition, future and older client versions, malformed requests, native software headers |
 | `devyre/clients/codex-config.toml` | Optional Codex CLI provider |
@@ -347,6 +348,7 @@ These are all the upstream files the fork edits. Each edit is a small hunk, mark
 | `sdk/cliproxy/auth/conductor_lifecycle.go` | `updateInternal`, replacing a credential with the same tokens, keeps what their refreshes said (`devyreKeepSignInState`); a refresh's update goes through `rebaseRefreshedAuth` before the registration check; a watcher's replacement holding a spent refresh token keeps the newer ones and is written (`keepUnspentTokens`). `persist` asks `admits` and records `landed` in place of upstream's watermark, which moved for every save asked for, and reports each save to `devyreNoteSave`; `authPersistLock` carries `wrote` and `known`. `Register`, `updateInternal` and `Load` give the log each credential's names (`nameInLog`), and `Remove` and a `Load` without one say it unloaded (`unnameInLog`): the log names no address. |
 | `sdk/cliproxy/auth/types.go` | `Auth` carries `devyreSignIn`, a passing refresh failure in memory. `devyreLongLived`: an inference-only token's first and last reply, in memory. `devyreHold`: its account refused whatever it is asked (why, since, its next try, the model it came on), in memory. |
 | `sdk/cliproxy/auth/conductor_refresh_disabled_test.go`, `conductor_scheduler_refresh_test.go` | An invalid grant, or (for another provider's refresh, read by its text) a 401 at the token endpoint, ends the sign-in instead of being retried with a backoff. |
+| `internal/client/codex/live/media_test.go`, `internal/client/codex/live/tcp_proxy_test.go`, `internal/discovery/discovery_test.go` | The five tests that listen beyond loopback call `testnetworks.Need` first. |
 | `sdk/cliproxy/auth/auto_refresh_loop_test.go` | The due times of a provider's lead include the credential's spread. |
 | `internal/auth/meta/meta.go` | `SaveTokenToFile` reads the old file through `authseal.ReadFile` and writes through `authseal.WriteFile` in place of its own temporary file and rename. |
 | `internal/api/handlers/management/config_basic.go` | `normalizeRoutingStrategy` accepts `expiring-first`, so `PUT /routing/strategy` does too. |
@@ -2028,6 +2030,7 @@ go test ./internal/api/ -run 'T3Hub|QuotaReadings|RoutingFocus|TailnetAuth|Devyr
 go test ./internal/cmd/ -run 'Lifeline|PasswordLine|ReportListen|TakenPort|KeyLine'
 go test ./cmd/server/ -run 'LifelineStdin|PasswordStdin|AuthFilesKeyStdin|DevyreSealAuthDir'
 go test ./internal/standin/
+go test ./internal/testnetworks/
 go test -tags devyre_nopanel,devyre_standins ./cmd/server/ -run TheBuildForTests
 go test ./internal/authseal/
 go test ./internal/auth/tokenrefresh/ ./internal/auth/claude/ ./internal/auth/codex/ -run "Refresh|Answers|Request|Transport|Unreadable|429|RetryAfter|Answer|OneRefresh|Longer|Devyre"

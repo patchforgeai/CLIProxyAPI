@@ -12,11 +12,13 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/testnetworks"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func TestPionMediaRelaySelectsRemoteProxyMode(t *testing.T) {
+	testnetworks.Need(t)
 	clientAPI := newTestWebRTCAPI(t)
 	client, errClient := clientAPI.NewPeerConnection(webrtc.Configuration{})
 	if errClient != nil {
@@ -141,6 +143,7 @@ func TestMediaForwardingStartedLogRedactsProxyCredentials(t *testing.T) {
 }
 
 func TestPionMediaRelayBridgesAudioAndDataChannel(t *testing.T) {
+	testnetworks.Need(t)
 	logger := log.StandardLogger()
 	previousHooks := logger.ReplaceHooks(make(log.LevelHooks))
 	previousLevel := logger.GetLevel()

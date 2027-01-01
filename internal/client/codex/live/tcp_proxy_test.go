@@ -19,6 +19,7 @@ import (
 	"github.com/pion/stun/v3"
 	"github.com/pion/webrtc/v4"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/testnetworks"
 )
 
 type recordedProxyDial struct {
@@ -430,6 +431,7 @@ func assertNoForwardingStart(t *testing.T, started <-chan struct{}) {
 }
 
 func TestPionActiveTCPCandidatePassesTunnelAuthentication(t *testing.T) {
+	testnetworks.Need(t)
 	localAPI, errAPI := newPionProxyAPI(config.CodexLiveMediaRelayConfig{})
 	if errAPI != nil {
 		t.Fatalf("create local Pion API: %v", errAPI)

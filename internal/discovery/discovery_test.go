@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/libp2p/zeroconf/v2"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/testnetworks"
 )
 
 func TestInstanceID_PersistenceAndFormat(t *testing.T) {
@@ -450,6 +451,7 @@ func TestFilterInterfaces_RealMachine(t *testing.T) {
 }
 
 func TestAdvertiser_IdempotenceAndShutdown(t *testing.T) {
+	testnetworks.Need(t)
 	adv := NewZeroconfAdvertiser()
 
 	// Stopping an unstarted advertiser should be safe
@@ -494,6 +496,7 @@ func TestAdvertiser_IdempotenceAndShutdown(t *testing.T) {
 }
 
 func TestAdvertiserAndBrowser_Integration(t *testing.T) {
+	testnetworks.Need(t)
 	ifaces, _ := FilterInterfaces(nil, nil)
 	spec := ServiceSpec{
 		InstanceName: "CPA-LiveTest-42",
